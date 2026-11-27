@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Portable `wgpu` GPU driver for `leanVM`'s `Layer::pack_products`.
 
 use std::time::Instant;
