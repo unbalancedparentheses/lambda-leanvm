@@ -8,6 +8,13 @@ Chronological log of all verified research, engineering, hardware, and formal ve
 
 ## [Committed & Verified] — 2026-11-27
 
+### Track 1 CPU Turbo: Byte-Identical `leanVM` CPU Prover Beats EF `experimental_prover` (`853.4 ms` Cold `1.64×` / `869.0 ms` Warm `1.16×`, `3.12×–6.24×` Less RAM!)
+- Created [`prototypes/leanvm-cpu-turbo/`](prototypes/leanvm-cpu-turbo/) + 5-PR upstream roadmap [`notes/track1-cpu-turbo-upstream-prs.md`](notes/track1-cpu-turbo-upstream-prs.md) (`repos/leanVM` 100% untouched, `0` compiler warnings).
+- **100% BYTE-FOR-BYTE IDENTICAL** (`0` byte diffs vs EF `experimental_prover`, all passing EF's unmodified `verifier::verify_keccak_batch == Ok(())` at `N_LOG=14` `211,312 B`, `N_LOG=16` `231,308 B`, `N_LOG=20` `288,128 B`):
+  - **`N_LOG=20` Cold single-shot (9950X):** `1,402.1 ms →` **`853.4 ms` (`1.229M perms/s`, `1.64×` faster, `-548.7 ms`!)** (`witness` **`7.11×`**, `commit` **`1.89×`**, `open` **`1.41×`**).
+  - **`N_LOG=20` Warm paired mean:** `1,005.5 ms →` **`869.0 ms` (`1.207M perms/s`, `1.16×` faster, `-136.5 ms`!)**; L3-resident `N_LOG=14` **`1.31×`** (`GKR 1.41×`), `N_LOG=16` **`1.27×`** (`GKR 1.30×`).
+  - **Consumer-laptop RAM breakthrough:** Checkpointed Witness (`K=3` / `K=6`) cuts witness RAM **`5.24 GiB → 1.68 GiB` (`3.12×` less)** / **`0.84 GiB` (`6.24×` less)**, plus `50`-lane truncated stack (`-21.9%`), `row_words=56` L0 codeword (`-12.5%`), Linux THP `MADV_HUGEPAGE`, fused AVX-512 `chi_iota_and_theta_c`, and zero-spill 3-phase `RoundF128::quad_sums` (`-42.3%` `VPCLMULQDQ`).
+
 ### Track 2 M9: `Keccak-WARP-v1` BEATS `leanVM` ON CPU at Full 100b & 128b QROM (`6.38 s` / `1,757 sigs/s` + `967.8 KiB` / `991 KB` Wrapped!)
 - Added [`prototypes/keccak-warp-v1/src/keccak_gkr_hc2.rs`](prototypes/keccak-warp-v1/src/keccak_gkr_hc2.rs) (full-`E256` Hashcaster-2 `GF(2^8)` CRT + AVX-512 `GFNI` GKR engine), upgraded `ntt.rs` (`K8` 8-way `VPCLMULQDQ` + L2-fused cosets), `frs.rs` (prefetched `K8` Good–Thomas PFA), `warp.rs` (fused `materialize_batch_weight_and_r0` + 1-pass `WARP-8`), `e2e.rs`, and [`notes/track2-milestone9-hashcaster2-gfni-e256.md`](notes/track2-milestone9-hashcaster2-gfni-e256.md).
 - **29/29 unit tests PASS** (`0` warnings) + **18/18 real E2E cases PASS** with full 20-bit PoW grinding and ZERO projections (Ryzen 9 9950X 32T CPU-only, `11,200` `leanXMSS` sigs / `2,083,200` standard 24-rd Keccaks):

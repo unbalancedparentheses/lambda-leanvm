@@ -1,0 +1,520 @@
+//! Turbo AVX-512 + THP Checkpointed `Witness::generate` and L2-Resident On-the-Fly Round Advance.
+//!
+//! Key architectural breakthrough:
+//! Instead of writing all 25 rounds (5.24 GiB!) to DDR5 DRAM during `Witness::generate`,
+//! we store only 1 checkpoint every `K` rounds (`K in {1, 2, 3, 4, 6}` dividing `depth = 12`):
+//!   - `K = 1`: 24 rounds stored (5.03 GiB, no round 0 needed — `open_inputs` reads `committed`!)
+//!   - `K = 2`: 12 rounds stored (2.52 GiB, avg 0.5 Keccak rounds recomputed in L2)
+//!   - `K = 3`:  8 rounds stored (1.68 GiB, avg 1.0 Keccak rounds recomputed in L2)
+//!   - `K = 4`:  6 rounds stored (1.26 GiB, avg 1.5 Keccak rounds recomputed in L2)
+//!   - `K = 6`:  4 rounds stored (0.84 GiB, avg 2.5 Keccak rounds recomputed in L2)
+//!
+//! Reading a checkpoint block from DRAM has the EXACT SAME bandwidth as reading the target round,
+//! while advancing 1..2 Keccak rounds in AVX-512 (`vpternlogq` `0x96` Theta + `0xd2` Chi) happens
+//! 100% inside each core's 1 MiB L2 cache with ZERO extra DRAM traffic!
+
+use core::arch::x86_64::*;
+use std::cell::RefCell;
+use std::mem::MaybeUninit;
+
+use keccak_gkr::{OutputClaim, Shape};
+use parallel::SendPtr;
+use primitives::bits::bit_transpose_64bytes_m512;
+use primitives::field::{F64, F128, F128Unreduced};
+use primitives::hash::{PI, RC, RHO, ROUNDS, STATE_LANES};
+use primitives::multilinear::eq_table;
+use primitives::stream::Stream;
+use verifier::keccak::{BITS, along};
+
+use crate::huge::{assume_init_vec, uninit_huge_vec};
+
+pub const BLOCK: usize = 512;
+pub const BLOCK_WORDS: usize = 8;
+pub const BLOCK_LEN: usize = BITS * BLOCK_WORDS;
+
+/// A contiguous THP-backed extent holding `n_slots` checkpoint rounds per block.
+pub struct TurboExtent {
+    first: usize,
+    blocks: usize,
+    words: Vec<MaybeUninit<u64>>,
+}
+
+#[derive(Clone, Copy)]
+struct Slot {
+    base: SendPtr<u64>,
+    stride: usize,
+}
+
+impl TurboExtent {
+    fn new(first: usize, blocks: usize, n_ckpts: usize) -> Self {
+        let len = blocks
+            .checked_mul(n_ckpts * BLOCK_LEN)
+            .expect("extent fits in memory");
+        let words = uninit_huge_vec(len);
+        Self { first, blocks, words }
+    }
+
+    fn slot(&mut self, g: usize) -> Slot {
+        assert!((self.first..self.first + self.blocks).contains(&g));
+        Slot {
+            base: SendPtr(unsafe { self.words.as_mut_ptr().add((g - self.first) * BLOCK_LEN).cast() }),
+            stride: self.blocks * BLOCK_LEN,
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn ckpt(&self, ckpt_idx: usize, g: usize) -> &[u64] {
+        let words = &self.words[(ckpt_idx * self.blocks + g - self.first) * BLOCK_LEN..][..BLOCK_LEN];
+        unsafe { words.assume_init_ref() }
+    }
+}
+
+/// Reusable per-thread L2-resident scratch for advancing a checkpoint block `d` rounds in AVX-512.
+pub struct AdvanceScratch {
+    state: Vec<__m512i>,
+    u_buf: Vec<__m512i>,
+    c: Vec<__m512i>,
+    d: Vec<__m512i>,
+}
+
+impl AdvanceScratch {
+    pub fn new() -> Self {
+        let zero = unsafe { _mm512_setzero_si512() };
+        Self {
+            state: vec![zero; BITS],
+            u_buf: vec![zero; BITS],
+            c: vec![zero; 5 * 64],
+            d: vec![zero; 5 * 64],
+        }
+    }
+}
+
+thread_local! {
+    static TLS_ADVANCE: RefCell<Option<AdvanceScratch>> = const { RefCell::new(None) };
+}
+
+/// Borrow a thread-local L2-hot `AdvanceScratch` without heap allocation or zeroing.
+#[inline]
+pub fn with_advance_scratch<R>(f: impl FnOnce(&mut AdvanceScratch) -> R) -> R {
+    TLS_ADVANCE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let scratch = guard.get_or_insert_with(AdvanceScratch::new);
+        f(scratch)
+    })
+}
+
+pub struct TurboWitness {
+    pub shape: Shape,
+    /// Checkpoint stride `K` dividing `shape.depth()` (`1, 2, 3, 4, or 6`).
+    pub ckpt_k: usize,
+    extent: TurboExtent,
+    written: usize,
+    padding: Option<TurboExtent>,
+}
+
+impl TurboWitness {
+    #[inline(always)]
+    pub fn written(&self) -> usize {
+        self.written
+    }
+
+    /// Map a 1-based round `round in 1..=24` to `(ckpt_idx, ckpt_round)` where
+    /// `ckpt_round <= round < ckpt_round + ckpt_k`.
+    #[inline(always)]
+    fn round_to_ckpt(&self, round: usize) -> (usize, usize) {
+        debug_assert!((1..=ROUNDS).contains(&round));
+        let k = self.ckpt_k;
+        let idx = (round - 1) / k;
+        let ckpt_round = idx * k + 1;
+        (idx, ckpt_round)
+    }
+
+    /// Raw slice for checkpoint index `ckpt_idx` of block `g`.
+    #[inline(always)]
+    fn ckpt_slice(&self, ckpt_idx: usize, g: usize) -> &[u64] {
+        if g >= self.written {
+            let pad = self.padding.as_ref().expect("padding block");
+            return unsafe { pad.ckpt(ckpt_idx, pad.first) };
+        }
+        unsafe { self.extent.ckpt(ckpt_idx, g) }
+    }
+
+    /// Materialize the pre-`chi` state `u` of `round` (`1..=24`) for block `g`.
+    /// When `round` is a stored checkpoint, returns a direct zero-copy slice!
+    /// Otherwise advances `round - ckpt_round` Keccak rounds 100% inside L2 cache into `scratch`.
+    #[inline]
+    pub fn layer_into<'a>(&'a self, round: usize, g: usize, scratch: &'a mut AdvanceScratch) -> &'a [u64] {
+        let (ckpt_idx, ckpt_round) = self.round_to_ckpt(round);
+        let base = self.ckpt_slice(ckpt_idx, g);
+        if round == ckpt_round {
+            return base;
+        }
+        unsafe {
+            advance_u_avx512(base, ckpt_round, round, scratch);
+            std::slice::from_raw_parts(scratch.u_buf.as_ptr().cast::<u64>(), BLOCK_LEN)
+        }
+    }
+
+    /// Generate the checkpointed bit-sliced witness and committed stack (`full_stack`: `64*n` vs `50*n`).
+    pub fn generate(
+        shape: Shape,
+        inputs: &[[u64; STATE_LANES]],
+        full_stack: bool,
+        ckpt_k: usize,
+    ) -> (Self, Vec<F64>) {
+        assert!(shape.depth().is_multiple_of(ckpt_k) && ckpt_k >= 1);
+        let n_ckpts = ROUNDS / ckpt_k;
+        let n = shape.n();
+        let active_slots = shape.slots();
+        let total_words = if full_stack { 1usize << shape.stack_log() } else { active_slots * n };
+        let mut committed = uninit_huge_vec::<F64>(total_words);
+
+        // Parallel streaming zero-fill of spare slots (if full_stack).
+        if full_stack && total_words > active_slots * n {
+            let spare = &mut committed[active_slots * n..];
+            let chunk = 1usize << 16;
+            parallel::chunks_mut(spare, chunk, |_, slice| {
+                let zeros = [F64(0); 1024];
+                let stream = Stream::new();
+                for dst in slice.chunks_mut(1024) {
+                    stream.copy(dst, &zeros[..dst.len()]);
+                }
+            });
+        }
+
+        let col_ptr = SendPtr(committed.as_mut_ptr().cast::<u64>());
+        let written = inputs.len().div_ceil(BLOCK);
+        let padding = (written < shape.n_blocks()).then(|| {
+            let mut pad_ext = TurboExtent::new(written, 1, n_ckpts);
+            let mut scratch = AdvanceScratch::new();
+            let mut pad_lanes = vec![0u64; active_slots * BLOCK];
+            let slot = pad_ext.slot(written);
+            unsafe {
+                run_block_avx512(shape.depth(), ckpt_k, &[], Some(slot), &mut scratch, |s, w, words| {
+                    pad_lanes[s * BLOCK + 64 * w..][..64].copy_from_slice(words);
+                });
+            }
+            (pad_ext, pad_lanes)
+        });
+
+        let mut extent = TurboExtent::new(0, written, n_ckpts);
+        let slots: Vec<Slot> = (0..written).map(|g| extent.slot(g)).collect();
+
+        parallel::map_reduce_with_state(
+            shape.n_blocks(),
+            || (),
+            || (),
+            |(), (), g| {
+                let stream = Stream::new();
+                with_advance_scratch(|scratch| unsafe {
+                    if g < written {
+                        let slice = &inputs[g * BLOCK..((g + 1) * BLOCK).min(inputs.len())];
+                        run_block_avx512(
+                            shape.depth(),
+                            ckpt_k,
+                            slice,
+                            Some(slots[g]),
+                            scratch,
+                            |s, w, words| {
+                                stream.copy_uninit(col_ptr.add(s * n + g * BLOCK + 64 * w), words);
+                            },
+                        );
+                    } else {
+                        let pad_lanes = &padding.as_ref().expect("padding").1;
+                        for s in 0..active_slots {
+                            stream.copy_uninit(
+                                col_ptr.add(s * n + g * BLOCK),
+                                &pad_lanes[s * BLOCK..][..BLOCK],
+                            );
+                        }
+                    }
+                });
+            },
+            |(), ()| (),
+        );
+
+        let committed = unsafe { assume_init_vec(committed) };
+        let witness = Self {
+            shape,
+            ckpt_k,
+            extent,
+            written,
+            padding: padding.map(|(ext, _)| ext),
+        };
+        (witness, committed)
+    }
+
+    /// Compute the exact `OutputClaim` directly from the last checkpoint (`<= ckpt_k - 1` rounds + Chi+Iota).
+    pub fn output_claim_from_witness(&self, instance: Vec<F128>) -> OutputClaim {
+        let shape = self.shape;
+        let eq = eq_table(&instance);
+
+        let lanes = parallel::map_reduce_with_state(
+            shape.n_blocks(),
+            || [0u64; 64],
+            || [F128Unreduced::ZERO; STATE_LANES],
+            |rows, acc, g| {
+                with_advance_scratch(|scratch| {
+                    let block = self.layer_into(ROUNDS, g, scratch);
+                    let eq_blk = &eq[g * BLOCK..][..BLOCK];
+                    for lane in 0..STATE_LANES {
+                        let a_base = 64 * lane;
+                        let b_base = along(a_base, 1);
+                        let c_base = along(a_base, 2);
+                        for w in 0..BLOCK_WORDS {
+                            for z in 0..64 {
+                                let a = block[(a_base + z) * BLOCK_WORDS + w];
+                                let b = block[(b_base + z) * BLOCK_WORDS + w];
+                                let c = block[(c_base + z) * BLOCK_WORDS + w];
+                                let iota = if lane == 0 && ((RC[ROUNDS - 1] >> z) & 1 == 1) {
+                                    !0u64
+                                } else {
+                                    0u64
+                                };
+                                rows[z] = a ^ (!b & c) ^ iota;
+                            }
+                            unsafe { transpose64_avx512(rows) };
+                            let eq_w = &eq_blk[64 * w..][..64];
+                            let mut sum = acc[lane];
+                            for i in 0..64 {
+                                sum ^= eq_w[i].mul_base_unreduced(F64(rows[i]));
+                            }
+                            acc[lane] = sum;
+                        }
+                    }
+                });
+            },
+            |mut a, b| {
+                for (x, y) in a.iter_mut().zip(b) {
+                    *x ^= y;
+                }
+                a
+            },
+        );
+        OutputClaim {
+            instance,
+            lanes: lanes.map(F128Unreduced::reduce),
+        }
+    }
+}
+
+const ORDER: [usize; 8] = [0, 1, 4, 5, 2, 3, 6, 7];
+
+const SCATTER: [u8; 64] = {
+    let mut idx = [0u8; 64];
+    let mut i = 0;
+    while i < 64 {
+        idx[i] = (8 * ORDER[i % 8] + i / 8) as u8;
+        i += 1;
+    }
+    idx
+};
+
+#[inline(always)]
+pub unsafe fn transpose64_avx512(a: &mut [u64; 64]) {
+    unsafe {
+        let w: [__m512i; 8] = std::array::from_fn(|g| {
+            bit_transpose_64bytes_m512(_mm512_loadu_si512(a.as_ptr().add(8 * g).cast()))
+        });
+        let mut r = w;
+        for g in 0..4 {
+            r[g] = _mm512_shuffle_i64x2::<0b01_00_01_00>(w[g], w[g + 4]);
+            r[g + 4] = _mm512_shuffle_i64x2::<0b11_10_11_10>(w[g], w[g + 4]);
+        }
+        let mut q = r;
+        for g in [0, 1, 4, 5] {
+            q[g] = _mm512_shuffle_i64x2::<0b10_00_10_00>(r[g], r[g + 2]);
+            q[g + 2] = _mm512_shuffle_i64x2::<0b11_01_11_01>(r[g], r[g + 2]);
+        }
+        let scatter = _mm512_loadu_si512(SCATTER.as_ptr().cast());
+        for b in (0..8).step_by(2) {
+            let lo = _mm512_unpacklo_epi64(q[b], q[b + 1]);
+            let hi = _mm512_unpackhi_epi64(q[b], q[b + 1]);
+            _mm512_storeu_si512(a.as_mut_ptr().add(8 * b).cast(), _mm512_permutexvar_epi8(scatter, lo));
+            _mm512_storeu_si512(
+                a.as_mut_ptr().add(8 * b + 8).cast(),
+                _mm512_permutexvar_epi8(scatter, hi),
+            );
+        }
+    }
+}
+
+/// Fused `chi + iota` on `u` -> `state`, computing Theta column parities `c` in the SAME pass!
+/// Eliminates an entire `102.4 KiB` L2 read pass over `state` on every Keccak round!
+#[inline(always)]
+unsafe fn chi_iota_and_theta_c_avx512(
+    u: &[__m512i],
+    state: &mut [__m512i],
+    c: &mut [__m512i],
+    round: usize,
+) {
+    unsafe {
+        let all_ones = _mm512_set1_epi64(-1i64);
+        let rc = RC[round - 1];
+        for x in 0..5 {
+            let b0 = 64 * x;
+            let b1 = 64 * (x + 5);
+            let b2 = 64 * (x + 10);
+            let b3 = 64 * (x + 15);
+            let b4 = 64 * (x + 20);
+            let a0_1 = along(b0, 1);
+            let a0_2 = along(b0, 2);
+            let a1_1 = along(b1, 1);
+            let a1_2 = along(b1, 2);
+            let a2_1 = along(b2, 1);
+            let a2_2 = along(b2, 2);
+            let a3_1 = along(b3, 1);
+            let a3_2 = along(b3, 2);
+            let a4_1 = along(b4, 1);
+            let a4_2 = along(b4, 2);
+            let cb = 64 * x;
+            for z in 0..64 {
+                let mut s0 = _mm512_ternarylogic_epi64::<0xd2>(u[b0 + z], u[a0_1 + z], u[a0_2 + z]);
+                if x == 0 && ((rc >> z) & 1 == 1) {
+                    s0 = _mm512_xor_si512(s0, all_ones);
+                }
+                let s1 = _mm512_ternarylogic_epi64::<0xd2>(u[b1 + z], u[a1_1 + z], u[a1_2 + z]);
+                let s2 = _mm512_ternarylogic_epi64::<0xd2>(u[b2 + z], u[a2_1 + z], u[a2_2 + z]);
+                let s3 = _mm512_ternarylogic_epi64::<0xd2>(u[b3 + z], u[a3_1 + z], u[a3_2 + z]);
+                let s4 = _mm512_ternarylogic_epi64::<0xd2>(u[b4 + z], u[a4_1 + z], u[a4_2 + z]);
+                state[b0 + z] = s0;
+                state[b1 + z] = s1;
+                state[b2 + z] = s2;
+                state[b3 + z] = s3;
+                state[b4 + z] = s4;
+                let t = _mm512_ternarylogic_epi64::<0x96>(s0, s1, s2);
+                c[cb + z] = _mm512_ternarylogic_epi64::<0x96>(t, s3, s4);
+            }
+        }
+    }
+}
+
+/// Apply `theta (from precomputed c) + rho + pi` on `state` -> `u`.
+#[inline(always)]
+unsafe fn linear_from_c_avx512(state: &[__m512i], u: &mut [__m512i], c: &[__m512i], d: &mut [__m512i]) {
+    unsafe {
+        for x in 0..5 {
+            let cm = 64 * ((x + 4) % 5);
+            let cp = 64 * ((x + 1) % 5);
+            let db = 64 * x;
+            for z in 0..64 {
+                d[db + z] = _mm512_xor_si512(c[cm + z], c[cp + ((z + 63) & 63)]);
+            }
+        }
+        for lane in 0..STATE_LANES {
+            let rot = RHO[lane] as usize;
+            let dst_base = 64 * PI[lane];
+            let src_base = 64 * lane;
+            let d_base = 64 * (lane % 5);
+            for z in 0..64 {
+                u[dst_base + ((z + rot) & 63)] = _mm512_xor_si512(state[src_base + z], d[d_base + z]);
+            }
+        }
+    }
+}
+
+/// Compute Theta `c` + `d` + `rho + pi` on `state` -> `u` (used only for round 1).
+#[inline(always)]
+unsafe fn linear_avx512(state: &[__m512i], u: &mut [__m512i], c: &mut [__m512i], d: &mut [__m512i]) {
+    unsafe {
+        for x in 0..5 {
+            let b0 = 64 * x;
+            let b1 = 64 * (x + 5);
+            let b2 = 64 * (x + 10);
+            let b3 = 64 * (x + 15);
+            let b4 = 64 * (x + 20);
+            let cb = 64 * x;
+            for z in 0..64 {
+                let t = _mm512_ternarylogic_epi64::<0x96>(state[b0 + z], state[b1 + z], state[b2 + z]);
+                c[cb + z] = _mm512_ternarylogic_epi64::<0x96>(t, state[b3 + z], state[b4 + z]);
+            }
+        }
+        linear_from_c_avx512(state, u, c, d);
+    }
+}
+
+/// Advance pre-`chi` state `u` from `from_round` to `to_round` (`to_round > from_round`) in L2 cache.
+#[inline]
+unsafe fn advance_u_avx512(src_u: &[u64], from_round: usize, to_round: usize, scratch: &mut AdvanceScratch) {
+    unsafe {
+        // First step reads directly from `src_u` -> fused Chi+Iota+Theta_C -> linear_from_c -> `u_buf`.
+        let src_zmm = std::slice::from_raw_parts(src_u.as_ptr().cast::<__m512i>(), BITS);
+        chi_iota_and_theta_c_avx512(src_zmm, &mut scratch.state, &mut scratch.c, from_round);
+        linear_from_c_avx512(&scratch.state, &mut scratch.u_buf, &scratch.c, &mut scratch.d);
+        for cur in (from_round + 1)..to_round {
+            chi_iota_and_theta_c_avx512(&scratch.u_buf, &mut scratch.state, &mut scratch.c, cur);
+            linear_from_c_avx512(&scratch.state, &mut scratch.u_buf, &scratch.c, &mut scratch.d);
+        }
+    }
+}
+
+unsafe fn run_block_avx512(
+    depth: usize,
+    ckpt_k: usize,
+    inputs: &[[u64; STATE_LANES]],
+    slot: Option<Slot>,
+    scratch: &mut AdvanceScratch,
+    mut commit: impl FnMut(usize, usize, &[u64; 64]),
+) {
+    unsafe {
+        let state = &mut scratch.state;
+        let u = &mut scratch.u_buf;
+        let c = &mut scratch.c;
+        let d = &mut scratch.d;
+
+        let state_u64 = state.as_mut_ptr().cast::<u64>();
+        let mut rows = [0u64; 64];
+        for lane in 0..STATE_LANES {
+            for w in 0..BLOCK_WORDS {
+                let base_i = 64 * w;
+                for i in 0..64 {
+                    rows[i] = inputs.get(base_i + i).map_or(0, |x| x[lane]);
+                }
+                transpose64_avx512(&mut rows);
+                for z in 0..64 {
+                    *state_u64.add((64 * lane + z) * BLOCK_WORDS + w) = rows[z];
+                }
+            }
+        }
+
+        let mut emit_lanes = |m: usize, state_ptr: *const u64| {
+            let mut rows = [0u64; 64];
+            for lane in 0..STATE_LANES {
+                for w in 0..BLOCK_WORDS {
+                    for z in 0..64 {
+                        rows[z] = *state_ptr.add((64 * lane + z) * BLOCK_WORDS + w);
+                    }
+                    transpose64_avx512(&mut rows);
+                    commit(STATE_LANES * m + lane, w, &rows);
+                }
+            }
+        };
+
+        let stream = Stream::new();
+        let store_ckpt = |ckpt_idx: usize, buf: &[__m512i]| {
+            if let Some(slot) = slot {
+                let words = std::slice::from_raw_parts(buf.as_ptr().cast::<u64>(), BLOCK_LEN);
+                stream.copy_uninit(slot.base.add(ckpt_idx * slot.stride), words);
+            }
+        };
+
+        let last = if slot.is_some() { ROUNDS } else { ROUNDS - depth };
+        emit_lanes(0, state.as_ptr().cast());
+
+        for round in 1..=last {
+            if round == 1 {
+                linear_avx512(state, u, c, d);
+            } else {
+                linear_from_c_avx512(state, u, c, d);
+            }
+            // Store ONLY checkpoint rounds (`(round - 1) % ckpt_k == 0`)!
+            if (round - 1).is_multiple_of(ckpt_k) {
+                store_ckpt((round - 1) / ckpt_k, u);
+            }
+            chi_iota_and_theta_c_avx512(u, state, c, round);
+            if round.is_multiple_of(depth) && round < ROUNDS {
+                emit_lanes(round / depth, state.as_ptr().cast());
+            }
+        }
+    }
+}

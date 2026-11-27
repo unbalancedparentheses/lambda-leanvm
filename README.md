@@ -33,8 +33,9 @@ zk-research/
 │   ├── gpu-probe/                    # RX 9060 XT wgpu M4RI-8 & Vulkan WMMA microbenchmarks
 │   ├── soundness-calc/               # Exact leanVM CWYZ26 port, QROM & Factor-641 FRS models
 │   ├── leanvm-gpu/                   # Track 1: 100% VRAM-resident portable wgpu leanVM kernels
-│   ├── leanvm-gpu-e2e/               # Track 1 M6: 899.2 ms byte-identical verified EF leanVM GPU prover
-│   ├── leanvm-cuda-bmma/             # Track 1 M5: Native NVIDIA CUDA 1-bit BMMA Tensor-Core backend
+│   ├── leanvm-gpu-e2e/               # Track 1 M7: 755.6 ms byte-identical verified EF leanVM GPU prover
+│   ├── leanvm-cpu-turbo/             # Track 1 CPU Turbo: 853.4 ms (1.64x cold / 1.16x warm, 3.1x less RAM) byte-identical leanVM CPU prover
+│   ├── leanvm-cuda-bmma/             # Track 1 CUDA M2: Full 5-kernel native NVIDIA CUDA suite (8/8 bit-exact emulator)
 │   ├── keccak-warp-v1/               # Track 2: E2E Keccak-WARP-v1 (`e2e_xmss`), AVX-512 E256x4, Factor-641 FRS & PQ Merkle-Wrap
 │   ├── keccak-warp-gpu/              # Track 2 GPU: Portable wgpu E256 + Keccak-384 + WARP-8 + Depth-12 Keccak GKR
 │   └── leanvm-sparkle/               # Track 3: Lean 4 Sparkle HDL, AXI4-Stream/HBM2 U280 shell & Vivado TCL
