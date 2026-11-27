@@ -8,6 +8,10 @@ Chronological log of all verified research, engineering, hardware, and formal ve
 
 ## [Committed & Verified] — 2026-11-27
 
+### Final Integration & Clean Isolated RX 9060 XT Verification
+- Re-ran `keccak-warp-gpu` cleanly in isolation on AMD RX 9060 XT: **`12,372.4 ms` (`905.2 sigs/s`, `3.42×` vs M5 CPU, `2.14×` vs M7 CPU)** for `11,200` `leanXMSS` sigs (`Leaf NTT+MK 486.7 ms = 10.52×`, `WARP-8+MK 113.8 ms = 30.14×`), and `2,753.6 ms` (`508.4 sigs/s`) for `1,400` sigs.
+- Spliced all final M6/M7/GPU/M5 verified results into [`docs/publications/ethresear-pqai-keccak-proving.md`](docs/publications/ethresear-pqai-keccak-proving.md), [`docs/publications/keccak-warp-paper-draft.md`](docs/publications/keccak-warp-paper-draft.md), and [`README.md`](README.md) (zero remaining `[UPDATE_AFTER_M6]` placeholders).
+
 ### Track 1 M6: Full GPU WHIR E2E Beats 16-Core Ryzen 9 9950X (`899.2 ms`, 100% Byte-Identical!)
 - Updated [`prototypes/leanvm-gpu/`](prototypes/leanvm-gpu/) and [`prototypes/leanvm-gpu-e2e/`](prototypes/leanvm-gpu-e2e/), added [`UPSTREAM_PR_GUIDE.md`](prototypes/leanvm-gpu-e2e/UPSTREAM_PR_GUIDE.md) and [`notes/track1-milestone6-full-gpu-whir-e2e.md`](notes/track1-milestone6-full-gpu-whir-e2e.md).
 - **Headline (`KECCAK_N_LOG=20`, `1,048,576` standard 24-rd Keccak-f[1600] perms, $350 AMD RX 9060 XT, 100% portable `wgpu`):**
