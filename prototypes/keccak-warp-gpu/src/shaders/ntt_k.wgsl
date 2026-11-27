@@ -1,10 +1,10 @@
 // Portable WebGPU (WGSL) Lin-Chung-Han Binary Additive NTT over `K = GF(2^64)`.
 //
 // Bit-exact with `prototypes/keccak-warp-v1/src/ntt.rs` and `warp.rs::commit_witness_only`:
-//   1. `ntt_transpose_pad`: transposes `witness[lane * msg_len + r]` into `cw[r * 64 + lane]`
-//      and zero-pads `r in msg_len..block_len` (`block_len = msg_len << log_inv_rate`).
-//   2. `ntt_stage`: LDS-tiled `D <= 7` forward additive NTT over `cw[pos * 64 + lane]`
-//      with 8.5 KiB LDS and 9-mul mod-3 `clmul16 -> clmul64` (1-cycle `v_mul_u32_u24` on RDNA 4).
+//   1. `ntt_transpose_pad`: 16x16 bank-conflict-free LDS coalesced transpose of
+//      `witness[lane * msg_len + r]` -> `cw[r * 64 + lane]` + zero-pad `r in msg_len..block_len`.
+//   2. `ntt_stage`: 16-lane x 128-row (16 KiB LDS) 100%-coalesced 128B cacheline forward
+//      additive NTT (`D <= 7`) using 9-mul mod-3 `clmul16 -> clmul64` (1-cycle `v_mul_u32_u24`).
 
 struct PadParams {
     msg_len: u32,
@@ -17,22 +17,49 @@ struct PadParams {
 @group(0) @binding(1) var<storage, read> witness_in: array<vec2<u32>>;
 @group(0) @binding(2) var<storage, read_write> cw_init: array<vec2<u32>>;
 
+// Bank-conflict-free 16x17 LDS transpose tile (2.1 KiB)
+var<workgroup> tr_lo: array<u32, 272>;
+var<workgroup> tr_hi: array<u32, 272>;
+
 @compute @workgroup_size(256)
 fn ntt_transpose_pad(
-    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
     @builtin(num_workgroups) nwg: vec3<u32>,
 ) {
-    let idx = gid.y * (nwg.x * 256u) + gid.x;
-    let total = p_params.block_len * p_params.lanes;
-    if (idx >= total) {
+    let tid = lid.x;
+    let tx = tid & 15u;
+    let ty = tid >> 4u;
+    let lane_tile = wid.x * 16u;
+    let r_tile = (wid.z * nwg.y + wid.y) * 16u;
+    let lanes = p_params.lanes;
+    let msg_len = p_params.msg_len;
+    let block_len = p_params.block_len;
+
+    if (r_tile >= msg_len) {
+        let dst_r = r_tile + ty;
+        let dst_l = lane_tile + tx;
+        if (dst_r < block_len && dst_l < lanes) {
+            cw_init[dst_r * lanes + dst_l] = vec2<u32>(0u, 0u);
+        }
         return;
     }
-    let lane = idx & (p_params.lanes - 1u);
-    let r = idx / p_params.lanes;
-    if (r < p_params.msg_len) {
-        cw_init[idx] = witness_in[lane * p_params.msg_len + r];
-    } else {
-        cw_init[idx] = vec2<u32>(0u, 0u);
+
+    let src_l = lane_tile + ty;
+    let src_r = r_tile + tx;
+    var v = vec2<u32>(0u, 0u);
+    if (src_l < lanes && src_r < msg_len) {
+        v = witness_in[src_l * msg_len + src_r];
+    }
+    tr_lo[ty * 17u + tx] = v.x;
+    tr_hi[ty * 17u + tx] = v.y;
+    workgroupBarrier();
+
+    let dst_r = r_tile + ty;
+    let dst_l = lane_tile + tx;
+    if (dst_r < block_len && dst_l < lanes) {
+        let s = tx * 17u + ty;
+        cw_init[dst_r * lanes + dst_l] = vec2<u32>(tr_lo[s], tr_hi[s]);
     }
 }
 
@@ -51,9 +78,9 @@ struct NttParams {
 @group(0) @binding(1) var<storage, read> tw_tables: array<vec2<u32>>; // max_log_n * 768
 @group(0) @binding(2) var<storage, read_write> cw: array<vec2<u32>>;
 
-// 8.5 KiB LDS: 128 rows x 8 lanes x 2 u32 + 64 twiddles x 2 u32
-var<workgroup> s_lo: array<u32, 1024>;
-var<workgroup> s_hi: array<u32, 1024>;
+// 16.5 KiB LDS: 128 rows x 16 lanes x 2 u32 (100% coalesced 128B cacheline!) + 64 twiddles
+var<workgroup> s_lo: array<u32, 2048>;
+var<workgroup> s_hi: array<u32, 2048>;
 var<workgroup> s_tw_lo: array<u32, 64>;
 var<workgroup> s_tw_hi: array<u32, 64>;
 
@@ -114,6 +141,28 @@ fn prefetch_twiddles(tid: u32, level: u32, d: u32, wg_grp_base: u32, g_per_wg: u
     }
 }
 
+fn ntt_bfly(pg: u32, d: u32, d_layers: u32, d_m1: u32, pair_mask: u32, shift_half: u32, half: u32, half_mask: u32, wg_grp_base: u32, n_groups: u32, lane: u32, lane_ok: bool) {
+    let sg = pg >> d_m1;
+    if (wg_grp_base + sg < n_groups && lane_ok) {
+        let pl = pg & pair_mask;
+        let sb = pl >> shift_half;
+        let tw = vec2<u32>(s_tw_lo[(sg << d) | sb], s_tw_hi[(sg << d) | sb]);
+        let m = (sb << (d_layers - d)) | (pl & half_mask);
+        let r0 = (sg << d_layers) | m;
+        let r1 = r0 | half;
+        let i0 = (r0 << 4u) | lane;
+        let i1 = (r1 << 4u) | lane;
+        let u = vec2<u32>(s_lo[i0], s_hi[i0]);
+        let v = vec2<u32>(s_lo[i1], s_hi[i1]);
+        var t = u;
+        if ((tw.x | tw.y) != 0u) {
+            t = u ^ k_mul(v, tw);
+        }
+        s_lo[i0] = t.x; s_hi[i0] = t.y;
+        s_lo[i1] = t.x ^ v.x; s_hi[i1] = t.y ^ v.y;
+    }
+}
+
 @compute @workgroup_size(256)
 fn ntt_stage(
     @builtin(local_invocation_id) lid: vec3<u32>,
@@ -132,16 +181,16 @@ fn ntt_stage(
     let pair_mask = (1u << d_m1) - 1u;
     let low_bits = level_hi + 1u - d_layers;
     let low_mask = (1u << low_bits) - 1u;
-    let l_base = wid.y * 8u;
+    let l_base = wid.y * 16u;
     let wg_grp_base = (wid.z * nwg.x + wid.x) * g_per_wg;
 
-    let lane = tid & 7u;
-    let p_in_wg = tid >> 3u;
+    let lane = tid & 15u;
+    let p_in_wg = tid >> 4u; // 0..15
     let dst_lane = l_base + lane;
     let lane_ok = dst_lane < lanes;
 
-    for (var s: u32 = 0u; s < 4u; s = s + 1u) {
-        let local_row = s * 32u + p_in_wg;
+    for (var s: u32 = 0u; s < 8u; s = s + 1u) {
+        let local_row = s * 16u + p_in_wg;
         let sub_g = local_row >> d_layers;
         let mid = local_row & (tile_rows - 1u);
         let grp = wg_grp_base + sub_g;
@@ -150,8 +199,8 @@ fn ntt_stage(
             let bot = grp & low_mask;
             let pos = (top << (low_bits + d_layers)) | (mid << low_bits) | bot;
             let v = cw[pos * lanes + dst_lane];
-            s_lo[(local_row << 3u) | lane] = v.x;
-            s_hi[(local_row << 3u) | lane] = v.y;
+            s_lo[(local_row << 4u) | lane] = v.x;
+            s_hi[(local_row << 4u) | lane] = v.y;
         }
     }
     prefetch_twiddles(tid, level_hi, 0u, wg_grp_base, g_per_wg, n_groups, low_bits);
@@ -162,49 +211,10 @@ fn ntt_stage(
         let half = 1u << shift_half;
         let half_mask = half - 1u;
 
-        let pg0 = p_in_wg;
-        let pg1 = 32u + p_in_wg;
-
-        let sg0 = pg0 >> d_m1;
-        let pl0 = pg0 & pair_mask;
-        let sb0 = pl0 >> shift_half;
-        let tw0 = vec2<u32>(s_tw_lo[(sg0 << d) | sb0], s_tw_hi[(sg0 << d) | sb0]);
-
-        let sg1 = pg1 >> d_m1;
-        let pl1 = pg1 & pair_mask;
-        let sb1 = pl1 >> shift_half;
-        let tw1 = vec2<u32>(s_tw_lo[(sg1 << d) | sb1], s_tw_hi[(sg1 << d) | sb1]);
-
-        if (wg_grp_base + sg0 < n_groups && lane_ok) {
-            let m0 = (sb0 << (d_layers - d)) | (pl0 & half_mask);
-            let r0 = (sg0 << d_layers) | m0;
-            let r1 = r0 | half;
-            let i0 = (r0 << 3u) | lane;
-            let i1 = (r1 << 3u) | lane;
-            let u = vec2<u32>(s_lo[i0], s_hi[i0]);
-            let v = vec2<u32>(s_lo[i1], s_hi[i1]);
-            var t = u;
-            if ((tw0.x | tw0.y) != 0u) {
-                t = u ^ k_mul(v, tw0);
-            }
-            s_lo[i0] = t.x; s_hi[i0] = t.y;
-            s_lo[i1] = t.x ^ v.x; s_hi[i1] = t.y ^ v.y;
-        }
-        if (wg_grp_base + sg1 < n_groups && lane_ok) {
-            let m0 = (sb1 << (d_layers - d)) | (pl1 & half_mask);
-            let r0 = (sg1 << d_layers) | m0;
-            let r1 = r0 | half;
-            let i0 = (r0 << 3u) | lane;
-            let i1 = (r1 << 3u) | lane;
-            let u = vec2<u32>(s_lo[i0], s_hi[i0]);
-            let v = vec2<u32>(s_lo[i1], s_hi[i1]);
-            var t = u;
-            if ((tw1.x | tw1.y) != 0u) {
-                t = u ^ k_mul(v, tw1);
-            }
-            s_lo[i0] = t.x; s_hi[i0] = t.y;
-            s_lo[i1] = t.x ^ v.x; s_hi[i1] = t.y ^ v.y;
-        }
+        ntt_bfly(p_in_wg,       d, d_layers, d_m1, pair_mask, shift_half, half, half_mask, wg_grp_base, n_groups, lane, lane_ok);
+        ntt_bfly(16u + p_in_wg, d, d_layers, d_m1, pair_mask, shift_half, half, half_mask, wg_grp_base, n_groups, lane, lane_ok);
+        ntt_bfly(32u + p_in_wg, d, d_layers, d_m1, pair_mask, shift_half, half, half_mask, wg_grp_base, n_groups, lane, lane_ok);
+        ntt_bfly(48u + p_in_wg, d, d_layers, d_m1, pair_mask, shift_half, half, half_mask, wg_grp_base, n_groups, lane, lane_ok);
 
         workgroupBarrier();
         if (d + 1u < d_layers) {
@@ -213,8 +223,8 @@ fn ntt_stage(
         }
     }
 
-    for (var s: u32 = 0u; s < 4u; s = s + 1u) {
-        let local_row = s * 32u + p_in_wg;
+    for (var s: u32 = 0u; s < 8u; s = s + 1u) {
+        let local_row = s * 16u + p_in_wg;
         let sub_g = local_row >> d_layers;
         let mid = local_row & (tile_rows - 1u);
         let grp = wg_grp_base + sub_g;
@@ -222,7 +232,7 @@ fn ntt_stage(
             let top = grp >> low_bits;
             let bot = grp & low_mask;
             let pos = (top << (low_bits + d_layers)) | (mid << low_bits) | bot;
-            let idx = (local_row << 3u) | lane;
+            let idx = (local_row << 4u) | lane;
             cw[pos * lanes + dst_lane] = vec2<u32>(s_lo[idx], s_hi[idx]);
         }
     }

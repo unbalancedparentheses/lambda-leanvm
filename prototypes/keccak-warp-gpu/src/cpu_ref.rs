@@ -274,6 +274,38 @@ impl E256 {
         let norm_inv = norm.c0.inv();
         Self::new(conj.c0 * norm_inv, conj.c1 * norm_inv)
     }
+
+    /// Unique square root in `GF(2^256)` (`x^{2^{255}}`), via precomputed 32x256 byte-linear LUT (~15 ns).
+    #[inline]
+    pub fn sqrt(self) -> Self {
+        static SQRT_LUT: OnceLock<Vec<[E256; 256]>> = OnceLock::new();
+        let lut = SQRT_LUT.get_or_init(|| {
+            let mut tables = vec![[E256::ZERO; 256]; 32];
+            for byte_idx in 0..32 {
+                let limb = byte_idx >> 3;
+                let shift = (byte_idx & 7) * 8;
+                for bit in 0..8 {
+                    let mut limbs = [0u64; 4];
+                    limbs[limb] = 1u64 << (shift + bit);
+                    let mut v = E256::from_limbs(limbs);
+                    for _ in 0..255 {
+                        v = v.square();
+                    }
+                    let step = 1usize << bit;
+                    for m in 0..step {
+                        tables[byte_idx][m + step] = tables[byte_idx][m] + v;
+                    }
+                }
+            }
+            tables
+        });
+        let bytes = self.to_le_bytes();
+        let mut acc = E256::ZERO;
+        for i in 0..32 {
+            acc += lut[i][bytes[i] as usize];
+        }
+        acc
+    }
 }
 
 impl From<K> for E256 {
@@ -442,11 +474,12 @@ pub fn sponge_384(data: &[u8], domain_byte: u8) -> Digest384 {
 
 pub fn sha3_384(data: &[u8]) -> Digest384 { sponge_384(data, 0x06) }
 
+/// Lane-aligned Keccak-384 Merkle leaf hash (`payload || 0x00 || pad_byte ... 0x80`),
+/// 100% bit-exact with Track 2 M7 `prototypes/keccak-warp-v1/src/keccak384.rs`.
 pub fn hash_leaf_384_raw(payload: &[u8], pad_byte: u8) -> Digest384 {
     let mut state = [0u64; 25];
     let mut buf = [0u8; KECCAK384_RATE];
-    buf[0] = 0x00;
-    let mut pos = 1usize;
+    let mut pos = 0usize;
     let mut offset = 0usize;
     while offset < payload.len() {
         let take = (KECCAK384_RATE - pos).min(payload.len() - offset);
@@ -462,6 +495,17 @@ pub fn hash_leaf_384_raw(payload: &[u8], pad_byte: u8) -> Digest384 {
             pos = 0;
         }
     }
+    // Trailing 0x00 domain tag (prefix-free vs compress_384's trailing 0x01)
+    buf[pos] = 0x00;
+    pos += 1;
+    if pos == KECCAK384_RATE {
+        for i in 0..13 {
+            state[i] ^= u64::from_le_bytes(buf[i * 8..(i + 1) * 8].try_into().unwrap());
+        }
+        keccak_f1600_raw(&mut state);
+        buf = [0u8; KECCAK384_RATE];
+        pos = 0;
+    }
     buf[pos] ^= pad_byte;
     buf[KECCAK384_RATE - 1] ^= 0x80;
     for i in 0..13 {
@@ -475,17 +519,15 @@ pub fn hash_leaf_384_raw(payload: &[u8], pad_byte: u8) -> Digest384 {
     out
 }
 
+/// Lane-aligned single-permutation Keccak-384 Merkle internal compression (`left || right || 0x01`),
+/// 100% bit-exact with Track 2 M7 `prototypes/keccak-warp-v1/src/keccak384.rs` (`COMPRESS_384_PAD_LANE12`).
 pub fn compress_384_raw(left: &Digest384, right: &Digest384, pad_byte: u8) -> Digest384 {
     let mut state = [0u64; 25];
-    let mut block = [0u8; KECCAK384_RATE];
-    block[0] = 0x01;
-    block[1..49].copy_from_slice(left);
-    block[49..97].copy_from_slice(right);
-    block[97] = pad_byte;
-    block[KECCAK384_RATE - 1] |= 0x80;
-    for i in 0..13 {
-        state[i] = u64::from_le_bytes(block[i * 8..(i + 1) * 8].try_into().unwrap());
+    for i in 0..6 {
+        state[i] = u64::from_le_bytes(left[i * 8..(i + 1) * 8].try_into().unwrap());
+        state[6 + i] = u64::from_le_bytes(right[i * 8..(i + 1) * 8].try_into().unwrap());
     }
+    state[12] = 0x01u64 | ((pad_byte as u64) << 8) | 0x8000_0000_0000_0000u64;
     keccak_f1600_raw(&mut state);
     let mut out = [0u8; DIGEST_BYTES];
     for i in 0..6 {

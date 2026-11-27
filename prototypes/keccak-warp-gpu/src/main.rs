@@ -1,14 +1,11 @@
-mod cpu_ref;
-mod gpu;
-
 use std::time::Instant;
 use wgpu::util::DeviceExt;
 
-use crate::cpu_ref::{
+use keccak_warp_gpu::cpu_ref::{
     AdditiveNtt, E256, K, Transcript, merkle_root_cpu, powers_e256, prove_keccak_gkr_12layers_cpu,
     sha3_384,
 };
-use crate::gpu::{GkrBreakdownMs, KeccakWarpGpu};
+use keccak_warp_gpu::gpu::{GkrBreakdownMs, KeccakWarpGpu};
 
 const VERIFY_PERMS_PER_SIG: usize = 186;
 const WARP_M: usize = 8;
@@ -160,8 +157,8 @@ fn verify_all_bit_exact(gpu: &KeccakWarpGpu, ntt: &AdditiveNtt, tw_buf: &wgpu::B
     }
 
     // 5. Full 12-Layer Depth-12 E256 Keccak GKR bit-exactness check vs CPU reference!
-    // Test BOTH small `b = 6` (4 packs, hits tail path) AND `b = 12` (256 packs, exercises ALL GPU kernels: g_poly, round0_sc, round1_sc, round01_fold, pack_sc_eval, pack_fold, & Rayon tail!)
-    for &b in &[6usize, 12usize] {
+    // Test b = 5 (2 packs < 32 edge case), b = 6 (4 packs), AND b = 12 (256 packs, exercises ALL GPU kernels)!
+    for &b in &[5usize, 6usize, 12usize] {
         let n_perms = 1usize << b;
         let in_states: Vec<[u64; 25]> = (0..n_perms)
             .map(|_| core::array::from_fn(|_| rng.next_u64()))
@@ -291,13 +288,13 @@ fn bench_scale(
         leaf_commit_ms, 100.0 * leaf_commit_ms / total_wall_ms, total_ntt_ms, total_leaf_merkle_ms);
     println!("    - 3. Depth-12 E256 Keccak GKR (x8)    : {:8.2} ms ({:5.1}%)",
         gkr_only_ms, 100.0 * gkr_only_ms / total_wall_ms);
-    println!("         * g_poly (butterfly M4RI-8)      : {:8.2} ms", total_gkr.g_poly_ms);
-    println!("         * round0_sc (0-mul butterfly)    : {:8.2} ms", total_gkr.round0_sc_ms);
-    println!("         * round1_sc (0-mul u16 skip)     : {:8.2} ms", total_gkr.round1_sc_ms);
-    println!("         * round01_fold (fused 2-rnd LDS) : {:8.2} ms", total_gkr.round01_fold_ms);
-    println!("         * pack_sc_eval (E256 rounds 2+)  : {:8.2} ms", total_gkr.pack_sc_ms);
-    println!("         * pack_fold (0-mul M4RI-8 LDS)   : {:8.2} ms", total_gkr.pack_fold_ms);
-    println!("         * host glue (pclmul LUTs/j-sc)   : {:8.2} ms", total_gkr.host_glue_ms);
+    println!("         * g_poly+r0 (fused SoA64 M4RI4) : {:8.2} ms", total_gkr.g_poly_ms);
+    println!("         * round0_sc (fused into g_poly)  : {:8.2} ms", total_gkr.round0_sc_ms);
+    println!("         * round1_sc (2-poly SoA64 M4RI4) : {:8.2} ms", total_gkr.round1_sc_ms);
+    println!("         * round01_fold (10KiB alpha LUT) : {:8.2} ms", total_gkr.round01_fold_ms);
+    println!("         * pack_sc_eval (2-mul alpha E256): {:8.2} ms", total_gkr.pack_sc_ms);
+    println!("         * pack_fold (0-LDS pure VALU)    : {:8.2} ms", total_gkr.pack_fold_ms);
+    println!("         * host glue (pclmul LUTs/tail)   : {:8.2} ms", total_gkr.host_glue_ms);
     println!("    - 4. WARP M=8 Accum + Acc Merkle      : {:8.2} ms ({:5.1}%)  [Accum {:.2} ms + Merkle {:.2} ms]",
         warp_total_ms, 100.0 * warp_total_ms / total_wall_ms, warp_accum_ms, acc_merkle_ms);
 

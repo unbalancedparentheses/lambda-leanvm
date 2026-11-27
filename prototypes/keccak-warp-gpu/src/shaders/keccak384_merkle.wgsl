@@ -108,12 +108,14 @@ fn keccak_f1600(s: ptr<function, array<vec2<u32>, 25>>) {
 }
 
 // =============================================================================
-// Entry 1: Keccak-384 / SHA3-384 Merkle Leaf Hashing (`0x00 || payload`, 104B rate)
+// Entry 1: Lane-Aligned Keccak-384 / SHA3-384 Merkle Leaf Hashing (`payload || 0x00`, 104B rate)
 // =============================================================================
+// Bit-exact with Track 2 M7 `prototypes/keccak-warp-v1/src/keccak384.rs`:
+// ZERO byte shifts on every full 104-byte block!
 
 struct LeafParams {
     n_leaves: u32,
-    stride_u32: u32,    // payload size in u32 words (e.g. 128 for 512B K leaf, 512 for 2048B E256 leaf)
+    stride_u32: u32,    // payload size in u32 words (4*stride_u32 % 104 <= 100)
     pad_byte: u32,      // 0x01 for Keccak-384 Merkle, 0x06 for FIPS-202 SHA3-384
     leaf_offset: u32,   // output offset in leaves (supports split >1GiB buffers!)
 }
@@ -121,18 +123,6 @@ struct LeafParams {
 @group(0) @binding(0) var<uniform> l_params: LeafParams;
 @group(0) @binding(1) var<storage, read> leaf_payloads: array<u32>;
 @group(0) @binding(2) var<storage, read_write> leaf_digests: array<u32>; // 12 u32s (48B) per leaf
-
-fn read_stream_word(base: u32, stride_u32: u32, w_idx: u32, pad_byte: u32) -> u32 {
-    if (w_idx == 0u) {
-        return leaf_payloads[base] << 8u;
-    } else if (w_idx < stride_u32) {
-        return (leaf_payloads[base + w_idx - 1u] >> 24u) | (leaf_payloads[base + w_idx] << 8u);
-    } else if (w_idx == stride_u32) {
-        return (leaf_payloads[base + stride_u32 - 1u] >> 24u) | (pad_byte << 8u);
-    } else {
-        return 0u;
-    }
-}
 
 @compute @workgroup_size(128)
 fn hash_leaves_384(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -153,27 +143,29 @@ fn hash_leaves_384(@builtin(global_invocation_id) gid: vec3<u32>) {
     let tail_u32 = stride_u32 - full_blocks * 26u;
 
     for (var blk: u32 = 0u; blk < full_blocks; blk = blk + 1u) {
-        let bw = blk * 26u;
+        let bw = base + blk * 26u;
         for (var lane: u32 = 0u; lane < 13u; lane = lane + 1u) {
-            let lo = read_stream_word(base, stride_u32, bw + lane * 2u, pad_byte);
-            let hi = read_stream_word(base, stride_u32, bw + lane * 2u + 1u, pad_byte);
-            st[lane] ^= vec2<u32>(lo, hi);
+            st[lane] ^= vec2<u32>(leaf_payloads[bw + lane * 2u], leaf_payloads[bw + lane * 2u + 1u]);
         }
         keccak_f1600(&st);
     }
 
-    // Final padded block
-    let bw = full_blocks * 26u;
+    // Final padded block: payload remainder || 0x00 (byte 0 of word tail_u32) || pad_byte (byte 1) ... 0x80 (byte 103)
+    let bw = base + full_blocks * 26u;
     for (var lane: u32 = 0u; lane < 13u; lane = lane + 1u) {
         let w0 = lane * 2u;
         let w1 = w0 + 1u;
         var lo = 0u;
         var hi = 0u;
-        if (w0 <= tail_u32) {
-            lo = read_stream_word(base, stride_u32, bw + w0, pad_byte);
+        if (w0 < tail_u32) {
+            lo = leaf_payloads[bw + w0];
+        } else if (w0 == tail_u32) {
+            lo = pad_byte << 8u;
         }
-        if (w1 <= tail_u32) {
-            hi = read_stream_word(base, stride_u32, bw + w1, pad_byte);
+        if (w1 < tail_u32) {
+            hi = leaf_payloads[bw + w1];
+        } else if (w1 == tail_u32) {
+            hi = pad_byte << 8u;
         }
         st[lane] ^= vec2<u32>(lo, hi);
     }
@@ -188,8 +180,9 @@ fn hash_leaves_384(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // =============================================================================
-// Entry 2: Keccak-384 / SHA3-384 Merkle Internal Compression (`0x01 || L(48B) || R(48B)`)
+// Entry 2: Lane-Aligned Keccak-384 / SHA3-384 Merkle Internal Compression (`L || R || 0x01`)
 // =============================================================================
+// ZERO byte shifts! `st[0..6] = left`, `st[6..12] = right`, `st[12] = 0x8000_0000_0000_(pad)01`.
 
 struct LevelParams {
     n_parents: u32,
@@ -210,34 +203,13 @@ fn hash_level_384(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let lbase = node * 24u;
     let rbase = lbase + 12u;
-    let l0  = child_digests[lbase + 0u];  let l1  = child_digests[lbase + 1u];
-    let l2  = child_digests[lbase + 2u];  let l3  = child_digests[lbase + 3u];
-    let l4  = child_digests[lbase + 4u];  let l5  = child_digests[lbase + 5u];
-    let l6  = child_digests[lbase + 6u];  let l7  = child_digests[lbase + 7u];
-    let l8  = child_digests[lbase + 8u];  let l9  = child_digests[lbase + 9u];
-    let l10 = child_digests[lbase + 10u]; let l11 = child_digests[lbase + 11u];
-
-    let r0  = child_digests[rbase + 0u];  let r1  = child_digests[rbase + 1u];
-    let r2  = child_digests[rbase + 2u];  let r3  = child_digests[rbase + 3u];
-    let r4  = child_digests[rbase + 4u];  let r5  = child_digests[rbase + 5u];
-    let r6  = child_digests[rbase + 6u];  let r7  = child_digests[rbase + 7u];
-    let r8  = child_digests[rbase + 8u];  let r9  = child_digests[rbase + 9u];
-    let r10 = child_digests[rbase + 10u]; let r11 = child_digests[rbase + 11u];
 
     var st: array<vec2<u32>, 25>;
-    st[0]  = vec2<u32>(0x01u | (l0 << 8u),          (l0 >> 24u) | (l1 << 8u));
-    st[1]  = vec2<u32>((l1 >> 24u) | (l2 << 8u),    (l2 >> 24u) | (l3 << 8u));
-    st[2]  = vec2<u32>((l3 >> 24u) | (l4 << 8u),    (l4 >> 24u) | (l5 << 8u));
-    st[3]  = vec2<u32>((l5 >> 24u) | (l6 << 8u),    (l6 >> 24u) | (l7 << 8u));
-    st[4]  = vec2<u32>((l7 >> 24u) | (l8 << 8u),    (l8 >> 24u) | (l9 << 8u));
-    st[5]  = vec2<u32>((l9 >> 24u) | (l10 << 8u),   (l10 >> 24u) | (l11 << 8u));
-    st[6]  = vec2<u32>((l11 >> 24u) | (r0 << 8u),   (r0 >> 24u) | (r1 << 8u));
-    st[7]  = vec2<u32>((r1 >> 24u) | (r2 << 8u),    (r2 >> 24u) | (r3 << 8u));
-    st[8]  = vec2<u32>((r3 >> 24u) | (r4 << 8u),    (r4 >> 24u) | (r5 << 8u));
-    st[9]  = vec2<u32>((r5 >> 24u) | (r6 << 8u),    (r6 >> 24u) | (r7 << 8u));
-    st[10] = vec2<u32>((r7 >> 24u) | (r8 << 8u),    (r8 >> 24u) | (r9 << 8u));
-    st[11] = vec2<u32>((r9 >> 24u) | (r10 << 8u),   (r10 >> 24u) | (r11 << 8u));
-    st[12] = vec2<u32>((r11 >> 24u) | (lv_params.pad_byte << 8u), 0x80000000u);
+    for (var lane: u32 = 0u; lane < 6u; lane = lane + 1u) {
+        st[lane] = vec2<u32>(child_digests[lbase + lane * 2u], child_digests[lbase + lane * 2u + 1u]);
+        st[6u + lane] = vec2<u32>(child_digests[rbase + lane * 2u], child_digests[rbase + lane * 2u + 1u]);
+    }
+    st[12] = vec2<u32>(0x01u | (lv_params.pad_byte << 8u), 0x80000000u);
     for (var i: u32 = 13u; i < 25u; i = i + 1u) {
         st[i] = vec2<u32>(0u, 0u);
     }
@@ -290,14 +262,15 @@ fn sha3_384_single_block() {
 }
 
 // =============================================================================
-// Entry 4: Direct Depth-12 Bit-Transposed Keccak-f[1600] Witness Generator
+// Entry 4: Direct Depth-12 Coalesced 32-Pack Bit-Transposed Keccak-f[1600] Witness Gen
 // =============================================================================
 // Processes 16 packs (256 permutations) per workgroup (`pack_in_wg = tid >> 4`, `i = tid & 15`).
-// Batches 4 lanes at a time in 8 KiB LDS (0 bank conflicts via uniform broadcast) -> 100% coalesced writes!
+// Writes 100% COALESCED 32-pack groups: `slab[((local_layer * 2 + seg) * n_grp + grp) * 25600 + j * 16 + (q >> 1)]`
+// (each `j` occupies one exact 64-byte cacheline across 32 packs -> 100% coalesced Wave32 reads in GKR!).
 
 struct WitnessGenParams {
-    n_packs: u32,      // 2^(b - 4)
-    n_half_packs: u32, // 2^(b - 3) = 2 * n_packs
+    n_packs: u32,  // 2^(b - 4)
+    n_grp: u32,    // ceil(n_packs / 32)
     _pad0: u32,
     _pad1: u32,
 }
@@ -314,48 +287,62 @@ var<workgroup> tr_hi: array<u32, 1024>;
 
 fn store_4_lanes(
     layer: u32,
-    hp: u32,
-    n_half_packs: u32,
+    seg: u32,
+    grp: u32,
+    half_grp: u32,
+    n_grp: u32,
     lane_base: u32,
     count: u32,
+    tid: u32,
     pack_in_wg: u32,
     t: u32,
     in_bounds: bool,
     v0: vec2<u32>, v1: vec2<u32>, v2: vec2<u32>, v3: vec2<u32>,
 ) {
-    let pbase = pack_in_wg * 16u + t;
-    tr_lo[0u * 256u + pbase] = v0.x; tr_hi[0u * 256u + pbase] = v0.y;
-    tr_lo[1u * 256u + pbase] = v1.x; tr_hi[1u * 256u + pbase] = v1.y;
-    tr_lo[2u * 256u + pbase] = v2.x; tr_hi[2u * 256u + pbase] = v2.y;
-    tr_lo[3u * 256u + pbase] = v3.x; tr_hi[3u * 256u + pbase] = v3.y;
+    // Store transposed `[lx][k=t][pack_in_wg]` so writeout reads have ZERO LDS bank conflicts!
+    let pbase = t * 16u + pack_in_wg;
+    let z2 = vec2<u32>(0u, 0u);
+    let w0 = select(z2, v0, in_bounds);
+    let w1 = select(z2, v1, in_bounds);
+    let w2 = select(z2, v2, in_bounds);
+    let w3 = select(z2, v3, in_bounds);
+    tr_lo[0u * 256u + pbase] = w0.x; tr_hi[0u * 256u + pbase] = w0.y;
+    tr_lo[1u * 256u + pbase] = w1.x; tr_hi[1u * 256u + pbase] = w1.y;
+    tr_lo[2u * 256u + pbase] = w2.x; tr_hi[2u * 256u + pbase] = w2.y;
+    tr_lo[3u * 256u + pbase] = w3.x; tr_hi[3u * 256u + pbase] = w3.y;
     workgroupBarrier();
 
-    if (in_bounds) {
-        let z0 = t * 2u;
-        let z1 = z0 + 1u;
-        let is_slab1 = layer >= 6u;
-        let local_layer = select(layer, layer - 6u, is_slab1);
-        let hp_base = (local_layer * n_half_packs + hp) * 800u;
+    // 100% coalesced writeout with ZERO LDS bank conflicts!
+    let pair_q = tid & 7u;
+    let p0 = pair_q * 2u;
+    let p1 = p0 + 1u;
+    let z_slot = tid >> 3u; // 0..31
+    let is_slab1 = layer >= 6u;
+    let local_layer = select(layer, layer - 6u, is_slab1);
+    let grp_base = ((local_layer * 2u + seg) * n_grp + grp) * 25600u + half_grp * 8u + pair_q;
 
-        for (var lx: u32 = 0u; lx < count; lx = lx + 1u) {
-            let lds_base = lx * 256u + pack_in_wg * 16u;
-            var lo_out = 0u;
-            var hi_out = 0u;
-            for (var k: u32 = 0u; k < 16u; k = k + 1u) {
-                let wl = tr_lo[lds_base + k];
-                let wh = tr_hi[lds_base + k];
-                lo_out |= (((wl >> z0) & 1u) << k) | (((wl >> z1) & 1u) << (16u + k));
-                hi_out |= (((wh >> z0) & 1u) << k) | (((wh >> z1) & 1u) << (16u + k));
-            }
-            let lane = lane_base + lx;
-            let dst = hp_base + lane * 32u + t;
-            if (is_slab1) {
-                slab1[dst] = lo_out;
-                slab1[dst + 16u] = hi_out;
-            } else {
-                slab0[dst] = lo_out;
-                slab0[dst + 16u] = hi_out;
-            }
+    for (var lx: u32 = 0u; lx < count; lx = lx + 1u) {
+        let lx_base = lx * 256u;
+        var lo_out = 0u;
+        var hi_out = 0u;
+        for (var k: u32 = 0u; k < 16u; k = k + 1u) {
+            let row = lx_base + k * 16u;
+            let l0 = tr_lo[row + p0];
+            let l1 = tr_lo[row + p1];
+            let h0 = tr_hi[row + p0];
+            let h1 = tr_hi[row + p1];
+            lo_out |= (((l0 >> z_slot) & 1u) << k) | (((l1 >> z_slot) & 1u) << (16u + k));
+            hi_out |= (((h0 >> z_slot) & 1u) << k) | (((h1 >> z_slot) & 1u) << (16u + k));
+        }
+        let lane = lane_base + lx;
+        let j_lo = (lane << 6u) | z_slot;
+        let j_hi = (lane << 6u) | (32u + z_slot);
+        if (is_slab1) {
+            slab1[grp_base + j_lo * 16u] = lo_out;
+            slab1[grp_base + j_hi * 16u] = hi_out;
+        } else {
+            slab0[grp_base + j_lo * 16u] = lo_out;
+            slab0[grp_base + j_hi * 16u] = hi_out;
         }
     }
     workgroupBarrier();
@@ -372,8 +359,9 @@ fn keccak_witness_gen_depth12(
     let pack = wid.x * 16u + pack_in_wg;
     let in_bounds = pack < wg_params.n_packs;
     let perm = (pack << 4u) | i_in_pack;
-    let n_packs = wg_params.n_packs;
-    let n_half_packs = wg_params.n_half_packs;
+    let grp = wid.x >> 1u;
+    let half_grp = wid.x & 1u;
+    let n_grp = wg_params.n_grp;
 
     var a00 = vec2<u32>(0u); var a01 = vec2<u32>(0u); var a02 = vec2<u32>(0u); var a03 = vec2<u32>(0u); var a04 = vec2<u32>(0u);
     var a05 = vec2<u32>(0u); var a06 = vec2<u32>(0u); var a07 = vec2<u32>(0u); var a08 = vec2<u32>(0u); var a09 = vec2<u32>(0u);
@@ -442,16 +430,16 @@ fn keccak_witness_gen_depth12(
         let b04 = rlo(a24 ^ d4, 14u);
 
         let is_seg1 = r >= 12u;
+        let seg = select(0u, 1u, is_seg1);
         let layer = select(11u - r, 23u - r, is_seg1);
-        let hp = select(pack, n_packs + pack, is_seg1);
 
-        store_4_lanes(layer, hp, n_half_packs, 0u,  4u, pack_in_wg, i_in_pack, in_bounds, b00, b01, b02, b03);
-        store_4_lanes(layer, hp, n_half_packs, 4u,  4u, pack_in_wg, i_in_pack, in_bounds, b04, b05, b06, b07);
-        store_4_lanes(layer, hp, n_half_packs, 8u,  4u, pack_in_wg, i_in_pack, in_bounds, b08, b09, b10, b11);
-        store_4_lanes(layer, hp, n_half_packs, 12u, 4u, pack_in_wg, i_in_pack, in_bounds, b12, b13, b14, b15);
-        store_4_lanes(layer, hp, n_half_packs, 16u, 4u, pack_in_wg, i_in_pack, in_bounds, b16, b17, b18, b19);
-        store_4_lanes(layer, hp, n_half_packs, 20u, 4u, pack_in_wg, i_in_pack, in_bounds, b20, b21, b22, b23);
-        store_4_lanes(layer, hp, n_half_packs, 24u, 1u, pack_in_wg, i_in_pack, in_bounds, b24, zero, zero, zero);
+        store_4_lanes(layer, seg, grp, half_grp, n_grp, 0u,  4u, tid, pack_in_wg, i_in_pack, in_bounds, b00, b01, b02, b03);
+        store_4_lanes(layer, seg, grp, half_grp, n_grp, 4u,  4u, tid, pack_in_wg, i_in_pack, in_bounds, b04, b05, b06, b07);
+        store_4_lanes(layer, seg, grp, half_grp, n_grp, 8u,  4u, tid, pack_in_wg, i_in_pack, in_bounds, b08, b09, b10, b11);
+        store_4_lanes(layer, seg, grp, half_grp, n_grp, 12u, 4u, tid, pack_in_wg, i_in_pack, in_bounds, b12, b13, b14, b15);
+        store_4_lanes(layer, seg, grp, half_grp, n_grp, 16u, 4u, tid, pack_in_wg, i_in_pack, in_bounds, b16, b17, b18, b19);
+        store_4_lanes(layer, seg, grp, half_grp, n_grp, 20u, 4u, tid, pack_in_wg, i_in_pack, in_bounds, b20, b21, b22, b23);
+        store_4_lanes(layer, seg, grp, half_grp, n_grp, 24u, 1u, tid, pack_in_wg, i_in_pack, in_bounds, b24, zero, zero, zero);
 
         a00 = chi(b00, b01, b02) ^ vec2<u32>(RC_LO[r], RC_HI[r]);
         a01 = chi(b01, b02, b03); a02 = chi(b02, b03, b04); a03 = chi(b03, b04, b00); a04 = chi(b04, b00, b01);

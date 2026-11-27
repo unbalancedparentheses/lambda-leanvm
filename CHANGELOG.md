@@ -8,6 +8,13 @@ Chronological log of all verified research, engineering, hardware, and formal ve
 
 ## [Committed & Verified] — 2026-11-27
 
+### Track 2 GPU M2: `2,468 sigs/s` (`4.54 s`) RX 9060 XT `Keccak-WARP-v1` + Verified E2E `e2e_xmss_gpu`
+- Upgraded [`prototypes/keccak-warp-gpu/`](prototypes/keccak-warp-gpu/) + added [`src/bin/e2e_xmss_gpu.rs`](prototypes/keccak-warp-gpu/src/bin/e2e_xmss_gpu.rs) and [`notes/track2-wgpu-keccak-warp-v2.md`](notes/track2-wgpu-keccak-warp-v2.md).
+- **7/7 bit-exact verification suites PASS (0 mismatches)** on AMD RX 9060 XT (incl. Track 2 M7 lane-aligned Keccak-384 Merkle + full 12-layer `E256` Keccak GKR at `b=5, 6, 12`).
+- **Real RX 9060 XT wall-clock (`11,200` `leanXMSS` sigs / `2,083,200` standard 24-rd Keccaks):** **`12,424 ms` (M1) → `4,537.5 ms` (`2,468.3 sigs/s`!)** (**`2.74×` vs M1**, **`9.33×` vs M5 CPU**, **`3.53×` vs M8 CPU**, **`2.27×` faster than 128b-QROM `leanVM` CPU**!):
+  - **Cyclic-5 `GF(2^256)` $\alpha[j]$-reparameterization** cuts `pack_sc_eval` from 4 → 2 `e256_mul`s (`5,336 → 1,899 ms`, **`2.81×`**); fused `gkr_gpoly_r0` + 2-poly `gkr_r1_quad` (`5,894 → 1,798 ms`, **`3.28×`**); Depth-12 `E256` GKR **`11.66 s → 3.93 s` (`2.97×`)**; `WARP M=8` + Merkle **`94.9 ms` (`36.15×` vs CPU)**.
+  - Verified E2E binary `e2e_xmss_gpu`: proves `11,200` genuine `leanXMSS` sigs in **`4,821 ms` (`2,323.2 sigs/s`)**, standalone CPU verify `13.67 ms`, **4/4** 1-bit tamper tests rejected (`t=32` smoke-test L0 queries).
+
 ### Track 2 M8: Sub-1 MiB (`980.9 KiB`) 100b QROM & `700 sigs/s` (`16.00 s`) CPU Prover (`GFNI` + Batched Single-GKR + Fused `WARP-8`)
 - Upgraded [`prototypes/keccak-warp-v1/`](prototypes/keccak-warp-v1/) + [`notes/track2-milestone8-gfni-and-batched-gkr.md`](notes/track2-milestone8-gfni-and-batched-gkr.md).
 - **27/27 unit tests PASS** (`0` warnings) + **18/18** real E2E benchmark cases with full 20-bit PoW grinding and multi-batch tamper suite (batches 0, 3, 7 at 100b & 128b QROM).

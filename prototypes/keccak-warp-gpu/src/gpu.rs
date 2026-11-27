@@ -64,13 +64,13 @@ pub struct KeccakWarpGpu {
     pipe_warp8: wgpu::ComputePipeline,
     pipe_ntt_pad: wgpu::ComputePipeline,
     pipe_ntt_stage: wgpu::ComputePipeline,
-    pipe_gkr_g_poly: wgpu::ComputePipeline,
-    pipe_gkr_r0_sc: wgpu::ComputePipeline,
+    pipe_gkr_gpoly_r0: wgpu::ComputePipeline,
     pipe_gkr_r1_quad: wgpu::ComputePipeline,
     pipe_gkr_r1_lin: wgpu::ComputePipeline,
     pipe_gkr_r01_fold: wgpu::ComputePipeline,
     pipe_gkr_pack_sc: wgpu::ComputePipeline,
     pipe_gkr_pack_fold: wgpu::ComputePipeline,
+    pipe_gkr_gather_tail: wgpu::ComputePipeline,
     pipe_reduce_e256: wgpu::ComputePipeline,
 
     rmfe_buf: wgpu::Buffer,
@@ -102,12 +102,12 @@ fn dispatch_2d(total_wg: u32) -> (u32, u32) {
     }
 }
 
-pub fn build_lam_m4ri8(lam: &[E256], n_chunks: usize) -> Vec<[u32; 8]> {
-    let mut lut = vec![[0u32; 8]; n_chunks * 256];
-    for c in 0..n_chunks {
-        let base = c * 256;
-        for bit in 0..8 {
-            let w = lam[c * 8 + bit].to_u32x8();
+pub fn build_lam_m4ri4(lam: &[E256], n_nibbles: usize) -> Vec<[u32; 8]> {
+    let mut lut = vec![[0u32; 8]; n_nibbles * 16];
+    for c in 0..n_nibbles {
+        let base = c * 16;
+        for bit in 0..4 {
+            let w = lam[c * 4 + bit].to_u32x8();
             let step = 1usize << bit;
             for m in 0..step {
                 let p = lut[base + m];
@@ -144,52 +144,121 @@ pub fn build_warp8_m4ri_luts(beta_pows: &[E256; 8]) -> Vec<[u32; 8]> {
     out
 }
 
-pub fn build_e256_scalar_m4ri_lut(chal: E256) -> Vec<[u32; 8]> {
-    let mut out = vec![[0u32; 8]; 32 * 256];
-    for byte_idx in 0..32 {
-        let base = byte_idx * 256;
-        let limb_idx = byte_idx / 8;
-        let bit_in_limb_base = (byte_idx % 8) * 8;
-        for bit in 0..8 {
+/// Build the 64 nibbles x 16 = 1,024 E256 M4RI-4 LUT (32 KiB) for multiplying by scalar `chal`.
+pub fn build_e256_m4ri4(chal: E256) -> Vec<[u32; 8]> {
+    let mut lut = vec![[0u32; 8]; 1024];
+    for nib in 0..64 {
+        let base = nib * 16;
+        let bit_base = nib * 4;
+        let limb = bit_base >> 6;
+        let shift = bit_base & 63;
+        for bit in 0..4 {
             let mut limbs = [0u64; 4];
-            limbs[limb_idx] = 1u64 << (bit_in_limb_base + bit);
-            let basis = E256::from_limbs(limbs);
-            let w = (basis * chal).to_u32x8();
+            limbs[limb] = 1u64 << (shift + bit);
+            let w = (chal * E256::from_limbs(limbs)).to_u32x8();
             let step = 1usize << bit;
-            for j in 0..step {
-                let p = out[base + j];
-                out[base + j + step] = [
+            for m in 0..step {
+                let p = lut[base + m];
+                lut[base + m + step] = [
                     p[0] ^ w[0], p[1] ^ w[1], p[2] ^ w[2], p[3] ^ w[3],
                     p[4] ^ w[4], p[5] ^ w[5], p[6] ^ w[6], p[7] ^ w[7],
                 ];
             }
         }
     }
-    out
+    lut
 }
 
-/// Build the 4 x 512 = 2,048 E256 LUTs for fused 2-round fold `gkr_round01_fold`:
+/// Compute the cyclic-5 `GF(2^256)` reparameterization `alpha[0..1600]`, `alpha_inv[0..1600]`,
+/// and `lin_bias[0..1600]` such that:
+///   `alpha[along_x(j, 1)] * alpha[along_x(j, 2)] == lam_active[j]` for ALL `j in 0..1600`,
+///   and `sum_j (lin_bias[j] + s_tilde[j1]) * s_tilde[j2] == S_0`,
+/// cutting `gkr_pack_sc_eval` from 4 -> 2 `e256_mul`s per `(p, j)` (EXACT 2.00x reduction)!
+pub fn build_alpha_reparam(
+    lam_active: &[E256],
+    lam_w: &[E256],
+) -> (Vec<[u32; 8]>, Vec<E256>, Vec<[u32; 8]>) {
+    // Batch invert 1,600 denominators + 320 `p_sqrt`s with ONE single `E256::inv()`!
+    let mut vals = Vec::with_capacity(1920);
+    let mut p_sqrts = [E256::ZERO; 320];
+    let mut denoms = [E256::ZERO; 1600];
+    for y in 0..5 {
+        for z in 0..64 {
+            let idx5 = y * 64 + z;
+            let js = [
+                ((5 * y + 0) << 6) | z,
+                ((5 * y + 1) << 6) | z,
+                ((5 * y + 2) << 6) | z,
+                ((5 * y + 3) << 6) | z,
+                ((5 * y + 4) << 6) | z,
+            ];
+            let l = [
+                lam_active[js[0]],
+                lam_active[js[1]],
+                lam_active[js[2]],
+                lam_active[js[3]],
+                lam_active[js[4]],
+            ];
+            let p_sq = (l[0] * l[1] * l[2] * l[3] * l[4]).sqrt();
+            p_sqrts[idx5] = p_sq;
+            vals.push(p_sq);
+            let ds = [l[0] * l[2], l[1] * l[3], l[2] * l[4], l[3] * l[0], l[4] * l[1]];
+            for x in 0..5 {
+                denoms[js[x]] = ds[x];
+                vals.push(ds[x]);
+            }
+        }
+    }
+    // Montgomery batch inversion
+    let n = vals.len();
+    let mut pref = vec![E256::ONE; n];
+    pref[0] = vals[0];
+    for i in 1..n {
+        pref[i] = pref[i - 1] * vals[i];
+    }
+    let mut inv_acc = pref[n - 1].inv();
+    let mut invs = vec![E256::ZERO; n];
+    for i in (1..n).rev() {
+        invs[i] = inv_acc * pref[i - 1];
+        inv_acc = inv_acc * vals[i];
+    }
+    invs[0] = inv_acc;
+
+    let mut alpha_raw = vec![[0u32; 8]; 1600];
+    let mut alpha_inv = vec![E256::ZERO; 1600];
+    for y in 0..5 {
+        for z in 0..64 {
+            let idx5 = y * 64 + z;
+            let base = idx5 * 6;
+            let p_sq = p_sqrts[idx5];
+            let p_sq_inv = invs[base];
+            for x in 0..5 {
+                let j = ((5 * y + x) << 6) | z;
+                let a = p_sq * invs[base + 1 + x];
+                let a_inv = denoms[j] * p_sq_inv;
+                alpha_raw[j] = a.to_u32x8();
+                alpha_inv[j] = a_inv;
+            }
+        }
+    }
+    let mut lin_bias_raw = vec![[0u32; 8]; 1600];
+    for j in 0..1600 {
+        let j2 = along_x(j, 2);
+        lin_bias_raw[j] = ((lam_w[j] + lam_w[j2]) * alpha_inv[j2]).to_u32x8();
+    }
+    (alpha_raw, alpha_inv, lin_bias_raw)
+}
+
+/// Build the 4 x 16 = 64 E256 scaled basis vectors for `gkr_round01_fold` (2 KiB):
 ///   scales: `(1+c1)(1+c0)`, `(1+c1)*c0`, `c1*(1+c0)`, `c1*c0` x `w_next[0..16]`.
-pub fn build_round01_fold_luts(w_next: &[E256; 16], chal0: E256, chal1: E256) -> Vec<[u32; 8]> {
+pub fn build_round01_wscaled(w_next: &[E256; 16], chal0: E256, chal1: E256) -> Vec<[u32; 8]> {
     let c0b = E256::ONE + chal0;
     let c1b = E256::ONE + chal1;
     let scales = [c1b * c0b, c1b * chal0, chal1 * c0b, chal1 * chal0];
-    let mut out = vec![[0u32; 8]; 2048];
-    for (s_idx, &scale) in scales.iter().enumerate() {
-        let dst = &mut out[s_idx * 512..(s_idx + 1) * 512];
-        for half in 0..2 {
-            let base = half * 256;
-            for bit in 0..8 {
-                let w = (w_next[half * 8 + bit] * scale).to_u32x8();
-                let step = 1usize << bit;
-                for j in 0..step {
-                    let p = dst[base + j];
-                    dst[base + j + step] = [
-                        p[0] ^ w[0], p[1] ^ w[1], p[2] ^ w[2], p[3] ^ w[3],
-                        p[4] ^ w[4], p[5] ^ w[5], p[6] ^ w[6], p[7] ^ w[7],
-                    ];
-                }
-            }
+    let mut out = Vec::with_capacity(64);
+    for &scale in &scales {
+        for &w in w_next {
+            out.push((w * scale).to_u32x8());
         }
     }
     out
@@ -243,6 +312,7 @@ impl KeccakWarpGpu {
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/keccak_gkr_e256.wgsl").into()),
         });
 
+        assert_eq!(rmfe_tables().emb_all1, 0x00b1_b9b1u32, "RMFE_ONES constant mismatch!");
         let rmfe_tbl = build_gpu_rmfe_table();
         let rmfe_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("rmfe_tables"),
@@ -264,13 +334,13 @@ impl KeccakWarpGpu {
             pipe_warp8: make_pipe(&device, &mod_warp8, "warp8_accum", "warp8_accumulate"),
             pipe_ntt_pad: make_pipe(&device, &mod_ntt, "ntt_pad", "ntt_transpose_pad"),
             pipe_ntt_stage: make_pipe(&device, &mod_ntt, "ntt_stage", "ntt_stage"),
-            pipe_gkr_g_poly: make_pipe(&device, &mod_gkr, "gkr_g_poly", "gkr_g_poly"),
-            pipe_gkr_r0_sc: make_pipe(&device, &mod_gkr, "gkr_r0_sc", "gkr_round0_sc"),
-            pipe_gkr_r1_quad: make_pipe(&device, &mod_gkr, "gkr_r1_quad", "gkr_round1_sc_quad"),
-            pipe_gkr_r1_lin: make_pipe(&device, &mod_gkr, "gkr_r1_lin", "gkr_round1_sc_lin"),
+            pipe_gkr_gpoly_r0: make_pipe(&device, &mod_gkr, "gkr_gpoly_r0", "gkr_gpoly_r0"),
+            pipe_gkr_r1_quad: make_pipe(&device, &mod_gkr, "gkr_r1_quad", "gkr_r1_quad"),
+            pipe_gkr_r1_lin: make_pipe(&device, &mod_gkr, "gkr_r1_lin", "gkr_r1_lin"),
             pipe_gkr_r01_fold: make_pipe(&device, &mod_gkr, "gkr_r01_fold", "gkr_round01_fold"),
             pipe_gkr_pack_sc: make_pipe(&device, &mod_gkr, "gkr_pack_sc", "gkr_pack_sc_eval"),
             pipe_gkr_pack_fold: make_pipe(&device, &mod_gkr, "gkr_pack_fold", "gkr_pack_fold"),
+            pipe_gkr_gather_tail: make_pipe(&device, &mod_gkr, "gkr_gather_tail", "gkr_gather_tail"),
             pipe_reduce_e256: make_pipe(&device, &mod_gkr, "reduce_e256", "reduce_e256"),
             device,
             queue,
@@ -484,6 +554,249 @@ impl KeccakWarpGpu {
         (self.read_buffer_bytes(final_buf, DIGEST_BYTES as u64).try_into().unwrap(), ms)
     }
 
+    /// Build a full Keccak-384 Merkle tree in VRAM retaining all levels, returning `(root, levels, gpu_ms)`
+    /// so any set of Fiat-Shamir query indices can extract real authentication paths directly from VRAM!
+    pub fn build_merkle_384_vram_tree(
+        &self,
+        leaf_bufs: &[(&wgpu::Buffer, u32)],
+        stride_bytes: u32,
+        pad_byte: u8,
+    ) -> (Digest384, Vec<wgpu::Buffer>, f64) {
+        let stride_u32 = stride_bytes / 4;
+        let total_leaves: u32 = leaf_bufs.iter().map(|(_, n)| *n).sum();
+        assert!(total_leaves.is_power_of_two() && total_leaves >= 2);
+        let depth = total_leaves.trailing_zeros() as usize;
+
+        let mut level_bufs = Vec::with_capacity(depth + 1);
+        let mut cur = total_leaves;
+        for _ in 0..=depth {
+            level_bufs.push(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("merkle_lvl"),
+                size: (cur as u64) * 48,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }));
+            cur = (cur / 2).max(1);
+        }
+
+        let mut leaf_bgs = Vec::new();
+        let mut offset = 0u32;
+        for &(lbuf, count) in leaf_bufs {
+            let params = [count, stride_u32, pad_byte as u32, offset];
+            let p_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("leaf_p"), contents: bytemuck::cast_slice(&params), usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("leaf_bg"),
+                layout: &self.pipe_hash_leaves.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: p_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: lbuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: level_bufs[0].as_entire_binding() },
+                ],
+            });
+            leaf_bgs.push((bg, count));
+            offset += count;
+        }
+
+        let mut level_steps = Vec::with_capacity(depth);
+        let mut cur_nodes = total_leaves;
+        for lv in 0..depth {
+            let n_parents = cur_nodes / 2;
+            let params = [n_parents, pad_byte as u32, 0, 0];
+            let p_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("lv_p"), contents: bytemuck::cast_slice(&params), usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("lv_bg"),
+                layout: &self.pipe_hash_level.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: p_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: level_bufs[lv].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: level_bufs[lv + 1].as_entire_binding() },
+                ],
+            });
+            level_steps.push((bg, n_parents));
+            cur_nodes = n_parents;
+        }
+
+        let t0 = Instant::now();
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        for (bg, count) in &leaf_bgs {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.pipe_hash_leaves);
+            pass.set_bind_group(0, bg, &[]);
+            pass.dispatch_workgroups(count.div_ceil(128), 1, 1);
+        }
+        for (bg, n_parents) in &level_steps {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.pipe_hash_level);
+            pass.set_bind_group(0, bg, &[]);
+            pass.dispatch_workgroups(n_parents.div_ceil(128), 1, 1);
+        }
+        self.queue.submit(Some(enc.finish()));
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let root: Digest384 = self.read_buffer_bytes(&level_bufs[depth], DIGEST_BYTES as u64).try_into().unwrap();
+        (root, level_bufs, ms)
+    }
+
+    /// Extract ONLY the `query_indices` leaves + Keccak-384 Merkle sibling paths directly from VRAM
+    /// in a single batched copy encoder (zero full-tree readback!).
+    pub fn open_merkle_384_vram_queries(
+        &self,
+        leaf_bufs: &[(&wgpu::Buffer, u32)],
+        level_bufs: &[wgpu::Buffer],
+        stride_bytes: u32,
+        query_indices: &[usize],
+    ) -> (Vec<Vec<u8>>, Vec<Vec<Digest384>>) {
+        let depth = level_bufs.len() - 1;
+        let q_cnt = query_indices.len();
+        let leaf_sb = stride_bytes as u64;
+        let total_leaf_bytes = (q_cnt as u64) * leaf_sb;
+        let total_sib_bytes = (q_cnt as u64) * (depth as u64) * (DIGEST_BYTES as u64);
+
+        let rb_leaves = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("q_leaves_rb"), size: total_leaf_bytes.max(32),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+        });
+        let rb_sibs = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("q_sibs_rb"), size: total_sib_bytes.max(32),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+        });
+
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        for (qi, &leaf_idx) in query_indices.iter().enumerate() {
+            // Find which split buffer owns `leaf_idx`
+            let mut rem = leaf_idx as u32;
+            for &(lbuf, count) in leaf_bufs {
+                if rem < count {
+                    enc.copy_buffer_to_buffer(
+                        lbuf,
+                        (rem as u64) * leaf_sb,
+                        &rb_leaves,
+                        (qi as u64) * leaf_sb,
+                        leaf_sb,
+                    );
+                    break;
+                }
+                rem -= count;
+            }
+            let mut node = leaf_idx;
+            for lv in 0..depth {
+                let sib = node ^ 1;
+                let dst_off = ((qi * depth + lv) * DIGEST_BYTES) as u64;
+                enc.copy_buffer_to_buffer(
+                    &level_bufs[lv],
+                    (sib as u64) * (DIGEST_BYTES as u64),
+                    &rb_sibs,
+                    dst_off,
+                    DIGEST_BYTES as u64,
+                );
+                node >>= 1;
+            }
+        }
+        self.queue.submit(Some(enc.finish()));
+
+        let l_slice = rb_leaves.slice(0..total_leaf_bytes);
+        let s_slice = rb_sibs.slice(0..total_sib_bytes);
+        l_slice.map_async(wgpu::MapMode::Read, |_| {});
+        s_slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+
+        let l_raw = l_slice.get_mapped_range().unwrap();
+        let s_raw = s_slice.get_mapped_range().unwrap();
+        let mut leaves_out = Vec::with_capacity(q_cnt);
+        let mut paths_out = Vec::with_capacity(q_cnt);
+        for qi in 0..q_cnt {
+            let l0 = qi * stride_bytes as usize;
+            leaves_out.push(l_raw[l0..l0 + stride_bytes as usize].to_vec());
+            let mut path = Vec::with_capacity(depth);
+            for lv in 0..depth {
+                let s0 = (qi * depth + lv) * DIGEST_BYTES;
+                let d: Digest384 = s_raw[s0..s0 + DIGEST_BYTES].try_into().unwrap();
+                path.push(d);
+            }
+            paths_out.push(path);
+        }
+        drop(l_raw);
+        drop(s_raw);
+        rb_leaves.unmap();
+        rb_sibs.unmap();
+        (leaves_out, paths_out)
+    }
+
+    pub fn run_warp8_accum_and_merkle_tree(
+        &self,
+        cw_bufs: &[&wgpu::Buffer; 8],
+        block_len: u32,
+        lanes: u32,
+        beta_pows: &[E256; 8],
+        pad_byte: u8,
+    ) -> (Vec<wgpu::Buffer>, u32, Digest384, Vec<wgpu::Buffer>, f64, f64) {
+        let total_elems = (block_len as u64) * (lanes as u64);
+        let total_bytes = total_elems * 32;
+        let max_half = self.max_storage_binding.min(1024 * 1024 * 1024);
+        let n_splits: u32 = if total_bytes > max_half { 2 } else { 1 };
+        let leaves_per_split = block_len / n_splits;
+        let elems_per_split = (leaves_per_split as u64) * (lanes as u64);
+
+        let luts = build_warp8_m4ri_luts(beta_pows);
+        let lut_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("warp8_luts"), contents: bytemuck::cast_slice(&luts), usage: wgpu::BufferUsages::STORAGE,
+        });
+
+        let mut acc_bufs = Vec::with_capacity(n_splits as usize);
+        let mut dispatches = Vec::with_capacity(n_splits as usize);
+        for s in 0..n_splits {
+            let acc_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("acc_cw_split"), size: elems_per_split * 32,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
+            });
+            let params = [elems_per_split as u32, (s as u64 * elems_per_split) as u32, 0, 0];
+            let p_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("warp8_p"), contents: bytemuck::cast_slice(&params), usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("warp8_bg"),
+                layout: &self.pipe_warp8.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: p_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: lut_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: cw_bufs[0].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: cw_bufs[1].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: cw_bufs[2].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: cw_bufs[3].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: cw_bufs[4].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 7, resource: cw_bufs[5].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: cw_bufs[6].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 9, resource: cw_bufs[7].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 10, resource: acc_buf.as_entire_binding() },
+                ],
+            });
+            acc_bufs.push(acc_buf);
+            dispatches.push(bg);
+        }
+
+        let t0 = Instant::now();
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let (wx, wy) = dispatch_2d((elems_per_split as u32).div_ceil(1024));
+        for bg in &dispatches {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.pipe_warp8);
+            pass.set_bind_group(0, bg, &[]);
+            pass.dispatch_workgroups(wx, wy, 1);
+        }
+        self.queue.submit(Some(enc.finish()));
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let accum_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let leaf_refs: Vec<(&wgpu::Buffer, u32)> = acc_bufs.iter().map(|b| (b, leaves_per_split)).collect();
+        let (root, levels, merkle_ms) = self.build_merkle_384_vram_tree(&leaf_refs, lanes * 32, pad_byte);
+        (acc_bufs, leaves_per_split, root, levels, accum_ms, merkle_ms)
+    }
+
     pub fn encode_rs_k_vram(
         &self,
         witness_k_buf: &wgpu::Buffer,
@@ -522,7 +835,7 @@ impl KeccakWarpGpu {
             let n_groups = 1u32 << (log_n - d);
             let g_per_wg = 128u32 >> d;
             let (wx, wz) = dispatch_2d(n_groups.div_ceil(g_per_wg));
-            let wy = lanes.div_ceil(8);
+            let wy = lanes.div_ceil(16);
             let np = [log_n, level_hi, d, lanes, n_groups, 0, 0, 0];
             let np_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("ntt_p"), contents: bytemuck::cast_slice(&np), usage: wgpu::BufferUsages::UNIFORM,
@@ -543,11 +856,13 @@ impl KeccakWarpGpu {
         let t0 = Instant::now();
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
-            let (px, py) = dispatch_2d((total_elems as u32).div_ceil(256));
+            let r_tiles = block_len.div_ceil(16);
+            let (py, pz) = dispatch_2d(r_tiles);
+            let px = lanes.div_ceil(16);
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.pipe_ntt_pad);
             pass.set_bind_group(0, &pad_bg, &[]);
-            pass.dispatch_workgroups(px, py, 1);
+            pass.dispatch_workgroups(px, py, pz);
         }
         for (bg, wx, wy, wz) in &stages {
             let mut pass = enc.begin_compute_pass(&Default::default());
@@ -649,11 +964,13 @@ impl KeccakWarpGpu {
 
         let n_perms = 1usize << b;
         let n_packs = 1usize << (b - 4);
-        let n_half_packs = 2 * n_packs;
+        let n_grp = n_packs.div_ceil(32);
+        let n_grp16 = n_packs.div_ceil(16);
         let half1 = n_packs / 2;
+        let n_grp16_h = half1.div_ceil(16);
 
         // Persistent VRAM allocations reused across ALL 12 layers!
-        let slab_bytes = (6 * n_half_packs * 800 * 4) as u64;
+        let slab_bytes = (6 * 2 * n_grp * 25600 * 4) as u64;
         let slab0 = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gkr_slab0"), size: slab_bytes, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
         });
@@ -664,85 +981,74 @@ impl KeccakWarpGpu {
             label: Some("witness_k"), size: (n_perms * 64 * 8) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
         });
-        // HALF-SIZE `s_buf` thanks to fused 2-round fold! (419 MiB instead of 838 MiB at b=18!)
         let s_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gkr_sbuf_half"), size: (half1 * 1600 * 32) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
         });
 
-        let max_wg_g = (n_half_packs as u32).div_ceil(16).max(1);
-        let max_wg_r0 = (n_packs as u32).div_ceil(8).max(1);
-        let max_wg_r1l = (half1 as u32).div_ceil(16).max(1);
-        let max_wg_ps = (half1 as u32 / 2).clamp(1, 2048);
-        let partials_elems = ((max_wg_g * 47).max(max_wg_r0 * 141).max(max_wg_r1l * 96).max(max_wg_ps * 3)) as u64;
+        let max_ps_wgs = ((half1 / 2).div_ceil(128).max(1) * 25) as u32;
+        let partials_elems = (((n_grp16 as u32) * 141)
+            .max((n_grp16_h as u32) * 282)
+            .max(max_ps_wgs * 2)) as u64;
         let partials_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("gkr_partials"), size: partials_elems * 32, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false,
+            label: Some("gkr_partials"), size: partials_elems * 32,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
         });
         let out_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("gkr_out"), size: 519 * 32,
+            label: Some("gkr_out"), size: 512 * 32,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
         });
         let staging_rb = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("gkr_staging_rb"), size: 519 * 32,
+            label: Some("gkr_staging_rb"), size: (max_ps_wgs * 2).max(512) as u64 * 32,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
 
-        // Persistent mutable parameter/LUT buffers updated via `queue.write_buffer` (ZERO Vulkan allocs in loops!)
         let uniform_a = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("u_a"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+        });
+        let uniform_pf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("u_pf"), size: 48, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
         let uniform_red = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("u_red"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
-        // Dedicated uniform buffers for single-submit batched Round-1 (Q00, Q11, Q01, LIN -> 1 submit, 1 readback!)
-        let u_r1_q0 = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("ur1q0"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let u_r1_q1 = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("ur1q1"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let u_r1_q2 = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("ur1q2"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let u_r1_lin = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("ur1l"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let u_red_0 = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("ured0"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let u_red_1 = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("ured1"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let u_red_2 = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("ured2"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let u_red_3 = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("ured3"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let u_red_1 = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ured1"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+        });
         let lam_m4ri_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lam_m4ri"), size: (200 * 256 * 32) as u64,
+            label: Some("lam_m4ri4"), size: (400 * 16 * 32) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+        });
+        let tail_rb_size = (32.min(half1) * 1600 * 32) as u64;
+        let tail_gpu_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gkr_tail_gpu"), size: tail_rb_size.max(32),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false,
+        });
+        let tail_rb = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gkr_tail_rb"), size: tail_rb_size.max(32),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
         let eq_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("eq_buf"), size: (n_half_packs * 32) as u64,
+            label: Some("eq_buf"), size: (n_packs * 32) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
-        let lam_act_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lam_act"), size: (1600 * 32) as u64,
+        let fold01_wscaled_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("f01_wscaled"), size: (64 * 32) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
-        let lam_w_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lam_w"), size: (1600 * 32) as u64,
+        let alpha_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("alpha_buf"), size: (1600 * 32) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
-        let fold01_lut_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("f01_lut"), size: (2048 * 32) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
-        });
-        let chal_lut_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("chal_lut"), size: (32 * 256 * 32) as u64,
+        let lin_bias_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lin_bias_buf"), size: (1600 * 32) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
         });
 
         // Pre-create reusable bind groups for slab0 & slab1!
         let make_slab_bgs = |slab: &wgpu::Buffer| {
             let bg_gp = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("gp_bg"), layout: &self.pipe_gkr_g_poly.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: uniform_a.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: slab.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: lam_m4ri_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: eq_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: self.rmfe_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: partials_buf.as_entire_binding() },
-                ],
-            });
-            let bg_r0 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("r0_bg"), layout: &self.pipe_gkr_r0_sc.get_bind_group_layout(0),
+                label: Some("gp_bg"), layout: &self.pipe_gkr_gpoly_r0.get_bind_group_layout(0),
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: uniform_a.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: slab.as_entire_binding() },
@@ -763,72 +1069,54 @@ impl KeccakWarpGpu {
                     wgpu::BindGroupEntry { binding: 5, resource: partials_buf.as_entire_binding() },
                 ],
             });
-            (bg_gp, bg_r0, bg_r1q)
-        };
-        let (bg_gp0, bg_r0_0, bg_r1q_0_unused) = make_slab_bgs(&slab0);
-        let (bg_gp1, bg_r0_1, bg_r1q_1_unused) = make_slab_bgs(&slab1);
-
-        let make_r1_batch_bgs = |slab: &wgpu::Buffer| {
-            let mk_q = |ub: &wgpu::Buffer| {
-                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("r1q_bg"), layout: &self.pipe_gkr_r1_quad.get_bind_group_layout(0),
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: slab.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 2, resource: lam_m4ri_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 3, resource: eq_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 4, resource: self.rmfe_buf.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 5, resource: partials_buf.as_entire_binding() },
-                    ],
-                })
-            };
-            let bgl = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            let bg_r1l = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("r1l_bg"), layout: &self.pipe_gkr_r1_lin.get_bind_group_layout(0),
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: u_r1_lin.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 0, resource: uniform_a.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: slab.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 2, resource: lam_m4ri_buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 3, resource: eq_buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 5, resource: partials_buf.as_entire_binding() },
                 ],
             });
-            ([mk_q(&u_r1_q0), mk_q(&u_r1_q1), mk_q(&u_r1_q2)], bgl)
-        };
-        let (bg_r1q_0, bg_r1l_0) = make_r1_batch_bgs(&slab0);
-        let (bg_r1q_1, bg_r1l_1) = make_r1_batch_bgs(&slab1);
-        let _ = (bg_r1q_0_unused, bg_r1q_1_unused);
-
-        let make_f01_bg = |slab: &wgpu::Buffer| {
-            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            let bg_f01 = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("f01_bg"), layout: &self.pipe_gkr_r01_fold.get_bind_group_layout(0),
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: uniform_a.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: slab.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: fold01_lut_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: s_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: fold01_wscaled_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: alpha_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: s_buf.as_entire_binding() },
                 ],
-            })
+            });
+            (bg_gp, bg_r1q, bg_r1l, bg_f01)
         };
-        let bg_f01_0 = make_f01_bg(&slab0);
-        let bg_f01_1 = make_f01_bg(&slab1);
+        let (bg_gp0, bg_r1q_0, bg_r1l_0, bg_f01_0) = make_slab_bgs(&slab0);
+        let (bg_gp1, bg_r1q_1, bg_r1l_1, bg_f01_1) = make_slab_bgs(&slab1);
 
         let bg_ps = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ps_bg"), layout: &self.pipe_gkr_pack_sc.get_bind_group_layout(0),
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: uniform_a.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: s_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: lam_act_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: lam_w_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: eq_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: partials_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: eq_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: lin_bias_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: partials_buf.as_entire_binding() },
             ],
         });
         let bg_pf = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pf_bg"), layout: &self.pipe_gkr_pack_fold.get_bind_group_layout(0),
             entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform_pf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: s_buf.as_entire_binding() },
+            ],
+        });
+        let bg_gt = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gt_bg"), layout: &self.pipe_gkr_gather_tail.get_bind_group_layout(0),
+            entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: uniform_a.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: chal_lut_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: s_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: s_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: tail_gpu_buf.as_entire_binding() },
             ],
         });
         let make_red_bg = |ub: &wgpu::Buffer| {
@@ -842,32 +1130,12 @@ impl KeccakWarpGpu {
             })
         };
         let bg_red = make_red_bg(&uniform_red);
-        let bg_red_r1 = [make_red_bg(&u_red_0), make_red_bg(&u_red_1), make_red_bg(&u_red_2), make_red_bg(&u_red_3)];
+        let bg_red_1 = make_red_bg(&u_red_1);
 
-        // Helper closure: dispatch + reduce + copy to staging + readback
-        let dispatch_and_read = |pipe: &wgpu::ComputePipeline, bg: &wgpu::BindGroup, u_vals: [u32; 4], n_wg: u32, stride: u32| -> Vec<E256> {
-            self.queue.write_buffer(&uniform_a, 0, bytemuck::cast_slice(&u_vals));
-            let red_u = [n_wg, stride, 0, 0];
-            self.queue.write_buffer(&uniform_red, 0, bytemuck::cast_slice(&red_u));
-            let mut enc = self.device.create_command_encoder(&Default::default());
-            {
-                let mut pass = enc.begin_compute_pass(&Default::default());
-                pass.set_pipeline(pipe);
-                pass.set_bind_group(0, bg, &[]);
-                pass.dispatch_workgroups(n_wg, 1, 1);
-                pass.set_pipeline(&self.pipe_reduce_e256);
-                pass.set_bind_group(0, &bg_red, &[]);
-                pass.dispatch_workgroups(stride.div_ceil(64), 1, 1);
-            }
-            enc.copy_buffer_to_buffer(&out_buf, 0, &staging_rb, 0, (stride as u64) * 32);
-            self.queue.submit(Some(enc.finish()));
-            self.read_staging_e256(&staging_rb, stride as usize)
-        };
-
-        // Step A: 24-round Keccak-f[1600] depth-12 witness generation in VRAM
+        // Step A: 24-round Keccak-f[1600] depth-12 coalesced 32-pack witness generation in VRAM
         let t_wg = Instant::now();
         {
-            let wg_p = [n_packs as u32, n_half_packs as u32, 0, 0];
+            let wg_p = [n_packs as u32, n_grp as u32, 0, 0];
             self.queue.write_buffer(&uniform_a, 0, bytemuck::cast_slice(&wg_p));
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("wg_bg"), layout: &self.pipe_witness_gen.get_bind_group_layout(0),
@@ -913,7 +1181,6 @@ impl KeccakWarpGpu {
         for lane in 0..2 {
             for z in 0..64 { lambda_out[(lane << 6) | z] = eq_ol[lane] * eq_out_bit[z]; }
         }
-        let lambda_out_scaled: Vec<E256> = lambda_out[..128].iter().map(|&v| v * alpha_seg).collect();
 
         let mut w_cur: [E256; 16] = eq_table_e256(&r_inpack).try_into().unwrap();
         let mut r_cur = Vec::with_capacity(b - 3);
@@ -929,54 +1196,58 @@ impl KeccakWarpGpu {
 
         // Step C: 12 GKR Layers
         for d in 0..12usize {
-            let (bg_gp, bg_r0, bg_r1q, bg_r1l, bg_f01) = if d < 6 {
-                (&bg_gp0, &bg_r0_0, &bg_r1q_0, &bg_r1l_0, &bg_f01_0)
+            let (bg_gp, bg_r1q, bg_r1l, bg_f01) = if d < 6 {
+                (&bg_gp0, &bg_r1q_0, &bg_r1l_0, &bg_f01_0)
             } else {
-                (&bg_gp1, &bg_r0_1, &bg_r1q_1, &bg_r1l_1, &bg_f01_1)
+                (&bg_gp1, &bg_r1q_1, &bg_r1l_1, &bg_f01_1)
             };
             let local_layer = (d % 6) as u32;
-            let layer_u32_offset = local_layer * (n_half_packs as u32) * 800u32;
 
             let t_prep = Instant::now();
-            let eq_hp: Vec<E256> = if d == 0 {
-                let ep = eq_table_e256(&r_pack);
-                let mut v = Vec::with_capacity(n_half_packs);
-                v.extend_from_slice(&ep);
-                for &e in &ep { v.push(e * alpha_seg); }
-                v
+            let eq_rest_r0: Vec<E256> = if d == 0 {
+                eq_table_e256(&r_pack)
             } else {
-                eq_table_e256(&r_cur)
+                eq_table_e256(&r_cur[1..])
             };
-            let eq_hp_raw: Vec<[u32; 8]> = eq_hp.iter().map(|v| v.to_u32x8()).collect();
-            self.queue.write_buffer(&eq_buf, 0, bytemuck::cast_slice(&eq_hp_raw));
-            let lam_m4ri = build_lam_m4ri8(&lam_cur, 200);
+            let eq_rest_raw: Vec<[u32; 8]> = eq_rest_r0.iter().map(|v| v.to_u32x8()).collect();
+            self.queue.write_buffer(&eq_buf, 0, bytemuck::cast_slice(&eq_rest_raw));
+            let lam_m4ri = build_lam_m4ri4(&lam_cur, 400);
             self.queue.write_buffer(&lam_m4ri_buf, 0, bytemuck::cast_slice(&lam_m4ri));
             tm.host_glue_ms += t_prep.elapsed().as_secs_f64() * 1e3;
 
-            // 5a: G_d(X) on GPU (32 half-packs/WG 8x32 butterfly M4RI-8)
+            // 5a + 5b FUSED: `G_d(X) + Round-0 Sumcheck` in ONE coalesced 18 KiB SoA-64 M4RI-4 butterfly pass!
             let t_gp = Instant::now();
-            let g_poly: [E256; 47] = if d == 0 {
-                let g0 = dispatch_and_read(
-                    &self.pipe_gkr_g_poly, bg_gp,
-                    [layer_u32_offset, 0, n_packs as u32, 100],
-                    (n_packs as u32).div_ceil(32).max(1), 47,
-                );
-                let lam_out_m4ri = build_lam_m4ri8(&lambda_out, 16);
+            let run_gpoly_r0 = |n_lanes: u32| -> Vec<E256> {
+                self.queue.write_buffer(&uniform_a, 0, bytemuck::cast_slice(&[local_layer, n_packs as u32, n_grp as u32, n_lanes]));
+                self.queue.write_buffer(&uniform_red, 0, bytemuck::cast_slice(&[n_grp16 as u32, 141u32, 0u32, 0u32]));
+                let mut enc = self.device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&self.pipe_gkr_gpoly_r0);
+                    pass.set_bind_group(0, bg_gp, &[]);
+                    pass.dispatch_workgroups(n_grp16 as u32, 3, 1);
+                    pass.set_pipeline(&self.pipe_reduce_e256);
+                    pass.set_bind_group(0, &bg_red, &[]);
+                    pass.dispatch_workgroups(141u32.div_ceil(64), 1, 1);
+                }
+                enc.copy_buffer_to_buffer(&out_buf, 0, &staging_rb, 0, 141 * 32);
+                self.queue.submit(Some(enc.finish()));
+                self.read_staging_e256(&staging_rb, 141)
+            };
+
+            let (g_poly, r0_mid, r0_out_opt): ([E256; 47], Vec<E256>, Option<Vec<E256>>) = if d == 0 {
+                let res_m = run_gpoly_r0(25);
+                let lam_out_m4ri = build_lam_m4ri4(&lambda_out, 32);
                 self.queue.write_buffer(&lam_m4ri_buf, 0, bytemuck::cast_slice(&lam_out_m4ri));
-                let g1 = dispatch_and_read(
-                    &self.pipe_gkr_g_poly, bg_gp,
-                    [layer_u32_offset, n_packs as u32, n_packs as u32, 8],
-                    (n_packs as u32).div_ceil(32).max(1), 47,
-                );
-                // Restore lam_mid M4RI for round0_sc
-                self.queue.write_buffer(&lam_m4ri_buf, 0, bytemuck::cast_slice(&lam_m4ri));
-                core::array::from_fn(|i| g0[i] + g1[i])
+                let res_o = run_gpoly_r0(2);
+                let g: [E256; 47] = core::array::from_fn(|i| res_m[i] + alpha_seg * res_o[47 + i]);
+                (g, res_m, Some(res_o))
             } else {
-                dispatch_and_read(
-                    &self.pipe_gkr_g_poly, bg_gp,
-                    [layer_u32_offset, 0, n_half_packs as u32, 100],
-                    (n_half_packs as u32).div_ceil(32).max(1), 47,
-                ).try_into().unwrap()
+                let res = run_gpoly_r0(25);
+                let r0_var = r_cur[0];
+                let one_p_r0 = E256::ONE + r0_var;
+                let g: [E256; 47] = core::array::from_fn(|i| one_p_r0 * res[i] + r0_var * res[47 + i]);
+                (g, res, None)
             };
             tm.g_poly_ms += t_gp.elapsed().as_secs_f64() * 1e3;
 
@@ -1005,38 +1276,42 @@ impl KeccakWarpGpu {
             let num_pack_rounds = b - 3;
             let mut sumcheck_msgs = Vec::with_capacity(num_pack_rounds + 11);
             let mut f_pack = Vec::with_capacity(num_pack_rounds);
-            tm.host_glue_ms += t_mid.elapsed().as_secs_f64() * 1e3;
 
-            // 5b: Round 0 sumcheck on GPU (16 packs/WG 8x32 butterfly ZERO-E256-mul)
-            let t_r0 = Instant::now();
-            let n_wg_r0 = (n_packs as u32).div_ceil(16).max(1);
+            // Round-0 sumcheck message directly from fused `(S_0, S_1, S_inf)` — ZERO extra GPU pass!
+            let eval47 = |s: &[E256]| -> E256 {
+                let arr: [E256; 47] = s.try_into().unwrap();
+                eval_poly47_e256(&arr, tau)
+            };
             let msg0 = if d == 0 {
-                let r_a = dispatch_and_read(&self.pipe_gkr_r0_sc, bg_r0, [layer_u32_offset, n_packs as u32, 100, 1], n_wg_r0, 141);
-                let lam_os_m4ri = build_lam_m4ri8(&lambda_out_scaled, 16);
-                self.queue.write_buffer(&lam_m4ri_buf, 0, bytemuck::cast_slice(&lam_os_m4ri));
-                let r_b = dispatch_and_read(&self.pipe_gkr_r0_sc, bg_r0, [layer_u32_offset, n_packs as u32, 8, 2], n_wg_r0, 141);
-                let p0: [E256; 47] = r_a[0..47].try_into().unwrap();
-                let px: [E256; 47] = core::array::from_fn(|i| r_a[47 + i] + r_b[47 + i]);
-                let px1: [E256; 47] = core::array::from_fn(|i| r_a[94 + i] + r_b[94 + i]);
+                let res_o = r0_out_opt.as_ref().unwrap();
+                let (s0_m, s1_m, sinf_m) = (eval47(&r0_mid[0..47]), eval47(&r0_mid[47..94]), eval47(&r0_mid[94..141]));
+                let slin_m = s0_m + s1_m + sinf_m;
+                let sx_m = s0_m + slin_m.times_x() + sinf_m.times_x2();
+                let sx1_m = sx_m + s0_m + s1_m;
+
+                let (s0_o, s1_o, sinf_o) = (eval47(&res_o[0..47]), eval47(&res_o[47..94]), eval47(&res_o[94..141]));
+                let slin_o = s0_o + s1_o + sinf_o;
+                let sx_o = s0_o + slin_o.times_x() + sinf_o.times_x2();
+                let sx1_o = sx_o + s0_o + s1_o;
+
                 Deg3Msg {
-                    g0: eval_poly47_e256(&p0, tau),
-                    gx: eval_poly47_e256(&px, tau),
-                    gx1: eval_poly47_e256(&px1, tau),
+                    g0: s0_m,
+                    gx: (sx_m + sx_m.times_x()) + alpha_seg * sx_o.times_x(),
+                    gx1: sx1_m.times_x() + alpha_seg * (sx1_o + sx1_o.times_x()),
                 }
             } else {
-                let r = dispatch_and_read(&self.pipe_gkr_r0_sc, bg_r0, [layer_u32_offset, n_packs as u32, 100, 0], n_wg_r0, 141);
-                let p0: [E256; 47] = r[0..47].try_into().unwrap();
-                let px: [E256; 47] = r[47..94].try_into().unwrap();
-                let px1: [E256; 47] = r[94..141].try_into().unwrap();
+                let r0_var = r_cur[0];
+                let (s0, s1, sinf) = (eval47(&r0_mid[0..47]), eval47(&r0_mid[47..94]), eval47(&r0_mid[94..141]));
+                let slin = s0 + s1 + sinf;
+                let sx = s0 + slin.times_x() + sinf.times_x2();
+                let sx1 = sx + s0 + s1;
                 Deg3Msg {
-                    g0: eval_poly47_e256(&p0, tau),
-                    gx: eval_poly47_e256(&px, tau),
-                    gx1: eval_poly47_e256(&px1, tau),
+                    g0: (E256::ONE + r0_var) * s0,
+                    gx: (E256::ONE + r0_var + E256::from(K::X)) * sx,
+                    gx1: (r0_var + E256::from(K::X)) * sx1,
                 }
             };
-            tm.round0_sc_ms += t_r0.elapsed().as_secs_f64() * 1e3;
 
-            let t_r0g = Instant::now();
             tr.absorb_e256(msg0.g0); tr.absorb_e256(msg0.gx); tr.absorb_e256(msg0.gx1);
             sumcheck_msgs.push(msg0);
             let chal0 = tr.challenge_e256();
@@ -1054,64 +1329,49 @@ impl KeccakWarpGpu {
             };
             let lam_w: Vec<E256> = lam_active.iter().map(|&l| l * w_sum).collect();
             let mut eq_cur: Vec<E256> = if d == 0 {
-                eq_table_e256(&r_pack)
+                eq_rest_r0
             } else {
-                (0..n_packs).map(|p| eq_hp[p] + (eq_hp[p] + eq_hp[p + n_packs]) * chal0).collect()
+                let scale0 = E256::ONE + r_cur[0] + chal0;
+                eq_rest_r0.iter().map(|&e| e * scale0).collect()
             };
 
-            // Upload eq_cur (size n_packs) and lam_active M4RI (for d==0 it changed; for d>=1 lam_m4ri_buf ALREADY has it!)
-            let eq_cur_raw: Vec<[u32; 8]> = eq_cur.iter().map(|v| v.to_u32x8()).collect();
-            self.queue.write_buffer(&eq_buf, 0, bytemuck::cast_slice(&eq_cur_raw));
+            // Upload eq_r1_rest (size half1) and lam_active M4RI (for d==0 it changed; for d>=1 lam_m4ri_buf ALREADY has it!)
+            let eq_r1_rest_raw: Vec<[u32; 8]> = (0..half1).map(|p| (eq_cur[p] + eq_cur[p + half1]).to_u32x8()).collect();
+            self.queue.write_buffer(&eq_buf, 0, bytemuck::cast_slice(&eq_r1_rest_raw));
             if d == 0 {
-                let lam_act_m4ri = build_lam_m4ri8(&lam_active, 200);
+                let lam_act_m4ri = build_lam_m4ri4(&lam_active, 400);
                 self.queue.write_buffer(&lam_m4ri_buf, 0, bytemuck::cast_slice(&lam_act_m4ri));
             }
-            let lam_act_raw: Vec<[u32; 8]> = lam_active.iter().map(|v| v.to_u32x8()).collect();
-            let lam_w_raw: Vec<[u32; 8]> = lam_w.iter().map(|v| v.to_u32x8()).collect();
-            self.queue.write_buffer(&lam_act_buf, 0, bytemuck::cast_slice(&lam_act_raw));
-            self.queue.write_buffer(&lam_w_buf, 0, bytemuck::cast_slice(&lam_w_raw));
-            tm.host_glue_ms += t_r0g.elapsed().as_secs_f64() * 1e3;
+            tm.host_glue_ms += t_mid.elapsed().as_secs_f64() * 1e3;
 
-            // 5b-2: ROUND 1 DIRECTLY FROM u16 PACKS — 16 pairs/WG, ALL 4 PASSES IN ONE SINGLE SUBMIT + 1 READBACK!
+            // 5b-2: 2-POLY ROUND 1 DIRECTLY FROM COALESCED u16 PACKS — 16-pack 24-VGPR SoA64 M4RI4!
             let t_r1 = Instant::now();
-            let n_wg_r1q = (half1 as u32).div_ceil(16).max(1);
-            let n_wg_r1l = (half1 as u32).div_ceil(16).max(1);
-
-            self.queue.write_buffer(&u_r1_q0, 0, bytemuck::cast_slice(&[layer_u32_offset, n_packs as u32, half1 as u32, 0u32]));
-            self.queue.write_buffer(&u_r1_q1, 0, bytemuck::cast_slice(&[layer_u32_offset, n_packs as u32, half1 as u32, 1u32]));
-            self.queue.write_buffer(&u_r1_q2, 0, bytemuck::cast_slice(&[layer_u32_offset, n_packs as u32, half1 as u32, 2u32]));
-            self.queue.write_buffer(&u_r1_lin, 0, bytemuck::cast_slice(&[layer_u32_offset, n_packs as u32, half1 as u32, 0u32]));
-            self.queue.write_buffer(&u_red_0, 0, bytemuck::cast_slice(&[n_wg_r1q, 141u32, 0u32, 0u32]));
-            self.queue.write_buffer(&u_red_1, 0, bytemuck::cast_slice(&[n_wg_r1q, 141u32, 141u32, 0u32]));
-            self.queue.write_buffer(&u_red_2, 0, bytemuck::cast_slice(&[n_wg_r1q, 141u32, 282u32, 0u32]));
-            self.queue.write_buffer(&u_red_3, 0, bytemuck::cast_slice(&[n_wg_r1l, 96u32, 423u32, 0u32]));
+            self.queue.write_buffer(&uniform_a, 0, bytemuck::cast_slice(&[local_layer, n_grp as u32, half1 as u32, 0u32]));
+            self.queue.write_buffer(&uniform_red, 0, bytemuck::cast_slice(&[n_grp16_h as u32, 282u32, 0u32, 0u32]));
+            self.queue.write_buffer(&u_red_1, 0, bytemuck::cast_slice(&[n_grp16_h as u32, 32u32, 282u32, 0u32]));
 
             let mut enc = self.device.create_command_encoder(&Default::default());
-            for pass_k in 0..3usize {
+            {
                 let mut pass = enc.begin_compute_pass(&Default::default());
                 pass.set_pipeline(&self.pipe_gkr_r1_quad);
-                pass.set_bind_group(0, &bg_r1q[pass_k], &[]);
-                pass.dispatch_workgroups(n_wg_r1q, 1, 1);
+                pass.set_bind_group(0, bg_r1q, &[]);
+                pass.dispatch_workgroups(n_grp16_h as u32, 6, 1);
                 pass.set_pipeline(&self.pipe_reduce_e256);
-                pass.set_bind_group(0, &bg_red_r1[pass_k], &[]);
-                pass.dispatch_workgroups(141u32.div_ceil(64), 1, 1);
+                pass.set_bind_group(0, &bg_red, &[]);
+                pass.dispatch_workgroups(282u32.div_ceil(64), 1, 1);
             }
             {
                 let mut pass = enc.begin_compute_pass(&Default::default());
                 pass.set_pipeline(&self.pipe_gkr_r1_lin);
                 pass.set_bind_group(0, bg_r1l, &[]);
-                pass.dispatch_workgroups(n_wg_r1l, 1, 1);
+                pass.dispatch_workgroups(n_grp16_h as u32, 1, 1);
                 pass.set_pipeline(&self.pipe_reduce_e256);
-                pass.set_bind_group(0, &bg_red_r1[3], &[]);
-                pass.dispatch_workgroups(96u32.div_ceil(64), 1, 1);
+                pass.set_bind_group(0, &bg_red_1, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
             }
-            enc.copy_buffer_to_buffer(&out_buf, 0, &staging_rb, 0, 519 * 32);
+            enc.copy_buffer_to_buffer(&out_buf, 0, &staging_rb, 0, 314 * 32);
             self.queue.submit(Some(enc.finish()));
-            let r1_all = self.read_staging_e256(&staging_rb, 519);
-            let q00 = &r1_all[0..141];
-            let q11 = &r1_all[141..282];
-            let q01 = &r1_all[282..423];
-            let lin = &r1_all[423..519];
+            let r1_all = self.read_staging_e256(&staging_rb, 314);
 
             let c0 = chal0;
             let c0b = E256::ONE + c0;
@@ -1119,33 +1379,34 @@ impl KeccakWarpGpu {
             let c0b_sq = c0b.square();
             let c0_c0b = c0 * c0b;
 
-            let eval_3 = |v: &[E256]| -> (E256, E256, E256) {
-                let a0: [E256; 47] = v[0..47].try_into().unwrap();
-                let ax: [E256; 47] = v[47..94].try_into().unwrap();
-                let ax1: [E256; 47] = v[94..141].try_into().unwrap();
-                (eval_poly47_e256(&a0, tau), eval_poly47_e256(&ax, tau), eval_poly47_e256(&ax1, tau))
-            };
-            let (q00_0, q00_x, q00_x1) = eval_3(&q00);
-            let (q11_0, q11_x, q11_x1) = eval_3(&q11);
-            let (q01_0, q01_x, q01_x1) = eval_3(&q01);
+            let q00_0   = eval47(&r1_all[0..47]);
+            let q00_inf = eval47(&r1_all[47..94]);
+            let q11_0   = eval47(&r1_all[94..141]);
+            let q11_inf = eval47(&r1_all[141..188]);
+            let q01_0   = eval47(&r1_all[188..235]);
+            let q01_inf = eval47(&r1_all[235..282]);
+            let lin = &r1_all[282..314];
 
-            let mut lin0 = [E256::ZERO; 3];
-            let mut lin1 = [E256::ZERO; 3];
-            for k in 0..3 {
-                let mut a0 = E256::ZERO;
-                let mut a1 = E256::ZERO;
-                for i in 0..16 {
-                    let wi = w_sum * w_next[i];
-                    a0 += wi * lin[k * 16 + i];
-                    a1 += wi * lin[(3 + k) * 16 + i];
-                }
-                lin0[k] = a0;
-                lin1[k] = a1;
+            let mut lin0 = E256::ZERO;
+            let mut lin1 = E256::ZERO;
+            for i in 0..16 {
+                let wi = w_sum * w_next[i];
+                lin0 += wi * lin[i];
+                lin1 += wi * lin[16 + i];
             }
+            let r1_var = if d == 0 { r_pack[0] } else { r_cur[1] };
+            assert_ne!(r1_var, E256::ZERO);
+            let s0_r1 = c0b * lin0 + c0 * lin1 + c0b_sq * q00_0 + c0_sq * q11_0 + c0_c0b * q01_0;
+            let sinf_r1 = c0b_sq * q00_inf + c0_sq * q11_inf + c0_c0b * q01_inf;
+            let g0_r1 = (E256::ONE + r1_var) * s0_r1;
+            let s1_r1 = (sc_claim + g0_r1) * r1_var.inv();
+            let slin_r1 = s0_r1 + s1_r1 + sinf_r1;
+            let sx_r1 = s0_r1 + slin_r1.times_x() + sinf_r1.times_x2();
+            let sx1_r1 = sx_r1 + s0_r1 + s1_r1;
             let msg1 = Deg3Msg {
-                g0: c0b * lin0[0] + c0 * lin1[0] + c0b_sq * q00_0 + c0_sq * q11_0 + c0_c0b * q01_0,
-                gx: c0b * lin0[1] + c0 * lin1[1] + c0b_sq * q00_x + c0_sq * q11_x + c0_c0b * q01_x,
-                gx1: c0b * lin0[2] + c0 * lin1[2] + c0b_sq * q00_x1 + c0_sq * q11_x1 + c0_c0b * q01_x1,
+                g0: g0_r1,
+                gx: (E256::ONE + r1_var + E256::from(K::X)) * sx_r1,
+                gx1: (r1_var + E256::from(K::X)) * sx1_r1,
             };
             tm.round1_sc_ms += t_r1.elapsed().as_secs_f64() * 1e3;
 
@@ -1161,41 +1422,70 @@ impl KeccakWarpGpu {
             }
             eq_cur.truncate(half1);
 
-            let f01_luts = build_round01_fold_luts(&w_next, chal0, chal1);
-            self.queue.write_buffer(&fold01_lut_buf, 0, bytemuck::cast_slice(&f01_luts));
+            let (alpha_raw, alpha_inv, lin_bias_raw) = build_alpha_reparam(&lam_active, &lam_w);
+            let f01_wscaled = build_round01_wscaled(&w_next, chal0, chal1);
+            self.queue.write_buffer(&alpha_buf, 0, bytemuck::cast_slice(&alpha_raw));
+            self.queue.write_buffer(&lin_bias_buf, 0, bytemuck::cast_slice(&lin_bias_raw));
+            self.queue.write_buffer(&fold01_wscaled_buf, 0, bytemuck::cast_slice(&f01_wscaled));
             tm.host_glue_ms += t_r1g.elapsed().as_secs_f64() * 1e3;
 
-            // Fused 2-round fold directly into half-size VRAM `s_buf` (`half1 * 1600`) — ZERO CPU wait!
+            // Fused 2-round alpha[j]-scaled fold directly into half-size VRAM `s_buf` (`half1 * 1600`) — ZERO CPU wait!
             let t_f01 = Instant::now();
             {
-                let total_elems = (half1 * 1600) as u32;
-                let u_f01 = [layer_u32_offset, n_packs as u32, half1 as u32, total_elems];
+                let u_f01 = [local_layer, n_grp as u32, half1 as u32, 0u32];
                 self.queue.write_buffer(&uniform_a, 0, bytemuck::cast_slice(&u_f01));
-                let (wx, wy) = dispatch_2d(total_elems.div_ceil(1024));
+                let n_p_chunks = (half1 as u32).div_ceil(2048).max(1);
                 let mut enc = self.device.create_command_encoder(&Default::default());
                 {
                     let mut pass = enc.begin_compute_pass(&Default::default());
                     pass.set_pipeline(&self.pipe_gkr_r01_fold);
                     pass.set_bind_group(0, bg_f01, &[]);
-                    pass.dispatch_workgroups(wx, wy, 1);
+                    pass.dispatch_workgroups(1600, n_p_chunks, 1);
                 }
                 self.queue.submit(Some(enc.finish()));
             }
             tm.round01_fold_ms += t_f01.elapsed().as_secs_f64() * 1e3;
 
-            // 5c: Remaining pack sumcheck rounds (`2..num_pack_rounds`) on GPU (cur_len > 64) + Rayon CPU tail (cur_len <= 64)!
+            // 5c: Remaining pack sumcheck rounds (`2..num_pack_rounds`) via 2-MUL GPU kernel (`cur_len > 32`) + Rayon CPU tail!
             let mut cur_len = half1;
             let mut host_s_tail: Option<Vec<E256>> = None;
 
-            for _round in 2..num_pack_rounds {
+            for round in 2..num_pack_rounds {
                 let h = cur_len / 2;
-                if cur_len > 64 && host_s_tail.is_none() {
+                let r_var = if d == 0 { r_pack[round - 1] } else { r_cur[round] };
+                if cur_len > 16 && host_s_tail.is_none() && r_var != E256::ZERO {
                     let t_ps = Instant::now();
-                    let eq_raw: Vec<[u32; 8]> = eq_cur.iter().map(|v| v.to_u32x8()).collect();
-                    self.queue.write_buffer(&eq_buf, 0, bytemuck::cast_slice(&eq_raw));
-                    let n_wg = (h as u32).min(2048);
-                    let res = dispatch_and_read(&self.pipe_gkr_pack_sc, &bg_ps, [h as u32, n_wg, 0, 0], n_wg, 3);
-                    let msg = Deg3Msg { g0: res[0], gx: res[1], gx1: res[2] };
+                    let eq_rest_raw: Vec<[u32; 8]> = (0..h).map(|p| (eq_cur[p] + eq_cur[p + h]).to_u32x8()).collect();
+                    self.queue.write_buffer(&eq_buf, 0, bytemuck::cast_slice(&eq_rest_raw));
+                    let n_wx = (h as u32).div_ceil(128).max(1);
+                    let total_wgs = n_wx * 25;
+                    self.queue.write_buffer(&uniform_a, 0, bytemuck::cast_slice(&[h as u32, half1 as u32, 0u32, 0u32]));
+                    self.queue.write_buffer(&uniform_red, 0, bytemuck::cast_slice(&[total_wgs, 2u32, 0u32, 0u32]));
+                    let mut enc = self.device.create_command_encoder(&Default::default());
+                    {
+                        let mut pass = enc.begin_compute_pass(&Default::default());
+                        pass.set_pipeline(&self.pipe_gkr_pack_sc);
+                        pass.set_bind_group(0, &bg_ps, &[]);
+                        pass.dispatch_workgroups(n_wx, 25, 1);
+                        pass.set_pipeline(&self.pipe_reduce_e256);
+                        pass.set_bind_group(0, &bg_red, &[]);
+                        pass.dispatch_workgroups(1, 1, 1);
+                    }
+                    enc.copy_buffer_to_buffer(&out_buf, 0, &staging_rb, 0, 2 * 32);
+                    self.queue.submit(Some(enc.finish()));
+                    let res = self.read_staging_e256(&staging_rb, 2);
+
+                    let s0 = res[0];
+                    let sinf = res[1];
+                    let g0 = (E256::ONE + r_var) * s0;
+                    let g1 = sc_claim + g0;
+                    let s1 = g1 * r_var.inv();
+                    let s_lin = s0 + s1 + sinf;
+                    let sx = s0 + s_lin.times_x() + sinf.times_x2();
+                    let sx1 = sx + s0 + s1;
+                    let gx = (E256::ONE + r_var + E256::from(K::X)) * sx;
+                    let gx1 = (r_var + E256::from(K::X)) * sx1;
+                    let msg = Deg3Msg { g0, gx, gx1 };
                     tm.pack_sc_ms += t_ps.elapsed().as_secs_f64() * 1e3;
 
                     tr.absorb_e256(msg.g0); tr.absorb_e256(msg.gx); tr.absorb_e256(msg.gx1);
@@ -1210,12 +1500,14 @@ impl KeccakWarpGpu {
                     eq_cur.truncate(h);
 
                     let t_pf = Instant::now();
-                    let chal_lut = build_e256_scalar_m4ri_lut(chal);
-                    self.queue.write_buffer(&chal_lut_buf, 0, bytemuck::cast_slice(&chal_lut));
                     let total_fold = (h * 1600) as u32;
-                    let u_pf = [total_fold, 0, 0, 0];
-                    self.queue.write_buffer(&uniform_a, 0, bytemuck::cast_slice(&u_pf));
-                    let (wx, wy) = dispatch_2d(total_fold.div_ceil(1024));
+                    let cw = chal.to_u32x8();
+                    let u_pf = [
+                        total_fold, h as u32, h.trailing_zeros(), half1 as u32,
+                        cw[0], cw[1], cw[2], cw[3], cw[4], cw[5], cw[6], cw[7],
+                    ];
+                    self.queue.write_buffer(&uniform_pf, 0, bytemuck::cast_slice(&u_pf));
+                    let (wx, wy) = dispatch_2d(total_fold.div_ceil(256));
                     let mut enc = self.device.create_command_encoder(&Default::default());
                     {
                         let mut pass = enc.begin_compute_pass(&Default::default());
@@ -1228,41 +1520,90 @@ impl KeccakWarpGpu {
                 } else {
                     let t_tail = Instant::now();
                     if host_s_tail.is_none() {
-                        let bytes = self.read_buffer_bytes(&s_buf, (cur_len * 1600 * 32) as u64);
-                        let raw: &[[u32; 8]] = bytemuck::cast_slice(&bytes);
-                        host_s_tail = Some(raw.par_iter().map(|&v| E256::from_u32x8(v)).collect());
+                        let elems = cur_len * 1600;
+                        self.queue.write_buffer(&uniform_a, 0, bytemuck::cast_slice(&[cur_len as u32, half1 as u32, 0u32, 0u32]));
+                        let mut enc = self.device.create_command_encoder(&Default::default());
+                        {
+                            let mut pass = enc.begin_compute_pass(&Default::default());
+                            pass.set_pipeline(&self.pipe_gkr_gather_tail);
+                            pass.set_bind_group(0, &bg_gt, &[]);
+                            pass.dispatch_workgroups((elems as u32).div_ceil(256), 1, 1);
+                        }
+                        enc.copy_buffer_to_buffer(&tail_gpu_buf, 0, &tail_rb, 0, (elems * 32) as u64);
+                        self.queue.submit(Some(enc.finish()));
+                        let mut v = self.read_staging_e256(&tail_rb, elems);
+                        v.par_chunks_exact_mut(1600).for_each(|row| {
+                            for j in 0..1600 {
+                                row[j] = row[j] * alpha_inv[j];
+                            }
+                        });
+                        host_s_tail = Some(v);
                     }
                     let tail = host_s_tail.as_mut().unwrap();
                     let (s_lo, s_hi) = tail[..cur_len * 1600].split_at_mut(h * 1600);
-                    let (g0, gx, gx1) = s_lo
-                        .par_chunks(1600)
-                        .zip(s_hi.par_chunks(1600))
-                        .enumerate()
-                        .map(|(p, (r0, r1))| {
-                            let (mut sum_a0, mut sum_da) = (E256::ZERO, E256::ZERO);
-                            let (mut sum_q0, mut sum_qx, mut sum_qx1) = (E256::ZERO, E256::ZERO, E256::ZERO);
-                            for j in 0..1600 {
-                                let lj = lam_active[j];
-                                let lw = lam_w[j];
-                                let j1 = along_x(j, 1);
-                                let j2 = along_x(j, 2);
-                                let a0 = r0[j]; let da = a0 + r1[j];
-                                sum_a0 += lw * a0; sum_da += lw * da;
-                                let b0 = r0[j1]; let db = b0 + r1[j1];
-                                let c0 = r0[j2]; let dc = c0 + r1[j2];
-                                let lb0 = lw + lj * b0; let ldb = lj * db;
-                                let lbx = lb0 + ldb.times_x(); let lbx1 = lbx + ldb;
-                                let cx = c0 + dc.times_x(); let cx1 = cx + dc;
-                                sum_q0 += lb0 * c0; sum_qx += lbx * cx; sum_qx1 += lbx1 * cx1;
-                            }
-                            let ax_sum = sum_a0 + sum_da.times_x();
-                            let ax1_sum = ax_sum + sum_da;
-                            let (e0, e1) = (eq_cur[p], eq_cur[p + h]);
-                            let de = e0 + e1; let ex = e0 + de.times_x(); let ex1 = ex + de;
-                            (e0 * (sum_a0 + sum_q0), ex * (ax_sum + sum_qx), ex1 * (ax1_sum + sum_qx1))
-                        })
-                        .reduce(|| (E256::ZERO, E256::ZERO, E256::ZERO), |u, v| (u.0 + v.0, u.1 + v.1, u.2 + v.2));
-                    let msg = Deg3Msg { g0, gx, gx1 };
+                    let msg = if r_var != E256::ZERO {
+                        let (s0, sinf) = s_lo
+                            .par_chunks(1600)
+                            .zip(s_hi.par_chunks(1600))
+                            .enumerate()
+                            .map(|(p, (r0, r1))| {
+                                let (mut sum_0, mut sum_inf) = (E256::ZERO, E256::ZERO);
+                                for j in 0..1600 {
+                                    let lj = lam_active[j];
+                                    let lw = lam_w[j];
+                                    let j1 = along_x(j, 1);
+                                    let j2 = along_x(j, 2);
+                                    let a0 = r0[j];
+                                    let b0 = r0[j1]; let db = b0 + r1[j1];
+                                    let c0 = r0[j2]; let dc = c0 + r1[j2];
+                                    sum_0 += lw * (a0 + c0) + lj * (b0 * c0);
+                                    sum_inf += lj * (db * dc);
+                                }
+                                let e_rest = eq_cur[p] + eq_cur[p + h];
+                                (e_rest * sum_0, e_rest * sum_inf)
+                            })
+                            .reduce(|| (E256::ZERO, E256::ZERO), |u, v| (u.0 + v.0, u.1 + v.1));
+                        let g0 = (E256::ONE + r_var) * s0;
+                        let s1 = (sc_claim + g0) * r_var.inv();
+                        let s_lin = s0 + s1 + sinf;
+                        let sx = s0 + s_lin.times_x() + sinf.times_x2();
+                        let sx1 = sx + s0 + s1;
+                        Deg3Msg {
+                            g0,
+                            gx: (E256::ONE + r_var + E256::from(K::X)) * sx,
+                            gx1: (r_var + E256::from(K::X)) * sx1,
+                        }
+                    } else {
+                        let (g0, gx, gx1) = s_lo
+                            .par_chunks(1600)
+                            .zip(s_hi.par_chunks(1600))
+                            .enumerate()
+                            .map(|(p, (r0, r1))| {
+                                let (mut sum_a0, mut sum_da) = (E256::ZERO, E256::ZERO);
+                                let (mut sum_q0, mut sum_qx, mut sum_qx1) = (E256::ZERO, E256::ZERO, E256::ZERO);
+                                for j in 0..1600 {
+                                    let lj = lam_active[j];
+                                    let lw = lam_w[j];
+                                    let j1 = along_x(j, 1);
+                                    let j2 = along_x(j, 2);
+                                    let a0 = r0[j]; let da = a0 + r1[j];
+                                    sum_a0 += lw * a0; sum_da += lw * da;
+                                    let b0 = r0[j1]; let db = b0 + r1[j1];
+                                    let c0 = r0[j2]; let dc = c0 + r1[j2];
+                                    let lb0 = lw + lj * b0; let ldb = lj * db;
+                                    let lbx = lb0 + ldb.times_x(); let lbx1 = lbx + ldb;
+                                    let cx = c0 + dc.times_x(); let cx1 = cx + dc;
+                                    sum_q0 += lb0 * c0; sum_qx += lbx * cx; sum_qx1 += lbx1 * cx1;
+                                }
+                                let ax_sum = sum_a0 + sum_da.times_x();
+                                let ax1_sum = ax_sum + sum_da;
+                                let (e0, e1) = (eq_cur[p], eq_cur[p + h]);
+                                let de = e0 + e1; let ex = e0 + de.times_x(); let ex1 = ex + de;
+                                (e0 * (sum_a0 + sum_q0), ex * (ax_sum + sum_qx), ex1 * (ax1_sum + sum_qx1))
+                            })
+                            .reduce(|| (E256::ZERO, E256::ZERO, E256::ZERO), |u, v| (u.0 + v.0, u.1 + v.1, u.2 + v.2));
+                        Deg3Msg { g0, gx, gx1 }
+                    };
                     tr.absorb_e256(msg.g0); tr.absorb_e256(msg.gx); tr.absorb_e256(msg.gx1);
                     sumcheck_msgs.push(msg);
                     let chal = tr.challenge_e256();
@@ -1287,9 +1628,21 @@ impl KeccakWarpGpu {
             let s_vec: Vec<E256> = match host_s_tail {
                 Some(v) => v[..1600].to_vec(),
                 None => {
-                    let bytes = self.read_buffer_bytes(&s_buf, 1600 * 32);
-                    let raw: &[[u32; 8]] = bytemuck::cast_slice(&bytes);
-                    raw.iter().map(|&v| E256::from_u32x8(v)).collect()
+                    self.queue.write_buffer(&uniform_a, 0, bytemuck::cast_slice(&[1u32, half1 as u32, 0u32, 0u32]));
+                    let mut enc = self.device.create_command_encoder(&Default::default());
+                    {
+                        let mut pass = enc.begin_compute_pass(&Default::default());
+                        pass.set_pipeline(&self.pipe_gkr_gather_tail);
+                        pass.set_bind_group(0, &bg_gt, &[]);
+                        pass.dispatch_workgroups(1600u32.div_ceil(256), 1, 1);
+                    }
+                    enc.copy_buffer_to_buffer(&tail_gpu_buf, 0, &tail_rb, 0, 1600 * 32);
+                    self.queue.submit(Some(enc.finish()));
+                    self.read_staging_e256(&tail_rb, 1600)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(j, v)| v * alpha_inv[j])
+                        .collect()
                 }
             };
             let eq_pack_val = eq_cur[0];
