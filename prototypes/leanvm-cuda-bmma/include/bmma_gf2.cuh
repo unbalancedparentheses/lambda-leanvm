@@ -101,10 +101,11 @@ BMMA_HD void acc_coords(uint32_t lane_id, uint32_t idx, uint32_t& row, uint32_t&
     col = (tid * 2u) + (idx & 1u);
 }
 
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDACC__)
 /// Native NVIDIA Ampere / Ada / Hopper / Blackwell 1-bit Tensor Core instruction.
-/// Requires sm_80 or newer (`__CUDA_ARCH__ >= 800`).
+/// Requires sm_80 or newer (`__CUDA_ARCH__ >= 800`) on device; safe stub for `nvcc` host pass.
 BMMA_D void m16n8k256_and_popc(FragAcc& d, const FragA& a, const FragB& b, const FragAcc& c) {
+#if defined(__CUDA_ARCH__)
 #if __CUDA_ARCH__ >= 800
     asm volatile(
         "mma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.and.popc "
@@ -116,6 +117,9 @@ BMMA_D void m16n8k256_and_popc(FragAcc& d, const FragA& a, const FragB& b, const
     );
 #else
     #error "BMMA m16n8k256.and.popc requires NVIDIA sm_80+ (Ampere/Ada/Hopper/Blackwell)"
+#endif
+#else
+    (void)d; (void)a; (void)b; (void)c;
 #endif
 }
 #endif

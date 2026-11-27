@@ -8,6 +8,11 @@ Chronological log of all verified research, engineering, hardware, and formal ve
 
 ## [Committed & Verified] — 2026-11-27
 
+### Track 1 CUDA M2: Full 5-Kernel Native NVIDIA CUDA Suite (`skip_sums_cuda` + `keccak_merkle_cuda`, `8/8` Bit-Exact Emulator PASS)
+- Expanded [`prototypes/leanvm-cuda-bmma/`](prototypes/leanvm-cuda-bmma/) (`include/{cuda_ptx_ops,skip_sums_core,keccak_core}.cuh`, `src/{skip_sums_cuda,keccak_merkle_cuda,bench_full_pipeline}.cu`) + [`notes/track1-cuda-full-pipeline.md`](notes/track1-cuda-full-pipeline.md).
+- Added **`skip_sums_cuda.cu`** (4-pt packed bit-sliced $\mathrm{GF}(2^8)$ CRT + linear-deferred 4×4 Karatsuba `B7` using `lop3.b32(0x78)` + 0-SMEM `__shfl_xor_sync`, `15.75 KiB` SMEM = `6 WGs/SM` on `sm_89`/`sm_120`, `8–12 WGs/SM` on `sm_90`) and **`keccak_merkle_cuda.cu`** (standard 24-rd Ethereum Keccak-$f[1600]$ witness gen + `CUT=4` Keccak-256 Merkle tree using `lop3.b32` `0x96`/`0xD2` + `__funnelshift_l`, `190` PTX ops/round).
+- **8/8 bit-exact warp-32 PTX emulator suites PASS** (`make verify-cpu`, `g++ -O3 -std=c++20 -Wall -Wextra -Werror`, 0 warnings) + all 6 `.cu` targets passed strict `-D__CUDACC__` mock-CUDA compile validation (ready for `make bench ARCH=sm_89|sm_90|sm_120`).
+
 ### Track 1 M7: `755.6 ms` (`1.388M perms/s`) Byte-Identical `leanVM` GPU E2E on $350 RX 9060 XT (`1.22×` vs 9950X, `1.60×` vs M4 Max!)
 - Upgraded [`prototypes/leanvm-gpu/`](prototypes/leanvm-gpu/) and [`prototypes/leanvm-gpu-e2e/`](prototypes/leanvm-gpu-e2e/) + [`notes/track1-milestone7-sub700ms-gpu.md`](notes/track1-milestone7-sub700ms-gpu.md).
 - **Headline (`KECCAK_N_LOG=20`, `1,048,576` standard 24-rd Keccak-f[1600] perms, $350 AMD RX 9060 XT, 100% portable `wgpu`):**
