@@ -1,0 +1,11 @@
+# Local downloaded papers & cloned reference repos
+papers/*.pdf
+repos/
+
+# Build artifacts & caches
+**/target/
+**/.lake/
+**/__pycache__/
+*.pyc
+.venv/
+.DS_Store
