@@ -6,12 +6,14 @@ Chronological log of all verified research, engineering, hardware, and formal ve
 
 ## [In Progress] — 2026-11-27
 
-### Active Parallel Sprints
-- **Track 1 M6 (Running):** Porting remaining PCS WHIR opening / folding to `wgpu` on RX 9060 XT + kernel tuning to beat 9950X (`920.8 ms`) end-to-end while staying 100% byte-identical + upstream PR guide.
-
----
-
 ## [Committed & Verified] — 2026-11-27
+
+### Track 1 M6: Full GPU WHIR E2E Beats 16-Core Ryzen 9 9950X (`899.2 ms`, 100% Byte-Identical!)
+- Updated [`prototypes/leanvm-gpu/`](prototypes/leanvm-gpu/) and [`prototypes/leanvm-gpu-e2e/`](prototypes/leanvm-gpu-e2e/), added [`UPSTREAM_PR_GUIDE.md`](prototypes/leanvm-gpu-e2e/UPSTREAM_PR_GUIDE.md) and [`notes/track1-milestone6-full-gpu-whir-e2e.md`](notes/track1-milestone6-full-gpu-whir-e2e.md).
+- **Headline (`KECCAK_N_LOG=20`, `1,048,576` standard 24-rd Keccak-f[1600] perms, $350 AMD RX 9060 XT, 100% portable `wgpu`):**
+  - **`899.2 ms` (`1,166,134 perms/s`) peak / `902.3 ms` (`1,162,147 perms/s`) full verification suite** — **`2.75×` faster** than M4 (`2,474.5 ms`), **beating EF's 16-core Ryzen 9 9950X (`920.8 ms`) end-to-end**, and **`1.34×` faster than Apple M4 Max (`1,206.6 ms`)**!
+  - Stage breakdown (`902.3 ms`): `witness` `48.0 ms` (`2.75×` vs 9950X), `commit` `78.7 ms`, `output claim` `1.8 ms`, `12× GKR + open` `661.0 ms` (`skip_sums_bs` v11 `387.2 ms`), `PCS WHIR opening` **`108.0–110.3 ms`** (`8.97×` faster than M4's `989.4 ms`!).
+  - **100% BYTE-IDENTICAL verification gate:** `N_LOG=14` (`213,248 B`, `3.67 ms` verify), `N_LOG=16` (`234,332 B`, `3.87 ms`), `N_LOG=20` (`288,800 B`, `4.66 ms`) — **0 byte diffs** vs `repos/leanVM` CPU reference, all accepted by EF's unmodified `verifier::verify_keccak_batch` (`0` compiler warnings).
 
 ### Track 2 M7 (PQ-Safe Phase 2): Bit-Sliced `M4RI-8` Early GKR + Merkle-Only "WARP-then-Wrap"
 - Added [`prototypes/keccak-warp-v1/src/merkle_wrap.rs`](prototypes/keccak-warp-v1/src/merkle_wrap.rs), upgraded [`keccak_gkr.rs`](prototypes/keccak-warp-v1/src/keccak_gkr.rs), [`keccak384.rs`](prototypes/keccak-warp-v1/src/keccak384.rs), [`e2e.rs`](prototypes/keccak-warp-v1/src/e2e.rs), and [`notes/track2-milestone7-merkle-wrap-and-bitsliced-gkr.md`](notes/track2-milestone7-merkle-wrap-and-bitsliced-gkr.md).

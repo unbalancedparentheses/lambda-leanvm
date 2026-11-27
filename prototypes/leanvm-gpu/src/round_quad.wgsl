@@ -196,3 +196,111 @@ fn main(
         partials[wid.x * 8u + tid] = s_tot[tid];
     }
 }
+
+// ===========================================================================
+// Ultra-Fast Direct-F128 `Round::quad_sums` (`main_f128`):
+//   ZERO `poly_eval_s` lookups (`table_rows` already stores F128 via ring isomorphism!),
+//   128-thread 1-PASS 8-way LDS reduction (8 barriers instead of 18!) + 8-way parallel `eqg` mul!
+// ===========================================================================
+
+fn load_direct_f128(row: u32, j: u32) -> vec4<u32> {
+    let base = row * 3200u + j;
+    return vec4<u32>(table_rows[base], table_rows[base + 1600u]);
+}
+
+@compute @workgroup_size(128)
+fn main_f128(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wid: vec3<u32>,
+) {
+    let tid = lid.x;
+    let n_groups = params.n_groups;
+    let group_size = params.group_size;
+    let n_wg = params.n_wg;
+
+    if (tid < 8u) {
+        s_tot[tid] = vec4<u32>(0u);
+    }
+    workgroupBarrier();
+
+    for (var g: u32 = wid.x; g < n_groups; g = g + n_wg) {
+        let r0 = g * group_size;
+        let r1 = r0 + (1u % group_size);
+        let r2 = r0 + (2u % group_size);
+        let r3 = r0 + (3u % group_size);
+
+        var s0 = vec4<u32>(0u); var s1 = vec4<u32>(0u);
+        var s2 = vec4<u32>(0u); var s3 = vec4<u32>(0u);
+        red0[128u + tid] = vec4<u32>(0u);
+        red1[128u + tid] = vec4<u32>(0u);
+        red2[128u + tid] = vec4<u32>(0u);
+        red3[128u + tid] = vec4<u32>(0u);
+
+        for (var j: u32 = tid; j < 1600u; j = j + 128u) {
+            let j1 = along_pos(j, 1u);
+            let j2 = along_pos(j, 2u);
+            let wj = claim_weights[j];
+            let cj = const_f128[j];
+
+            let b0 = f128_mul(load_direct_f128(r0, j1), wj);
+            let y0 = load_direct_f128(r0, j2);
+            s0 ^= f128_mul(b0 ^ cj, y0);
+
+            let b1 = f128_mul(load_direct_f128(r1, j1), wj);
+            let y1 = load_direct_f128(r1, j2);
+            red0[128u + tid] ^= f128_mul(b1 ^ cj, y1);
+            s1 ^= f128_mul(b0 ^ b1, y0 ^ y1);
+
+            let b2 = f128_mul(load_direct_f128(r2, j1), wj);
+            let y2 = load_direct_f128(r2, j2);
+            s2 ^= f128_mul(b2 ^ cj, y2);
+            let b02 = b0 ^ b2;
+            let y02 = y0 ^ y2;
+            red1[128u + tid] ^= f128_mul(b02, y02);
+
+            let b3 = f128_mul(load_direct_f128(r3, j1), wj);
+            let y3 = load_direct_f128(r3, j2);
+            s3 ^= f128_mul(b2 ^ b3, y2 ^ y3);
+            let b13 = b1 ^ b3;
+            let y13 = y1 ^ y3;
+            red2[128u + tid] ^= f128_mul(b13, y13);
+            red3[128u + tid] ^= f128_mul(b02 ^ b13, y02 ^ y13);
+        }
+
+        // Pack `s0..s3` into `red0..red3[0..127]` (`s4..s7` are ALREADY in `red0..red3[128..255]`!)
+        red0[tid] = s0;
+        red1[tid] = s1;
+        red2[tid] = s2;
+        red3[tid] = s3;
+        workgroupBarrier();
+        for (var st: u32 = 64u; st > 0u; st = st >> 1u) {
+            if (tid < st) {
+                red0[tid] ^= red0[tid + st]; red0[128u + tid] ^= red0[128u + tid + st];
+                red1[tid] ^= red1[tid + st]; red1[128u + tid] ^= red1[128u + tid + st];
+                red2[tid] ^= red2[tid + st]; red2[128u + tid] ^= red2[128u + tid + st];
+                red3[tid] ^= red3[tid + st]; red3[128u + tid] ^= red3[128u + tid + st];
+            }
+            workgroupBarrier();
+        }
+        if (tid < 8u) {
+            let eqg = eq_quad[g];
+            var v: vec4<u32>;
+            switch (tid) {
+                case 0u: { v = red0[0]; }
+                case 1u: { v = red1[0]; }
+                case 2u: { v = red2[0]; }
+                case 3u: { v = red3[0]; }
+                case 4u: { v = red0[128]; }
+                case 5u: { v = red1[128]; }
+                case 6u: { v = red2[128]; }
+                default: { v = red3[128]; }
+            }
+            s_tot[tid] ^= f128_mul(v, eqg);
+        }
+        workgroupBarrier();
+    }
+
+    if (tid < 8u) {
+        partials[wid.x * 8u + tid] = s_tot[tid];
+    }
+}

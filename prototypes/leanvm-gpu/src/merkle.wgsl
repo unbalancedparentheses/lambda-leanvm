@@ -21,14 +21,15 @@ struct LeafParams {
 
 struct LevelParams {
     n_parents: u32,
-    _pad0: u32,
-    _pad1: u32,
+    src_off: u32, // offset in digests (32B units) into child_digests / flat_tree
+    dst_off: u32, // offset in digests (32B units) into parent_digests / flat_tree
     _pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> lv_params: LevelParams;
 @group(0) @binding(1) var<storage, read> child_digests: array<vec2<u32>>;      // 2 * n_parents * 4 u64s
 @group(0) @binding(2) var<storage, read_write> parent_digests: array<vec2<u32>>; // n_parents * 4 u64s
+@group(0) @binding(3) var<storage, read_write> flat_tree: array<vec2<u32>>;      // single-pass CutTree buffer!
 
 const RC_LO: array<u32, 24> = array<u32, 24>(
     0x00000001u, 0x00008082u, 0x0000808au, 0x80008000u,
@@ -208,7 +209,7 @@ fn hash_level(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (node >= lv_params.n_parents) {
         return;
     }
-    let cbase = node * 8u;
+    let cbase = (lv_params.src_off + node * 2u) * 4u;
     var st: array<vec2<u32>, 25>;
     st[0] = child_digests[cbase + 0u];
     st[1] = child_digests[cbase + 1u];
@@ -228,9 +229,44 @@ fn hash_level(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     keccak_f(&st);
 
-    let obase = node * 4u;
+    let obase = (lv_params.dst_off + node) * 4u;
     parent_digests[obase + 0u] = st[0];
     parent_digests[obase + 1u] = st[1];
     parent_digests[obase + 2u] = st[2];
     parent_digests[obase + 3u] = st[3];
+}
+
+// Single-buffer CutTree internal level (`src_off` and `dst_off` are disjoint ranges inside `flat_tree`).
+// Lets ALL Merkle levels run in ONE single ComputePass + ONE single DMA readback!
+@compute @workgroup_size(128)
+fn hash_level_flat(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let node = gid.x;
+    if (node >= lv_params.n_parents) {
+        return;
+    }
+    let cbase = (lv_params.src_off + node * 2u) * 4u;
+    var st: array<vec2<u32>, 25>;
+    st[0] = flat_tree[cbase + 0u];
+    st[1] = flat_tree[cbase + 1u];
+    st[2] = flat_tree[cbase + 2u];
+    st[3] = flat_tree[cbase + 3u];
+    st[4] = flat_tree[cbase + 4u];
+    st[5] = flat_tree[cbase + 5u];
+    st[6] = flat_tree[cbase + 6u];
+    st[7] = flat_tree[cbase + 7u];
+    st[8] = vec2<u32>(0x00000001u, 0x00000000u);
+    for (var i: u32 = 9u; i < 16u; i = i + 1u) {
+        st[i] = vec2<u32>(0u, 0u);
+    }
+    st[16] = vec2<u32>(0x00000000u, 0x80000000u);
+    for (var i: u32 = 17u; i < 25u; i = i + 1u) {
+        st[i] = vec2<u32>(0u, 0u);
+    }
+    keccak_f(&st);
+
+    let obase = (lv_params.dst_off + node) * 4u;
+    flat_tree[obase + 0u] = st[0];
+    flat_tree[obase + 1u] = st[1];
+    flat_tree[obase + 2u] = st[2];
+    flat_tree[obase + 3u] = st[3];
 }

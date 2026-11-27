@@ -8,20 +8,30 @@ use std::mem::MaybeUninit;
 use std::sync::OnceLock;
 
 use fiat_shamir::merkle::{Hash, MerklePath};
+use leanvm_gpu::field::F128 as GpuF128;
 use leanvm_gpu::pipeline::GpuPipeline;
 use pcs::ntt::AdditiveNttF64;
-use pcs::ring_switch;
 use pcs::stack_open::{RingSwitchOpen, StackClaim};
 use pcs::whir::{ProverConfig, eval_sk_at_vks, inner_product_base_ext};
 use pcs::whir_config::MAX_STACKED_CLAIMS;
-use primitives::bit_fold::{BLOCK as BF_BLOCK, BitFold};
 use primitives::field::{
-    Acc8, F64, F128, F128Unreduced, F128x8, fold_pairs8_ext, msg_terms8_ext, powers, xor_into8,
+    Acc8, F64, F128, F128Unreduced, F128x8, fold_pairs8_ext, msg_terms8_ext, powers,
 };
 use primitives::hash::{OUT_LEN, RATE, hash_many_from_state_uninit, zero_prefix_state};
-use primitives::multilinear::{eq_table, eq_table_serial, interp};
+use primitives::multilinear::{eq_table, interp};
 use primitives::transcript::ProverState;
 use verifier::{BATCH_GRINDING_BITS, FOLD_GRINDING_BITS, OOD_GRINDING_BITS, QUERY_GRINDING_BITS};
+
+#[inline(always)]
+fn to_gpu(x: F128) -> GpuF128 {
+    let [c0, c1] = x.to_limbs();
+    GpuF128::new(c0, c1)
+}
+
+#[inline(always)]
+fn from_gpu(x: GpuF128) -> F128 {
+    F128::new(x.c0, x.c1)
+}
 
 const PAR_THRESHOLD: usize = 4096;
 const ROUND_CHUNK: usize = 2048;
@@ -323,179 +333,8 @@ impl Dense {
 }
 
 // ===========================================================================
-// Factored L0 Affine Fold (0 GiB dense weight! Only 130 terms -> ~10x faster!)
+// 100% VRAM-Resident GPU Factored L0 Affine Fold (`whir_l0.wgsl`)!
 // ===========================================================================
-
-/// Compute `X h` over `0..out.len()` for a single lane `h` (`F64`), reading zero past `h.len()`.
-fn mul_x_lane_f64(h: &[F64], out: &mut [F64]) {
-    let n = h.len();
-    for (c, o) in out.iter_mut().enumerate() {
-        if c == 0 {
-            *o = F64::ZERO;
-        } else if c & 1 == 1 {
-            let a = if c - 1 < n { h[c - 1] } else { F64::ZERO };
-            let b = if c < n { h[c] } else { F64::ZERO };
-            *o = a + b;
-        } else {
-            let far = c + (1usize << c.trailing_zeros()) - 1;
-            let a = if c - 1 < n { h[c - 1] } else { F64::ZERO };
-            let b = if far < n { h[far] } else { F64::ZERO };
-            *o = (a + b) * xmul_coeff(c);
-        }
-    }
-}
-
-/// Compute `X h` over `0..out.len()` for a single lane `h` (`F128`), reading zero past `h.len()`.
-fn mul_x_lane_f128(h: &[F128], out: &mut [F128]) {
-    let n = h.len();
-    for (c, o) in out.iter_mut().enumerate() {
-        if c == 0 {
-            *o = F128::ZERO;
-        } else if c & 1 == 1 {
-            let a = if c - 1 < n { h[c - 1] } else { F128::ZERO };
-            let b = if c < n { h[c] } else { F128::ZERO };
-            *o = a + b;
-        } else {
-            let far = c + (1usize << c.trailing_zeros()) - 1;
-            let a = if c - 1 < n { h[c - 1] } else { F128::ZERO };
-            let b = if far < n { h[far] } else { F128::ZERO };
-            *o = (a + b).mul_base(xmul_coeff(c));
-        }
-    }
-}
-
-/// Project one `F64` lane (length `lane_block`) onto `k_pts` and `k_rs` using 8-bit byte buckets (16 ops/elem, 32 KiB L1!).
-fn project_lane_f64(lane: &[F64], k_pts: &[Vec<F128>], k_rs: &[Vec<F128>]) -> Vec<F128> {
-    let n = lane.len();
-    let n_pts = k_pts.len();
-    let n_rs = k_rs.len();
-    let mut out = vec![F128::ZERO; n_pts + 128 * n_rs];
-
-    for (pi, kp) in k_pts.iter().enumerate() {
-        let mut acc = F128Unreduced::ZERO;
-        for (&v, &w) in lane.iter().zip(kp.iter()) {
-            acc ^= w.mul_base_unreduced(v);
-        }
-        out[pi] = acc.reduce();
-    }
-
-    for (ri, kr) in k_rs.iter().enumerate() {
-        let mut buckets = Box::new([[0u64; 256]; 16]);
-        for c in 0..n {
-            let v = lane[c].0;
-            let [lo, hi] = kr[c].to_limbs();
-            let b0 = lo.to_le_bytes();
-            let b1 = hi.to_le_bytes();
-            for j in 0..8 {
-                buckets[j][b0[j] as usize] ^= v;
-                buckets[8 + j][b1[j] as usize] ^= v;
-            }
-        }
-        let base = n_pts + 128 * ri;
-        for byte_i in 0..16 {
-            let b = &buckets[byte_i];
-            let mut bits = [0u64; 8];
-            for idx in 1..256 {
-                let v = b[idx];
-                if v != 0 {
-                    for bit in 0..8 {
-                        if (idx >> bit) & 1 == 1 {
-                            bits[bit] ^= v;
-                        }
-                    }
-                }
-            }
-            for bit in 0..8 {
-                out[base + 8 * byte_i + bit] = F128::from(F64(bits[bit]));
-            }
-        }
-    }
-    out
-}
-
-/// Project one `F128` lane (first `lane_block` coefficients) onto `k_pts` and `k_rs` using chunk-parallel 8-bit buckets!
-fn project_lane_f128(
-    lane: &[F128],
-    lane_block: usize,
-    k_pts: &[Vec<F128>],
-    k_rs: &[Vec<F128>],
-    par_inner: bool,
-) -> Vec<F128> {
-    let n_pts = k_pts.len();
-    let n_rs = k_rs.len();
-    let total_terms = n_pts + 128 * n_rs;
-    let lo_lane = &lane[..lane_block];
-
-    let chunk_work = |c0: usize, c1: usize| -> Vec<F128> {
-        let mut out = vec![F128::ZERO; total_terms];
-        for (pi, kp) in k_pts.iter().enumerate() {
-            let mut acc = F128Unreduced::ZERO;
-            for (&v, &w) in lo_lane[c0..c1].iter().zip(&kp[c0..c1]) {
-                acc ^= v.mul_unreduced(w);
-            }
-            out[pi] = acc.reduce();
-        }
-        for (ri, kr) in k_rs.iter().enumerate() {
-            let mut buckets = Box::new([[[0u64; 2]; 256]; 16]);
-            for c in c0..c1 {
-                let [v0, v1] = lo_lane[c].to_limbs();
-                let [lo, hi] = kr[c].to_limbs();
-                let b0 = lo.to_le_bytes();
-                let b1 = hi.to_le_bytes();
-                for j in 0..8 {
-                    let s0 = &mut buckets[j][b0[j] as usize];
-                    s0[0] ^= v0;
-                    s0[1] ^= v1;
-                    let s1 = &mut buckets[8 + j][b1[j] as usize];
-                    s1[0] ^= v0;
-                    s1[1] ^= v1;
-                }
-            }
-            let base = n_pts + 128 * ri;
-            for byte_i in 0..16 {
-                let b = &buckets[byte_i];
-                let mut bits = [[0u64; 2]; 8];
-                for idx in 1..256 {
-                    let v = b[idx];
-                    if (v[0] | v[1]) != 0 {
-                        for bit in 0..8 {
-                            if (idx >> bit) & 1 == 1 {
-                                bits[bit][0] ^= v[0];
-                                bits[bit][1] ^= v[1];
-                            }
-                        }
-                    }
-                }
-                for bit in 0..8 {
-                    out[base + 8 * byte_i + bit] = F128::new(bits[bit][0], bits[bit][1]);
-                }
-            }
-        }
-        out
-    };
-
-    if par_inner && lane_block >= 16384 {
-        let chunk = (lane_block / 16).max(4096);
-        let n_chunks = lane_block.div_ceil(chunk);
-        parallel::map_reduce(
-            n_chunks,
-            || vec![F128::ZERO; total_terms],
-            |ci| {
-                let c0 = ci * chunk;
-                let c1 = (c0 + chunk).min(lane_block);
-                chunk_work(c0, c1)
-            },
-            |mut a, b| {
-                for (x, y) in a.iter_mut().zip(b) {
-                    *x += y;
-                }
-                a
-            },
-        )
-    } else {
-        chunk_work(0, lane_block)
-    }
-}
 
 #[inline]
 fn apply_linear_map(weights: &[F128; 128], v: F128) -> F128 {
@@ -519,65 +358,72 @@ fn dot_terms(a: &[F128], p: &[F128]) -> F128 {
     a.iter().zip(p).map(|(&x, &y)| x * y).sum()
 }
 
-/// Fast factored L0 affine fold (`initial_k` rounds) for full-stack claims (`offset == 0, len == log_n`):
-/// ZERO `2^log_n` dense weight allocation; only projects live lanes onto `n_pts + 128*n_rs` terms!
-fn level0_factored_fold(
-    stack: &[F64],
+/// 100% VRAM-resident GPU factored L0 affine fold (`initial_k` rounds) directly from `committed_buf`!
+/// Drops `committed_buf` after Round 0 and keeps BOTH `p` and `w` resident in VRAM (`GpuWhirDenseState`)
+/// returning only `p_high` (`96 B`) so L1 Commit, L0 OOD, Glue, and L1 Dense Fold ALL stay in VRAM!
+fn level0_factored_fold_gpu(
+    pipe: &GpuPipeline,
+    committed_buf: &wgpu::Buffer,
     n_live_lanes: usize,
     log_n: usize,
     initial_k: usize,
     point_claims: &[StackClaim],
+    precomputed_live_pts: Option<&[&[GpuF128]]>,
     lambdas_pd: &[F128],
     rs_weights: &[([F128; 128], &[F128])],
     ps: &mut ProverState,
     claim: &mut F128,
-) -> (Vec<F128>, Vec<F128>, Vec<FoldChallenges>) {
+) -> (leanvm_gpu::pipeline::GpuWhirDenseState, Vec<F128>, Vec<FoldChallenges>) {
     let log_msg_cols_0 = log_n - initial_k;
     let lane_block = 1usize << log_msg_cols_0;
     let stride = 1usize << initial_k;
     let n_pts = point_claims.len();
     let n_rs = rs_weights.len();
+    assert_eq!(n_rs, 1, "expected 1 ring-switch claim");
     let n_terms = n_pts + 128 * n_rs;
 
-    // 1. Build low basis vectors `k_pts` and `k_rs` (only `16 MiB` each!) and `A` (`stride * n_terms` = 133 KiB!)
-    let mut k_pts: Vec<Vec<F128>> = Vec::with_capacity(n_pts);
-    let mut k_rs: Vec<Vec<F128>> = Vec::with_capacity(n_rs);
     let mut a_rows: Vec<Vec<F128>> = vec![vec![F128::ZERO; n_terms]; stride];
-
+    let mut pt_low_gpu: Vec<Vec<GpuF128>> = Vec::with_capacity(n_pts);
     for (pi, (pc, &lambda)) in point_claims.iter().zip(lambdas_pd).enumerate() {
         let StackClaim::Point { offset, low_point, .. } = pc;
         assert_eq!(*offset, 0);
         assert_eq!(low_point.len(), log_n);
-        k_pts.push(eq_table(&low_point[..log_msg_cols_0]));
+        pt_low_gpu.push(low_point[..log_msg_cols_0].iter().map(|&x| to_gpu(x)).collect());
         let eq_hi = eq_table(&low_point[log_msg_cols_0..]);
         for l in 0..stride {
             a_rows[l][pi] = lambda * eq_hi[l];
         }
     }
-    for (ri, (scaled_phi, pt)) in rs_weights.iter().enumerate() {
-        assert_eq!(pt.len(), log_n);
-        k_rs.push(eq_table(&pt[..log_msg_cols_0]));
-        let eq_hi = eq_table(&pt[log_msg_cols_0..]);
-        let base = n_pts + 128 * ri;
-        for l in 0..stride {
-            let eh = eq_hi[l];
-            for b in 0..128 {
-                a_rows[l][base + b] = apply_linear_map(scaled_phi, eh * F128::from(1u128 << b));
-            }
+    let (scaled_phi, rs_pt) = &rs_weights[0];
+    assert_eq!(rs_pt.len(), log_n);
+    let rs_low_gpu: Vec<GpuF128> = rs_pt[..log_msg_cols_0].iter().map(|&x| to_gpu(x)).collect();
+    let rs_eq_hi = eq_table(&rs_pt[log_msg_cols_0..]);
+    for l in 0..stride {
+        let eh = rs_eq_hi[l];
+        for b in 0..128 {
+            a_rows[l][n_pts + b] = apply_linear_map(scaled_phi, eh * F128::from(1u128 << b));
         }
     }
 
-    // 2. Round 0: project all `n_live_lanes` `F64` stack lanes + `live_pairs` `X F` lanes in parallel!
+    let t_l0_init = std::time::Instant::now();
+    let xmul_u64: [u64; 64] = std::array::from_fn(|i| xmul_constants()[i].0);
+    let pt_refs: Vec<&[GpuF128]> = pt_low_gpu.iter().map(|v| v.as_slice()).collect();
+    let mut gpu_st = pipe.whir_l0_init(lane_block, n_live_lanes, initial_k, &xmul_u64, &pt_refs, &rs_low_gpu);
+    let ms_init = t_l0_init.elapsed().as_secs_f64() * 1e3;
+
+    // Round 0: GPU projection of `n_live_lanes` F64 lanes + `live_pairs` `X F` lanes!
+    let t_p0 = std::time::Instant::now();
     let live_pairs = n_live_lanes.div_ceil(2);
-    let mut p_cur: Vec<Vec<F128>> = parallel::map_collect(n_live_lanes, |l| {
-        project_lane_f64(&stack[l * lane_block..(l + 1) * lane_block], &k_pts, &k_rs)
-    });
-    let p_xf0: Vec<Vec<F128>> = parallel::map_collect(live_pairs, |m| {
-        let f_lane = &stack[(2 * m) * lane_block..(2 * m + 1) * lane_block];
-        let mut xf = vec![F64::ZERO; lane_block];
-        mul_x_lane_f64(f_lane, &mut xf);
-        project_lane_f64(&xf, &k_pts, &k_rs)
-    });
+    let proj0 = pipe.whir_l0_project_r0(&gpu_st, committed_buf, precomputed_live_pts);
+    let ms_p0 = t_p0.elapsed().as_secs_f64() * 1e3;
+    let mut p_cur: Vec<Vec<F128>> = proj0[..n_live_lanes]
+        .iter()
+        .map(|row| row.iter().map(|&v| from_gpu(v)).collect())
+        .collect();
+    let p_xf0: Vec<Vec<F128>> = proj0[n_live_lanes..]
+        .iter()
+        .map(|row| row.iter().map(|&v| from_gpu(v)).collect())
+        .collect();
 
     let mut table0 = [F128::ZERO; 4];
     for m in 0..live_pairs {
@@ -593,11 +439,10 @@ fn level0_factored_fold(
     }
     let ch0 = fold_round(ps, &table0);
     *claim = ch0.next_claim(*claim, &table0);
-
     let mut rounds = Vec::with_capacity(initial_k);
     rounds.push(ch0);
 
-    // Fold `a_rows` and `p_cur`, and materialize ONLY the `live_pairs` folded `F128` lanes!
+    // Fold `a_rows` and `p_cur`, then fused GPU Round 0 fold + Round 1 `X F` projection!
     let FoldChallenges { alpha, beta } = ch0;
     a_rows = (0..stride / 2)
         .map(|m| {
@@ -621,51 +466,22 @@ fn level0_factored_fold(
         })
         .collect();
 
-    let mut lanes_f: Vec<Vec<F128>> = parallel::map_collect(live_pairs, |m| {
-        let l0 = 2 * m;
-        let l1 = l0 + 1;
-        let f_lane = &stack[l0 * lane_block..(l0 + 1) * lane_block];
-        let g_lane = if l1 < n_live_lanes {
-            Some(&stack[l1 * lane_block..(l1 + 1) * lane_block])
-        } else {
-            None
-        };
-        let mut xf = vec![F64::ZERO; lane_block + 1];
-        mul_x_lane_f64(f_lane, &mut xf);
-        let mut out = Vec::with_capacity(lane_block + 1);
-        for c in 0..lane_block {
-            let gv = g_lane.map_or(F64::ZERO, |g| g[c]);
-            out.push(F128::from(gv) + alpha.mul_base(f_lane[c]) + beta.mul_base(xf[c]));
-        }
-        out.push(beta.mul_base(xf[lane_block]));
-        out
-    });
+    let t_f0 = std::time::Instant::now();
+    let mut next_proj_opt =
+        pipe.whir_l0_fold_r0_and_project_next(&mut gpu_st, committed_buf, to_gpu(alpha), to_gpu(beta), initial_k > 1);
+    let ms_f0 = t_f0.elapsed().as_secs_f64() * 1e3;
 
-    // 3. Rounds `1..initial_k`: project ONLY `X F` of the live pairs (`13 + 7 + 4 + 2 + 1 = 27` lanes total!)
-    for _ in 1..initial_k {
-        let cur_live = lanes_f.len();
+    // Rounds `1..initial_k`: fused GPU `fold_f128` + next `project_xf_f128`!
+    let t_rk = std::time::Instant::now();
+    let mut cur_live = live_pairs;
+    let mut cur_len = lane_block + 1;
+    for r_idx in 1..initial_k {
         let pairs_live = cur_live.div_ceil(2);
-        let cur_len = lanes_f[0].len();
-
-        // Compute `X F` (length `cur_len + 1`) AND its projection `p_xf` in parallel!
-        let par_inner = pairs_live < 8;
-        let xf_and_proj: Vec<(Vec<F128>, Vec<F128>)> = if par_inner {
-            (0..pairs_live)
-                .map(|m| {
-                    let mut xf = vec![F128::ZERO; cur_len + 1];
-                    mul_x_lane_f128(&lanes_f[2 * m], &mut xf);
-                    let proj = project_lane_f128(&xf, lane_block, &k_pts, &k_rs, true);
-                    (xf, proj)
-                })
-                .collect()
-        } else {
-            parallel::map_collect(pairs_live, |m| {
-                let mut xf = vec![F128::ZERO; cur_len + 1];
-                mul_x_lane_f128(&lanes_f[2 * m], &mut xf);
-                let proj = project_lane_f128(&xf, lane_block, &k_pts, &k_rs, false);
-                (xf, proj)
-            })
-        };
+        let p_xf_gpu = next_proj_opt.take().expect("projected next X F");
+        let p_xf: Vec<Vec<F128>> = p_xf_gpu
+            .iter()
+            .map(|row| row.iter().map(|&v| from_gpu(v)).collect())
+            .collect();
 
         let mut table = [F128::ZERO; 4];
         for m in 0..pairs_live {
@@ -676,8 +492,8 @@ fn level0_factored_fold(
             }
             let a_sum: Vec<F128> = a_rows[l0].iter().zip(&a_rows[l1]).map(|(&x, &y)| x + y).collect();
             table[1] += dot_terms(&a_sum, &p_cur[l0]);
-            table[2] += dot_terms(&a_rows[l0], &xf_and_proj[m].1);
-            table[3] += dot_terms(&a_rows[l1], &xf_and_proj[m].1);
+            table[2] += dot_terms(&a_rows[l0], &p_xf[m]);
+            table[3] += dot_terms(&a_rows[l1], &p_xf[m]);
         }
         let ch = fold_round(ps, &table);
         *claim = ch.next_claim(*claim, &table);
@@ -701,73 +517,37 @@ fn level0_factored_fold(
                 (0..n_terms)
                     .map(|t| {
                         let g = if l1 < cur_live { p_cur[l1][t] } else { F128::ZERO };
-                        g + alpha * p_cur[l0][t] + beta * xf_and_proj[m].1[t]
+                        g + alpha * p_cur[l0][t] + beta * p_xf[m][t]
                     })
                     .collect()
             })
             .collect();
 
-        lanes_f = parallel::map_collect(pairs_live, |m| {
-            let l0 = 2 * m;
-            let l1 = l0 + 1;
-            let f = &lanes_f[l0];
-            let g = if l1 < cur_live { Some(&lanes_f[l1]) } else { None };
-            let xf = &xf_and_proj[m].0;
-            let mut out = Vec::with_capacity(cur_len + 1);
-            for c in 0..cur_len {
-                let gv = g.map_or(F128::ZERO, |gl| gl[c]);
-                out.push(gv + alpha * f[c] + beta * xf[c]);
-            }
-            out.push(beta * xf[cur_len]);
-            out
-        });
+        let has_next = r_idx + 1 < initial_k;
+        next_proj_opt = pipe.whir_l0_fold_f128_and_project_next(
+            &mut gpu_st,
+            cur_live,
+            cur_len,
+            to_gpu(alpha),
+            to_gpu(beta),
+            has_next,
+        );
+        cur_live = pairs_live;
+        cur_len += 1;
     }
 
-    assert_eq!(lanes_f.len(), 1);
+    let ms_rk = t_rk.elapsed().as_secs_f64() * 1e3;
+    assert_eq!(cur_live, 1);
     assert_eq!(a_rows.len(), 1);
-    let p = lanes_f.pop().unwrap();
-
-    // 4. Lift the single surviving weight row `a_rows[0]` (`130` scalars) onto `w[0..lane_block]` (`16 MiB` ONCE!)
-    let a0 = &a_rows[0];
-    let mut w = vec![F128::ZERO; lane_block];
-    for (pi, kp) in k_pts.iter().enumerate() {
-        let s = a0[pi];
-        let chunk = parallel::recommended_chunk_size(lane_block);
-        parallel::chunks_mut(&mut w, chunk, |ci, dst| {
-            let start = ci * chunk;
-            let len = dst.len();
-            for (d, &k) in dst.iter_mut().zip(&kp[start..start + len]) {
-                *d += s * k;
-            }
-        });
+    let t_lf = std::time::Instant::now();
+    let a0_gpu: Vec<GpuF128> = a_rows[0].iter().map(|&x| to_gpu(x)).collect();
+    let (dense_st, p_high_gpu) = pipe.whir_l0_lift_resident(gpu_st, cur_len, &a0_gpu);
+    let ms_lf = t_lf.elapsed().as_secs_f64() * 1e3;
+    if log_n >= 26 && std::env::var("PROFILE_DETAIL").is_ok() {
+        println!("       [L0 detail] init={ms_init:.1}ms, proj0={ms_p0:.1}ms, f0+p1={ms_f0:.1}ms, r1..5={ms_rk:.1}ms, lift={ms_lf:.1}ms");
     }
-    for (ri, kr) in k_rs.iter().enumerate() {
-        let fold = BitFold::new(&a0[n_pts + 128 * ri..n_pts + 128 * (ri + 1)]);
-        let chunk = parallel::recommended_chunk_size(lane_block).next_multiple_of(BF_BLOCK);
-        parallel::chunks_mut(&mut w, chunk, |ci, dst| {
-            let start = ci * chunk;
-            let len = dst.len();
-            let mut rows = [[0u64; 2]; BF_BLOCK];
-            let mut folded = [F128::ZERO; BF_BLOCK];
-            for (src_c, out_c) in kr[start..start + len].chunks(BF_BLOCK).zip(dst.chunks_mut(BF_BLOCK)) {
-                let n = src_c.len();
-                for (r, &v) in rows[..n].iter_mut().zip(src_c) {
-                    *r = v.to_limbs();
-                }
-                let row_bytes = primitives::cast_slice::<[u64; 2], [u8; 16]>(&rows);
-                fold.fold_block(&row_bytes[..n], &mut folded);
-                let (out8, out_r) = out_c.as_chunks_mut::<8>();
-                for (o, f) in out8.iter_mut().zip(folded.as_chunks::<8>().0) {
-                    xor_into8(o, f);
-                }
-                for (o, f) in out_r.iter_mut().zip(&folded[8 * out8.len()..]) {
-                    *o += *f;
-                }
-            }
-        });
-    }
-
-    (p, w, rounds)
+    let p_high: Vec<F128> = p_high_gpu.into_iter().map(from_gpu).collect();
+    (dense_st, p_high, rounds)
 }
 
 #[inline]
@@ -1146,6 +926,144 @@ fn transpose_s_hat(s_hat_v: &[F128; 64]) -> [F64; 128] {
     s_hat_u
 }
 
+/// GPU-backed Ligero commitment for WHIR levels `>= 1` (NTT + CutTree Merkle in VRAM, opens ONLY queried leaf groups!)
+struct GpuLigero {
+    cw_buf: wgpu::Buffer,
+    cut_nodes: Vec<Hash>,
+    cut: usize,
+    block_len: usize,
+    num_interleaved: usize,
+}
+
+impl Drop for GpuLigero {
+    fn drop(&mut self) {
+        self.cw_buf.destroy();
+    }
+}
+
+impl GpuLigero {
+    fn commit_from_vram(
+        pipe: &GpuPipeline,
+        p_buf: &wgpu::Buffer,
+        log_msg_cols: usize,
+        log_num_interleaved: usize,
+        log_inv_rate: usize,
+    ) -> Self {
+        let num_interleaved = 1usize << log_num_interleaved;
+        let log_block = log_msg_cols + log_inv_rate;
+        let block_len = 1usize << log_block;
+        let row_words = 2 * num_interleaved;
+        let cut = if block_len >= 4096 { 4 } else { 0 };
+        let cw_buf = pipe.ntt_encode_interleaved_gpu_k(p_buf, log_msg_cols, num_interleaved, log_inv_rate);
+        let (_root, cut_nodes, _ms) = pipe.merkle_commit_gpu_with_tree(&cw_buf, block_len, row_words, row_words, cut);
+        Self {
+            cw_buf,
+            cut_nodes,
+            cut,
+            block_len,
+            num_interleaved,
+        }
+    }
+
+    fn commit_from_slice(
+        pipe: &GpuPipeline,
+        poly: &[F128],
+        log_msg_cols: usize,
+        log_num_interleaved: usize,
+        log_inv_rate: usize,
+    ) -> Self {
+        let poly_gpu: Vec<GpuF128> = poly.iter().map(|&x| to_gpu(x)).collect();
+        let p_buf = pipe.upload_f128_buffer("whir_lx_poly", &poly_gpu);
+        Self::commit_from_vram(pipe, &p_buf, log_msg_cols, log_num_interleaved, log_inv_rate)
+    }
+
+    fn root(&self) -> Hash {
+        *self.cut_nodes.last().unwrap()
+    }
+
+    fn open(&self, pipe: &GpuPipeline, queries: &[usize]) -> (Vec<F128>, Vec<MerklePath>) {
+        let row_words = 2 * self.num_interleaved;
+        let cut = self.cut;
+        let group_size = 1usize << cut;
+
+        let mut groups: Vec<usize> = queries.iter().map(|&q| q >> cut).collect();
+        groups.sort_unstable();
+        groups.dedup();
+        let group_positions: Vec<usize> = groups
+            .iter()
+            .flat_map(|&g| (g << cut)..((g + 1) << cut))
+            .collect();
+
+        let group_rows_u64 = pipe.readback_cw_rows(&self.cw_buf, &group_positions, row_words);
+        let group_rows: Vec<F64> = group_rows_u64.iter().map(|&w| F64(w)).collect();
+
+        let mut local_levels: Vec<Vec<Hash>> = Vec::with_capacity(cut);
+        if cut > 0 && !group_positions.is_empty() {
+            let mut cur = hash_padded_leaves(&group_rows, row_words, row_words);
+            for _ in 0..cut {
+                let next = hash_internal_level(&cur);
+                local_levels.push(cur);
+                cur = next;
+            }
+        }
+
+        let fetched_row = |q: usize| -> &[u64] {
+            let k = group_positions.binary_search(&q).expect("queried row");
+            &group_rows_u64[k * row_words..(k + 1) * row_words]
+        };
+        let mut rows = Vec::with_capacity(queries.len() * self.num_interleaved);
+        for &q in queries {
+            let r = fetched_row(q);
+            for j in 0..self.num_interleaved {
+                rows.push(F128::new(r[2 * j], r[2 * j + 1]));
+            }
+        }
+
+        let cut_base = tree_start(self.block_len, cut);
+        let node = |level: usize, i: usize| -> Hash {
+            if level >= cut {
+                self.cut_nodes[tree_start(self.block_len, level) - cut_base + i]
+            } else {
+                let width = group_size >> level;
+                let grp = groups.binary_search(&(i / width)).expect("opened group");
+                local_levels[level][grp * width + (i % width)]
+            }
+        };
+        let paths = fiat_shamir::merkle::open(self.block_len, queries, row_words, node, |q| {
+            fetched_row(q).iter().copied()
+        });
+        (rows, paths)
+    }
+}
+
+enum LevelWitness {
+    Gpu(GpuLigero),
+    Cpu(SmallLigero),
+}
+
+impl LevelWitness {
+    fn block_len(&self) -> usize {
+        match self {
+            Self::Gpu(g) => g.block_len,
+            Self::Cpu(c) => c.block_len,
+        }
+    }
+
+    fn root(&self) -> Hash {
+        match self {
+            Self::Gpu(g) => g.root(),
+            Self::Cpu(c) => c.root(),
+        }
+    }
+
+    fn open(&self, pipe: &GpuPipeline, queries: &[usize]) -> (Vec<F128>, Vec<MerklePath>) {
+        match self {
+            Self::Gpu(g) => g.open(pipe, queries),
+            Self::Cpu(c) => c.open(queries),
+        }
+    }
+}
+
 // ===========================================================================
 // Public GPU-backed stacked WHIR opener
 // ===========================================================================
@@ -1159,23 +1077,24 @@ pub fn open_batch_mixed_whir_stacked_gpu(
     n_live_lanes: usize,
     ps: &mut ProverState,
     log_n: usize,
-    stack: Vec<F64>,
+    committed_buf: &wgpu::Buffer,
     config: &ProverConfig,
     point_claims: &[StackClaim],
+    precomputed_live_pts: Option<&[&[GpuF128]]>,
     ring: &RingSwitchOpen,
 ) {
-    let qkeccak_vars = ring.claims.first().map_or(0, |c| c.suffix_point.len());
-    let qkeccak_len = 1usize << qkeccak_vars;
     assert!(ring.claims.len() + point_claims.len() <= MAX_STACKED_CLAIMS);
 
-    // 1. Ring-switch reduction
-    let qkeccak = &stack[ring.offset..ring.offset + qkeccak_len];
+    // 1. Ring-switch reduction (slices already provided by GPU `open_inputs`!)
     let mut s_hat_vs: Vec<[F128; 64]> = Vec::with_capacity(ring.claims.len());
     for claim in &ring.claims {
-        let slices: [F128; 64] = match &claim.s_hat_v {
-            Some(v) => v.as_slice().try_into().expect("64 slices"),
-            None => ring_switch::fold_1b_rows(qkeccak, &eq_table_serial(&claim.suffix_point)),
-        };
+        let slices: [F128; 64] = claim
+            .s_hat_v
+            .as_ref()
+            .expect("ring-switch slices precomputed")
+            .as_slice()
+            .try_into()
+            .expect("64 slices");
         s_hat_vs.push(slices);
     }
     ps.grind(BATCH_GRINDING_BITS);
@@ -1198,32 +1117,139 @@ pub fn open_batch_mixed_whir_stacked_gpu(
         claim += lambda * pc.value();
     }
 
-    // 2. Fast Factored 130-Term L0 Affine Fold (ZERO 1 GiB dense weight allocation!)
+    // 2. 100% VRAM-Resident GPU Factored 130-Term L0 Affine Fold (`whir_l0.wgsl`)!
     let shapes = config.level_shapes(log_n);
     let initial_k = config.initial_k;
     let log_msg_cols_0 = log_n - initial_k;
     let num_interleaved_0 = 1usize << initial_k;
     let block_len_0 = 1usize << (log_msg_cols_0 + config.log_inv_rates[0]);
 
-    let (mut p, mut w, mut rounds) = level0_factored_fold(
-        &stack,
+    let t_whir_all = std::time::Instant::now();
+    let (dense_st, p_high_0, mut rounds) = level0_factored_fold_gpu(
+        pipe,
+        committed_buf,
         n_live_lanes,
         log_n,
         initial_k,
         point_claims,
+        precomputed_live_pts,
         lambdas_pd,
         &rs_weights,
         ps,
         &mut claim,
     );
-    drop(stack);
-    let mut l0_pending = true;
-    let mut wtns_prev: Option<SmallLigero> = None;
+    let l0_fold_ms = t_whir_all.elapsed().as_secs_f64() * 1e3;
 
-    // 4. Recursive WHIR levels `0..=r`
+    // 3. Level 0 Commit (L1 in VRAM!) + Level 0 OOD (VRAM!) + L0 Open + Induce + GPU Glue + GPU Level 1 Dense Fold!
     let r = config.level_steps;
-    for level in 0..=r {
-        if level > 0 {
+    assert!(r >= 1, "WHIR config must have at least 1 folding level");
+    let mu0 = log_msg_cols_0;
+    let k1 = shapes.ks[1];
+
+    let t_cm = std::time::Instant::now();
+    let wtns_l1 = LevelWitness::Gpu(GpuLigero::commit_from_vram(
+        pipe,
+        &dense_st.f_a,
+        mu0 - k1,
+        k1,
+        config.log_inv_rates[1],
+    ));
+    let l1_commit_ms = t_cm.elapsed().as_secs_f64() * 1e3;
+    ps.add_root(&wtns_l1.root());
+    ps.add_scalars(&p_high_0);
+
+    let t_o = std::time::Instant::now();
+    ps.grind(OOD_GRINDING_BITS);
+    let ood_pt0 = ps.sample_vec(mu0);
+    let ood_pt0_gpu: Vec<GpuF128> = ood_pt0.iter().map(|&x| to_gpu(x)).collect();
+    let (eq0_buf, y0_gpu) = pipe.whir_ood_dot_gpu(&dense_st, &ood_pt0_gpu);
+    let y0 = from_gpu(y0_gpu);
+    ps.add_scalar(y0);
+    let l0_ood_ms = t_o.elapsed().as_secs_f64() * 1e3;
+
+    let t_q = std::time::Instant::now();
+    ps.grind(QUERY_GRINDING_BITS);
+    let queries0 = sample_queries_ordered(ps, block_len_0, config.queries[0]);
+    let lambda0 = ps.sample();
+    let weights0 = powers(lambda0, queries0.len());
+    let (rows0, paths0) = open_l0_from_gpu(
+        pipe,
+        cw_buf,
+        l0_cut_nodes,
+        l0_cut,
+        block_len_0,
+        l0_row_words,
+        n_live_lanes,
+        num_interleaved_0,
+        &queries0,
+    );
+    ps.hint_merkle(paths0);
+    let values0: Vec<F128> = rows0
+        .chunks_exact(1 << rounds.len())
+        .zip(&queries0)
+        .map(|(row, &q)| {
+            let x = F64(q as u64);
+            let what = novel_basis_at(x, mu0);
+            fold_row(row.iter().copied(), &rounds, x) + novel_sum_at(&p_high_0, 1 << mu0, &what)
+        })
+        .collect();
+    let enforced0 = values0.iter().zip(&weights0).map(|(&v, &wt)| v * wt).sum();
+    let log_rate0 = block_len_0.ilog2() as usize - mu0;
+    let weights0_gpu: Vec<GpuF128> = weights0.iter().map(|&w| to_gpu(w)).collect();
+    let basis0_buf = pipe.induce_basis_gpu_buf_k(mu0, log_rate0, &queries0, &weights0_gpu);
+    claim += lambda0 * y0 + lambda0.square() * enforced0;
+    let l0_open_induce_ms = t_q.elapsed().as_secs_f64() * 1e3;
+
+    // 4. GPU Level 1 Dense Affine Fold (`k1` rounds entirely in VRAM, reading back ONLY `2^(mu0-k1)` elems = 256 KiB!)
+    let t_l1d = std::time::Instant::now();
+    let mut dense_st = dense_st;
+    let mut stride_d = 1usize << k1;
+    let low_d = (1usize << mu0) / stride_d;
+    let mut n_cols_d = low_d;
+    let mut tbl_gpu =
+        pipe.whir_glue_buf_and_dense_table0_gpu(&dense_st, &eq0_buf, &basis0_buf, to_gpu(lambda0), stride_d);
+    basis0_buf.destroy();
+    eq0_buf.destroy();
+    rounds.clear();
+    let mut p_opt: Option<Vec<F128>> = None;
+    let mut w_opt: Option<Vec<F128>> = None;
+    for r_i in 0..k1 {
+        let table = tbl_gpu.map(from_gpu);
+        let ch = fold_round(ps, &table);
+        claim = ch.next_claim(claim, &table);
+        rounds.push(ch);
+        let has_next = r_i + 1 < k1;
+        let (next_tbl, fin_pw) = pipe.whir_dense_fold_step_gpu(
+            &mut dense_st,
+            n_cols_d,
+            low_d,
+            stride_d,
+            to_gpu(ch.alpha),
+            to_gpu(ch.beta),
+            has_next,
+        );
+        if let Some(nt) = next_tbl {
+            tbl_gpu = nt;
+        }
+        if let Some((fg, wg)) = fin_pw {
+            p_opt = Some(fg.into_iter().map(from_gpu).collect());
+            w_opt = Some(wg.into_iter().map(from_gpu).collect());
+        }
+        n_cols_d += 1;
+        stride_d /= 2;
+    }
+    drop(dense_st);
+    let mut p = p_opt.expect("L1 GPU dense output p");
+    let mut w = w_opt.expect("L1 GPU dense output w");
+    let l1_dense_gpu_ms = t_l1d.elapsed().as_secs_f64() * 1e3;
+
+    let mut rest_levels_ms = 0.0;
+    let mut wtns_prev: Option<LevelWitness> = Some(wtns_l1);
+
+    // 5. Remaining small WHIR levels `1..=r` (`p.len() <= 16K`, `< 5 ms` total on CPU!)
+    for level in 1..=r {
+        if level > 1 {
+            let t_lv = std::time::Instant::now();
             let level_k = shapes.ks[level];
             let mut d = Dense {
                 f: p,
@@ -1239,26 +1265,43 @@ pub fn open_batch_mixed_whir_stacked_gpu(
                 rounds.push(ch);
             }
             (p, w) = (d.f, d.w);
+            rest_levels_ms += t_lv.elapsed().as_secs_f64() * 1e3;
         }
         let mu = w.len().ilog2() as usize;
         assert_eq!(p.len(), (1 << mu) + rounds.len());
-        let block_len = wtns_prev.as_ref().map_or(block_len_0, |wt| wt.block_len);
+        let block_len = wtns_prev.as_ref().unwrap().block_len();
 
         if level == r {
+            let t_fin = std::time::Instant::now();
             ps.add_scalars(&p);
             ps.grind(QUERY_GRINDING_BITS);
             let queries = sample_queries_ordered(ps, block_len, config.queries[level]);
             let wtns = wtns_prev.as_ref().expect("final level > 0");
-            let (_rows, paths) = wtns.open(&queries);
+            let (_rows, paths) = wtns.open(pipe, &queries);
             ps.hint_merkle(paths);
             p.truncate(1 << mu);
             tail_sumcheck(ps, p, w, claim);
+            rest_levels_ms += t_fin.elapsed().as_secs_f64() * 1e3;
+            if log_n >= 26 && std::env::var("PROFILE_DETAIL").is_ok() {
+                println!(
+                    "       [whir profile] L0_gpu={l0_fold_ms:.1}ms, L1_commit_gpu={l1_commit_ms:.1}ms (k1={k1}, rate1={}), L0_ood={l0_ood_ms:.1}ms, L0_open+induce={l0_open_induce_ms:.1}ms, L1_dense_gpu={l1_dense_gpu_ms:.1}ms, L2..r={rest_levels_ms:.1}ms",
+                    config.log_inv_rates[1]
+                );
+            }
             return;
         }
 
         let p_high = p.split_off(1 << mu);
         let k_next = shapes.ks[level + 1];
-        let wtns_next = SmallLigero::commit(&p, mu - k_next, k_next, config.log_inv_rates[level + 1]);
+        let rate_next = config.log_inv_rates[level + 1];
+        let t_cm = std::time::Instant::now();
+        let t_lv_cm = std::time::Instant::now();
+        let wtns_next = if (mu - k_next + rate_next) >= 12 {
+            LevelWitness::Gpu(GpuLigero::commit_from_slice(pipe, &p, mu - k_next, k_next, rate_next))
+        } else {
+            LevelWitness::Cpu(SmallLigero::commit(&p, mu - k_next, k_next, rate_next))
+        };
+        let lv_cm_ms = t_lv_cm.elapsed().as_secs_f64() * 1e3;
         ps.add_root(&wtns_next.root());
         ps.add_scalars(&p_high);
 
@@ -1280,26 +1323,9 @@ pub fn open_batch_mixed_whir_stacked_gpu(
         let lambda = ps.sample();
         let weights = powers(lambda, queries.len());
 
-        let rows: Vec<F128> = if l0_pending {
-            l0_pending = false;
-            let (rows, paths) = open_l0_from_gpu(
-                pipe,
-                cw_buf,
-                l0_cut_nodes,
-                l0_cut,
-                block_len_0,
-                l0_row_words,
-                n_live_lanes,
-                num_interleaved_0,
-                &queries,
-            );
-            ps.hint_merkle(paths);
-            rows
-        } else {
-            let (rows, paths) = wtns_prev.as_ref().unwrap().open(&queries);
-            ps.hint_merkle(paths);
-            rows
-        };
+        let t_lv_op = std::time::Instant::now();
+        let (rows, paths) = wtns_prev.as_ref().unwrap().open(pipe, &queries);
+        ps.hint_merkle(paths);
 
         let values: Vec<F128> = rows
             .chunks_exact(1 << rounds.len())
@@ -1311,8 +1337,27 @@ pub fn open_batch_mixed_whir_stacked_gpu(
             })
             .collect();
         let enforced = values.iter().zip(&weights).map(|(&v, &wt)| v * wt).sum();
-        let basis = induce_basis_via_ntt(mu, block_len.ilog2() as usize - mu, &queries, &weights);
+        let log_rate = block_len.ilog2() as usize - mu;
+        let basis = if block_len >= 16384 {
+            let w_gpu: Vec<GpuF128> = weights.iter().map(|&w| to_gpu(w)).collect();
+            let b_buf = pipe.induce_basis_gpu_buf_k(mu, log_rate, &queries, &w_gpu);
+            let out: Vec<F128> = pipe
+                .readback_f128_slice(&b_buf, 1usize << mu)
+                .into_iter()
+                .map(from_gpu)
+                .collect();
+            b_buf.destroy();
+            out
+        } else {
+            induce_basis_via_ntt(mu, log_rate, &queries, &weights)
+        };
+        let lv_op_ms = t_lv_op.elapsed().as_secs_f64() * 1e3;
         glue(&mut w, &mut claim, [(eq, y), (basis, enforced)], lambda);
+        let lv_tot_ms = t_cm.elapsed().as_secs_f64() * 1e3;
+        rest_levels_ms += lv_tot_ms;
+        if log_n >= 26 && std::env::var("PROFILE_DETAIL").is_ok() {
+            println!("       [L{level} detail] mu={mu}, k_next={k_next}, rate_next={rate_next}, commit={lv_cm_ms:.1}ms, open+ind={lv_op_ms:.1}ms, tot={lv_tot_ms:.1}ms");
+        }
 
         wtns_prev = Some(wtns_next);
     }

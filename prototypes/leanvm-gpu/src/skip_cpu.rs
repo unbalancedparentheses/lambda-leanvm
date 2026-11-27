@@ -128,8 +128,9 @@ pub fn build_skip_bs_layer_tables(
         }
     });
 
+    use rayon::prelude::*;
     let mut weight_bs = vec![0u32; 6 * 5 * 8 * 5 * 8];
-    for batch in 0..6 {
+    weight_bs.par_chunks_mut(5 * 8 * 5 * 8).enumerate().for_each(|(batch, batch_out)| {
         for pi in 0..4 {
             let pt = batch * 4 + pi;
             let tbl = &st.w_byte_tbl[pt];
@@ -138,7 +139,7 @@ pub fn build_skip_bs_layer_tables(
                 for zc in 0..8 {
                     for x in 0..5 {
                         let lane = 5 * y + x;
-                        let base = (((batch * 5 + y) * 8 + zc) * 5 + x) * 8;
+                        let base = ((y * 8 + zc) * 5 + x) * 8;
                         for dz in 0..8 {
                             let j = lane * 64 + zc * 8 + dz;
                             let wp = weight_polys[j];
@@ -150,7 +151,7 @@ pub fn build_skip_bs_layer_tables(
                             let mask = 1u32 << (byte_shift + dz);
                             for bit in 0..8 {
                                 if (v >> bit) & 1 == 1 {
-                                    weight_bs[base + bit] |= mask;
+                                    batch_out[base + bit] |= mask;
                                 }
                             }
                         }
@@ -158,15 +159,14 @@ pub fn build_skip_bs_layer_tables(
                 }
             }
         }
-    }
+    });
 
     let mut s_pows = [F128::ONE; N];
     for n in 1..N {
         s_pows[n] = s_pows[n - 1] * s;
     }
     let mut crt_eval_s = vec![[0u32; 4]; POINTS24 * 256];
-    for pt in 0..POINTS24 {
-        let base = pt * 256;
+    crt_eval_s.par_chunks_mut(256).enumerate().for_each(|(pt, pt_out)| {
         for b in 0..8 {
             let col = st.crt_inv_cols[8 * pt + b];
             let mut img = F128::ZERO;
@@ -181,8 +181,8 @@ pub fn build_skip_bs_layer_tables(
             let w = img.to_u32x4();
             let step = 1usize << b;
             for m in 0..step {
-                let prev = crt_eval_s[base + m];
-                crt_eval_s[base + m + step] = [
+                let prev = pt_out[m];
+                pt_out[m + step] = [
                     prev[0] ^ w[0],
                     prev[1] ^ w[1],
                     prev[2] ^ w[2],
@@ -190,7 +190,7 @@ pub fn build_skip_bs_layer_tables(
                 ];
             }
         }
-    }
+    });
 
     (weight_bs, crt_eval_s)
 }

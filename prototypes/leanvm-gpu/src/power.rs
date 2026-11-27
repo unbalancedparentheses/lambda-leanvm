@@ -347,6 +347,78 @@ pub fn build_power_mul_m4ri8_lut(field: &PowerField, weight: &Element) -> Vec<[u
     lut
 }
 
+/// Build the 128 KiB direct-`F128` M4RI-8 LUT (`32` input bytes x `256` entries x `F128`) for `table_maps.wgsl`,
+/// mapping bit-sliced witness groups straight into `F128` via the `PowerField -> F128` ring isomorphism!
+pub fn build_table_m4ri8_lut_f128(fold_eq: &[F128; GROUP], s: F128) -> Vec<[u32; 4]> {
+    let mut s_pows = [F128::ZERO; 24];
+    let mut cur = F128::ONE;
+    for slot in &mut s_pows {
+        *slot = cur;
+        cur *= s;
+    }
+    let emb_at_s: [F128; 16] = std::array::from_fn(|i| {
+        let mut acc = F128::ZERO;
+        let mut bits = RMFE.emb[i];
+        while bits != 0 {
+            let b = bits.trailing_zeros() as usize;
+            acc += s_pows[b];
+            bits &= bits - 1;
+        }
+        acc
+    });
+
+    let mut lut = vec![[0u32; 4]; 32 * 256];
+    for t in 0..32 {
+        let q = t / 2;
+        let i_base = (t % 2) * 8;
+        let fq = fold_eq[q];
+        let base = t * 256;
+        for b in 0..8 {
+            let w = (fq * emb_at_s[i_base + b]).to_u32x4();
+            let step = 1usize << b;
+            for m in 0..step {
+                let prev = lut[base + m];
+                lut[base + m + step] = [
+                    prev[0] ^ w[0],
+                    prev[1] ^ w[1],
+                    prev[2] ^ w[2],
+                    prev[3] ^ w[3],
+                ];
+            }
+        }
+    }
+    lut
+}
+
+/// Build the `64 KiB` direct-`F128` M4RI-8 LUT (`16` input bytes x `256` entries x `F128`) for multiplying
+/// any `F128` element by a fixed weight `w` (`round_fold.wgsl`) — 10x faster on CPU than `PowerField`!
+pub fn build_f128_mul_m4ri8_lut(weight: F128) -> Vec<[u32; 4]> {
+    let mut lut = vec![[0u32; 4]; 16 * 256];
+    for byte_idx in 0..16 {
+        let base = byte_idx * 256;
+        for b in 0..8 {
+            let bit_pos = byte_idx * 8 + b;
+            let unit = if bit_pos < 64 {
+                F128::new(1u64 << bit_pos, 0)
+            } else {
+                F128::new(0, 1u64 << (bit_pos - 64))
+            };
+            let w = (weight * unit).to_u32x4();
+            let step = 1usize << b;
+            for m in 0..step {
+                let prev = lut[base + m];
+                lut[base + m + step] = [
+                    prev[0] ^ w[0],
+                    prev[1] ^ w[1],
+                    prev[2] ^ w[2],
+                    prev[3] ^ w[3],
+                ];
+            }
+        }
+    }
+    lut
+}
+
 /// Exact CPU carry-less reference for `Layer::table` on one block (produces 2 rows = `2 * ROW_U64`).
 /// Matches `repos/leanVM/crates/experimental_prover/keccak_gkr/src/table_maps.rs::tests::rows_match_the_carry_less_path`.
 pub fn build_block_table_rows_cpu(

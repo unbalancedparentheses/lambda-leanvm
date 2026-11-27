@@ -174,7 +174,7 @@ fn run_e2e_case(pipe: &GpuPipeline, n_log: usize, depth: usize, log_inv_rate: us
 }
 
 fn main() {
-    println!("=== EF leanVM Track 1 Milestone 4: End-to-End Verified Byte-Identical GPU Prover ===");
+    println!("=== EF leanVM Track 1 Milestone 6: End-to-End Verified Byte-Identical GPU Prover ===");
     let pipe = pollster::block_on(GpuPipeline::new());
     println!(
         "[GPU ] Adapter: {} (backend: {}, max LDS: {} KiB, max binding: {:.2} GiB)",
@@ -183,6 +183,29 @@ fn main() {
         pipe.max_lds_bytes / 1024,
         pipe.max_storage_binding as f64 / (1024.0 * 1024.0 * 1024.0),
     );
+
+    if std::env::var("BENCH_ONLY_N20").is_ok() {
+        let n_log = 20usize;
+        let depth = 12usize;
+        let log_inv_rate = 1usize;
+        let n = 1usize << n_log;
+        let mut rng = SplitMix64(0x9E37_79B9_7F4A_7C15 ^ n as u64);
+        let inputs: Vec<[u64; STATE_LANES]> = (0..n).map(|_| std::array::from_fn(|_| rng.next_u64())).collect();
+        let iv = primitives::hash::hash(LABEL);
+        let (_, gtm0) = prove_keccak_batch_gpu(&pipe, LABEL, n_log, depth, log_inv_rate, &inputs);
+        let (gpu_proof, gtm) = prove_keccak_batch_gpu(&pipe, LABEL, n_log, depth, log_inv_rate, &inputs);
+        verifier::verify_keccak_batch(&iv, n_log, depth, log_inv_rate, &gpu_proof).expect("verify failed");
+        for (tag, tm) in [("run1", &gtm0), ("run2", &gtm)] {
+            let gkr = tm.gkr_pack_ms + tm.gkr_skip_ms + tm.gkr_table_ms + tm.gkr_quad_ms + tm.gkr_fold_ms + tm.gkr_host_local_ms + tm.gkr_openings_ms;
+            let cm = tm.ntt_gpu_ms + tm.merkle_gpu_ms + tm.commit_readback_ood_ms;
+            let wit = tm.witness_upload_ms + tm.witness_gpu_ms;
+            println!("[N=20 {tag}] wit={wit:.1} (up={:.1},kern={:.1}) | cm={cm:.1} (ntt={:.1},mk={:.1},ood={:.1}) | out={:.1} | gkr={gkr:.1} (pk={:.1},sk={:.1},tb={:.1},qd={:.1},fd={:.1},hs={:.1},op={:.1}) | whir={:.1} => TOTAL={:.1} ms ({:.0} perms/s)",
+                tm.witness_upload_ms, tm.witness_gpu_ms, tm.ntt_gpu_ms, tm.merkle_gpu_ms, tm.commit_readback_ood_ms,
+                tm.output_claim_ms, tm.gkr_pack_ms, tm.gkr_skip_ms, tm.gkr_table_ms, tm.gkr_quad_ms, tm.gkr_fold_ms, tm.gkr_host_local_ms, tm.gkr_openings_ms,
+                tm.pcs_open_ms, tm.total_ms, (n as f64) / (tm.total_ms * 1e-3));
+        }
+        return;
+    }
 
     run_e2e_case(&pipe, 14, 12, 1, false);
     run_e2e_case(&pipe, 16, 12, 1, false);

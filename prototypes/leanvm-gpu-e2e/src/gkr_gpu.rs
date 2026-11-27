@@ -7,19 +7,18 @@ use std::time::Instant;
 
 use keccak_gkr::{Opening, Openings, OutputClaim, Shape, WordOpening};
 use leanvm_gpu::field::F128 as GpuF128;
-use leanvm_gpu::pcs_cpu::AdditiveNttF64 as GpuNtt;
 use leanvm_gpu::pipeline::GpuPipeline;
-use leanvm_gpu::power::{Element as GpuElement, GROUP, PowerField as GpuPowerField, get_elem};
+use leanvm_gpu::power::{Element as GpuElement, GROUP, PowerField as GpuPowerField};
 use leanvm_gpu::rmfe::{BITS, PACKS, PRODUCT_BITS};
 use leanvm_gpu::skip_cpu::{MIXED, TERNARY};
+use pcs::stack_open::StackClaim;
 use pcs::whir::config_for_rate;
-use primitives::bit_fold::{BLOCK as BF_ROWS, BitFold};
-use primitives::field::{F64, F128, F128Unreduced, powers};
+use primitives::field::{F128, powers};
 use primitives::hash::STATE_LANES;
-use primitives::multilinear::{eq_table, interp, mle_eval, poly_eval};
+use primitives::multilinear::{eq_table, interp, poly_eval};
 use primitives::transcript::ProverState;
 use verifier::keccak::{EMBED_BITS, LANE_BITS, LOCAL_BITS, PACK, along, linear_transpose};
-use verifier::{INITIAL_FOLDING_FACTOR, Proof};
+use verifier::{INITIAL_FOLDING_FACTOR, OOD_GRINDING_BITS, Proof};
 
 use crate::whir_gpu::open_batch_mixed_whir_stacked_gpu;
 
@@ -123,17 +122,49 @@ fn word_weights(shape: Shape, claim: &Claim) -> Vec<F128> {
         .collect()
 }
 
-fn output_claim(shape: Shape, committed: &[F64], instance: &[F128], claim: &Claim) -> (Vec<F128>, F128) {
-    let n = shape.n();
-    let words = parallel::map_collect(1 << shape.slot_log(), |slot| {
-        if slot < shape.slots() {
-            mle_eval(&committed[slot * n..][..n], instance)
-        } else {
-            F128::ZERO
-        }
-    });
+fn ood_sample_gpu(
+    pipe: &GpuPipeline,
+    ps: &mut ProverState,
+    committed_buf: &wgpu::Buffer,
+    n_lanes: usize,
+    n_log: usize,
+    mu: usize,
+) -> (StackClaim, Vec<GpuF128>) {
+    ps.grind(OOD_GRINDING_BITS);
+    let low_point = ps.sample_vec(mu);
+    let pt_lo_gpu: Vec<GpuF128> = low_point[..n_log].iter().map(|&x| to_gpu(x)).collect();
+    let lane_vals = pipe.mle_lanes_f64_gpu(committed_buf, n_lanes, &pt_lo_gpu);
+    let eq_hi = eq_table(&low_point[n_log..]);
+    let value: F128 = lane_vals
+        .iter()
+        .zip(&eq_hi[..n_lanes])
+        .map(|(&v, &e)| from_gpu(v) * e)
+        .sum();
+    ps.add_scalar(value);
+    (
+        StackClaim::Point {
+            offset: 0,
+            low_point,
+            value,
+        },
+        lane_vals,
+    )
+}
+
+fn output_claim_gpu(
+    pipe: &GpuPipeline,
+    shape: Shape,
+    committed_buf: &wgpu::Buffer,
+    inst_gpu: &[GpuF128],
+    claim: &Claim,
+) -> (Vec<F128>, F128, Vec<GpuF128>) {
+    let words_gpu = pipe.mle_lanes_f64_gpu(committed_buf, shape.slots(), inst_gpu);
+    let mut words = vec![F128::ZERO; 1 << shape.slot_log()];
+    for (slot, &v) in words_gpu.iter().enumerate() {
+        words[slot] = from_gpu(v);
+    }
     let value = dot(&words, &word_weights(shape, claim));
-    (words, value)
+    (words, value, words_gpu)
 }
 
 fn round_values(a: &[F128], b: &[F128], width: usize) -> (F128, F128) {
@@ -195,64 +226,21 @@ fn open_outputs(
     }
 }
 
-fn le_bytes(words: &[u64; 8]) -> [u8; 64] {
-    let mut bytes = [0u8; 64];
-    for (b, w) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(words) {
-        *b = w.to_le_bytes();
-    }
-    bytes
-}
-
-/// Exact `fold_packs` computed directly from `committed` (zero CPU `Witness` needed!).
-/// For every `slot < shape.slots()`, `i in 0..16`, `z in 0..64`:
-/// `out[(i + 16 * slot) * 64 + z] = sum_{pack} eq(pack_point)[pack] * bit_z(committed[slot * n + 16 * pack + i])`.
-fn fold_packs_from_committed(shape: Shape, committed: &[F64], pack_point: &[F128]) -> Vec<F128> {
-    let n = shape.n();
-    let n_packs = n / 16;
-    assert!(n_packs >= 256, "n_log >= 12 expected");
-    const CHUNK_PACKS: usize = 256;
-    const CHUNK_VARS: usize = 8;
-    let (low, high) = pack_point.split_at(CHUNK_VARS);
-    let low_eq = eq_table(low);
-    let high_eq = eq_table(high);
-    let fold = BitFold::new(&low_eq);
-    let n_chunks = n_packs >> CHUNK_VARS;
-
-    // Parallel over `(slot, i)` = `shape.slots() * 16` tasks (800 tasks at depth=12)!
-    let per_slot_i: Vec<[F128; 64]> = parallel::map_collect(shape.slots() * 16, |task| {
-        let slot = task / 16;
-        let inst_in_pack = task % 16;
-        let lane = &committed[slot * n..(slot + 1) * n];
-        let mut acc = [F128Unreduced::ZERO; 64];
-        for (c, &scale) in high_eq.iter().enumerate().take(n_chunks) {
-            let p_base = c << CHUNK_VARS;
-            let mut cols = [[0u8; BF_ROWS]; CHUNK_PACKS / 8];
-            for g in 0..(CHUNK_PACKS / 8) {
-                let words: [u64; 8] = std::array::from_fn(|k| lane[16 * (p_base + 8 * g + k) + inst_in_pack].0);
-                primitives::bits::bit_transpose_64bytes(&le_bytes(&words), &mut cols[g]);
-            }
-            let mut sums = [F128::ZERO; 64];
-            fold.fold_columns(&cols, &mut sums);
-            for (a, s) in acc.iter_mut().zip(sums) {
-                *a ^= scale.mul_unreduced(s);
-            }
-        }
-        acc.map(F128Unreduced::reduce)
-    });
-
-    let mut out = vec![F128::ZERO; (16 * 64) << shape.slot_log()];
-    for (task, sums) in per_slot_i.iter().enumerate() {
-        let slot = task / 16;
-        let i = task % 16;
-        out[(i + 16 * slot) * 64..(i + 16 * slot + 1) * 64].copy_from_slice(sums);
-    }
-    out
-}
-
-fn open_inputs_from_committed(ps: &mut ProverState, shape: Shape, committed: &[F64], claim: &Claim) -> Opening {
+fn open_inputs_gpu(
+    pipe: &GpuPipeline,
+    ps: &mut ProverState,
+    shape: Shape,
+    committed_buf: &wgpu::Buffer,
+    claim: &Claim,
+) -> Opening {
     let pack_vars = shape.n_log() - 4;
     let pack = &claim.point[..pack_vars];
-    let folded = fold_packs_from_committed(shape, committed, pack);
+    let pack_gpu: Vec<GpuF128> = pack.iter().map(|&x| to_gpu(x)).collect();
+    let folded_live = pipe.fold_packs_f64_gpu(committed_buf, shape.slots(), &pack_gpu);
+    let mut folded = vec![F128::ZERO; (16 * 64) << shape.slot_log()];
+    for (idx, &v) in folded_live.iter().enumerate() {
+        folded[idx] = from_gpu(v);
+    }
     let weights = slot_weights(shape, claim, 0, shape.segments());
 
     let per_instance: Vec<F128> = (0..16)
@@ -274,7 +262,6 @@ fn open_inputs_from_committed(ps: &mut ProverState, shape: Shape, committed: &[F
             }
         }
     }
-    // Spare slots `shape.slots()..1<<slot_log` are zero in standalone Keccak batch.
     let instance = [low.as_slice(), pack].concat();
     let (slices, _, slot) = prove_rounds(ps, at_instance, weights, 64, mu[0], &mut value);
     ps.add_scalars(&slices);
@@ -352,6 +339,90 @@ impl Rows {
     }
 }
 
+fn quad_sums_cpu_f128(
+    rows: &[F128],
+    n_rows: usize,
+    group_size: usize,
+    eq_quad: &[F128],
+    claim_weights: &[F128],
+    const_f128: &[F128; BITS],
+) -> [F128; 8] {
+    let n_groups = n_rows / group_size;
+    let mut out = [F128::ZERO; 8];
+    for g in 0..n_groups {
+        let r0 = g * group_size;
+        let r1 = r0 + (1 % group_size);
+        let r2 = r0 + (2 % group_size);
+        let r3 = r0 + (3 % group_size);
+        let row0 = &rows[r0 * BITS..(r0 + 1) * BITS];
+        let row1 = &rows[r1 * BITS..(r1 + 1) * BITS];
+        let row2 = &rows[r2 * BITS..(r2 + 1) * BITS];
+        let row3 = &rows[r3 * BITS..(r3 + 1) * BITS];
+        let mut s = [F128::ZERO; 8];
+        for j in 0..BITS {
+            let j1 = along(j, 1);
+            let j2 = along(j, 2);
+            let wj = claim_weights[j];
+            let cj = const_f128[j];
+            let b0 = row0[j1] * wj;
+            let b1 = row1[j1] * wj;
+            let b2 = row2[j1] * wj;
+            let b3 = row3[j1] * wj;
+            let y0 = row0[j2];
+            let y1 = row1[j2];
+            let y2 = row2[j2];
+            let y3 = row3[j2];
+            let b02 = b0 + b2;
+            let b13 = b1 + b3;
+            let y02 = y0 + y2;
+            let y13 = y1 + y3;
+            s[0] += (b0 + cj) * y0;
+            s[1] += (b0 + b1) * (y0 + y1);
+            s[2] += (b2 + cj) * y2;
+            s[3] += (b2 + b3) * (y2 + y3);
+            s[4] += (b1 + cj) * y1;
+            s[5] += b02 * y02;
+            s[6] += b13 * y13;
+            s[7] += (b02 + b13) * (y02 + y13);
+        }
+        let eqg = eq_quad[g];
+        for k in 0..8 {
+            out[k] += s[k] * eqg;
+        }
+    }
+    out
+}
+
+fn fold_cpu_f128(rows: &[F128], cur_rows: usize, challenges: &[F128]) -> Vec<F128> {
+    let arity = 1usize << challenges.len();
+    let dst_rows = cur_rows / arity;
+    let eq = eq_table(challenges);
+    let mut out = vec![F128::ZERO; dst_rows * BITS];
+    for d in 0..dst_rows {
+        let dst = &mut out[d * BITS..(d + 1) * BITS];
+        let base = d * arity;
+        let r0 = &rows[base * BITS..(base + 1) * BITS];
+        if arity == 2 {
+            let r1 = &rows[(base + 1) * BITS..(base + 2) * BITS];
+            let w1 = eq[1];
+            for j in 0..BITS {
+                let x0 = r0[j];
+                dst[j] = x0 + w1 * (x0 + r1[j]);
+            }
+        } else {
+            let r1 = &rows[(base + 1) * BITS..(base + 2) * BITS];
+            let r2 = &rows[(base + 2) * BITS..(base + 3) * BITS];
+            let r3 = &rows[(base + 3) * BITS..(base + 4) * BITS];
+            let (w1, w2, w3) = (eq[1], eq[2], eq[3]);
+            for j in 0..BITS {
+                let x0 = r0[j];
+                dst[j] = x0 + w1 * (x0 + r1[j]) + w2 * (x0 + r2[j]) + w3 * (x0 + r3[j]);
+            }
+        }
+    }
+    out
+}
+
 fn local_round(tables: &[[F128; 4]], kappa: F128) -> [F128; 4] {
     let mut h = [F128::ZERO; 4];
     for pair in tables.as_chunks::<2>().0 {
@@ -388,13 +459,6 @@ pub fn prove_keccak_batch_gpu(
     let mu = shape.stack_log();
     let config = config_for_rate(mu, log_inv_rate).expect("WHIR configuration");
 
-    // 1. GPU-Resident Witness::generate (+ lane-major `committed_buf` & `outputs_buf` in VRAM!)
-    let (gpu_w, committed_buf, outputs_buf, wit_up_ms, wit_gpu_ms) =
-        pipe.generate_witness_e2e(inputs, n_log, depth);
-    tm.witness_upload_ms = wit_up_ms;
-    tm.witness_gpu_ms = wit_gpu_ms;
-
-    // 2. GPU-Resident PCS Commit: Additive NTT (`ntt.wgsl`) + Ethereum Keccak-256 Merkle (`merkle.wgsl`)
     let n_lanes = shape.slots(); // 50 for depth=12
     let leaf_words = 1usize << INITIAL_FOLDING_FACTOR; // 64
     let row_words = n_lanes.next_multiple_of(8).min(leaf_words); // 56
@@ -403,47 +467,43 @@ pub fn prove_keccak_batch_gpu(
     let n_leaves = 1usize << k_code;
     let cut = if n_leaves >= CUT_FROM { CUT } else { 0 };
 
-    let gpu_ntt = GpuNtt::standard(k_code);
-    let (cw_buf, ntt_ms, _) =
-        pipe.ntt_encode_gpu(&committed_buf, &gpu_ntt, n_lanes, row_words, log_rows, log_inv_rate, 1);
+    // Persistent zero-alloc E2E VRAM workspace (eliminates 6.63 GiB `vkAllocateMemory` + `vkCmdFillBuffer`!)
+    let ws = pipe.get_or_alloc_e2e_workspace(n_log, depth, log_inv_rate, row_words, k_code);
+    let gpu_w = &ws.witness;
+    let committed_buf = &ws.committed_buf;
+    let outputs_buf = &ws.outputs_buf;
+    let cw_buf = &ws.cw_buf;
+    let layer_sc = &ws.layer_sc;
+
+    // 1. GPU-Resident Witness::generate (+ lane-major `committed_buf` & `outputs_buf` in VRAM!)
+    let (wit_up_ms, wit_gpu_ms) = pipe.generate_witness_e2e_into(inputs, n_log, depth, &ws);
+    tm.witness_upload_ms = wit_up_ms;
+    tm.witness_gpu_ms = wit_gpu_ms;
+
+    // 2. GPU-Resident PCS Commit: Additive NTT (`ntt.wgsl`) + Ethereum Keccak-256 Merkle (`merkle.wgsl`)
+    let ntt_ms = pipe.ntt_encode_gpu_k_into(committed_buf, cw_buf, n_lanes, row_words, log_rows, log_inv_rate);
     tm.ntt_gpu_ms = ntt_ms;
 
     let (gpu_root, cut_nodes, merkle_ms) =
-        pipe.merkle_commit_gpu_with_tree(&cw_buf, n_leaves, row_words, leaf_words, cut);
+        pipe.merkle_commit_gpu_with_tree(cw_buf, n_leaves, row_words, leaf_words, cut);
     tm.merkle_gpu_ms = merkle_ms;
 
+    // 2b. Zero-PCIe GPU OOD Sample (ZERO 400 MiB `committed_buf` readback!)
     let t_ood = Instant::now();
-    let mut committed = primitives::uninit_vec::<F64>(1usize << mu);
-    // Parallel zero-fill only the trailing spare lanes (`n_lanes..64`), and read GPU `committed_buf` straight into `[..n_lanes*n]`!
-    parallel::chunks_mut(&mut committed[n_lanes * n..], n, |_, lane| {
-        lane.fill(std::mem::MaybeUninit::new(F64::ZERO));
-    });
-    let live_u64: &mut [u64] = unsafe {
-        std::slice::from_raw_parts_mut(committed.as_mut_ptr().cast::<u64>(), n_lanes * n)
-    };
-    pipe.readback_u64_into(&committed_buf, 0, live_u64);
-    let committed = unsafe { primitives::assume_init_vec(committed) };
-    drop(committed_buf);
-
     let iv = verifier::Digest(primitives::hash::hash(label)).words();
     let statement = [shape.n_log(), shape.depth(), log_inv_rate, 0].map(|w| w as u64);
     let mut ps = ProverState::new(iv, statement);
     ps.add_root(&gpu_root);
-    let ood = pcs::ood::ood_sample(&mut ps, &committed, mu);
+    let (ood, ood_lane_vals) = ood_sample_gpu(pipe, &mut ps, committed_buf, n_lanes, n_log, mu);
     tm.commit_readback_ood_ms = t_ood.elapsed().as_secs_f64() * 1e3;
 
-    // 3. Output Claim (directly from GPU `outputs_buf` — ZERO CPU Keccak-f!)
+    // 3. Zero-PCIe GPU Output Claim (ZERO 200 MiB `outputs_buf` readback!)
     let t_out = Instant::now();
     ps.grind(fiat_shamir::grinding_bits(shape.n_log() as u128));
     let instance = ps.sample_vec(shape.n_log());
-    let outputs_u64 = pipe.readback_u64_slice(&outputs_buf, 0, STATE_LANES * n);
-    drop(outputs_buf);
-    let output_lanes: [F128; STATE_LANES] = parallel::map_collect(STATE_LANES, |l| {
-        let slice_f64: &[F64] = primitives::cast_slice(&outputs_u64[l * n..(l + 1) * n]);
-        mle_eval(slice_f64, &instance)
-    })
-    .try_into()
-    .unwrap();
+    let inst_gpu: Vec<GpuF128> = instance.iter().map(|&x| to_gpu(x)).collect();
+    let output_lanes_gpu = pipe.mle_lanes_f64_gpu(outputs_buf, STATE_LANES, &inst_gpu);
+    let output_lanes: [F128; STATE_LANES] = std::array::from_fn(|l| from_gpu(output_lanes_gpu[l]));
     let output = OutputClaim {
         instance: instance.clone(),
         lanes: output_lanes,
@@ -451,19 +511,20 @@ pub fn prove_keccak_batch_gpu(
     ps.add_scalars(&output.lanes);
     tm.output_claim_ms = t_out.elapsed().as_secs_f64() * 1e3;
 
-    // 4. First Claim + Committed Outputs Value
+    // 4. First Claim + Zero-PCIe GPU Committed Outputs Value
     let t_host = Instant::now();
     ps.grind(fiat_shamir::grinding_bits((shape.seg_log() + LANE_BITS) as u128));
     let (segment, r_lane) = (ps.sample_vec(shape.seg_log()), ps.sample_vec(LANE_BITS));
     let mut first = first_claim(shape, &output, segment, &r_lane);
-    let (folded_out, committed_value) = output_claim(shape, &committed, &instance, &first);
+    let (folded_out, committed_value, out_lane_vals) =
+        output_claim_gpu(pipe, shape, committed_buf, &inst_gpu, &first);
     if shape.segments() > 1 {
         ps.add_scalar(committed_value);
     }
     first.value += committed_value;
     tm.gkr_host_local_ms += t_host.elapsed().as_secs_f64() * 1e3;
 
-    // 5. All `depth` GKR Layers on Resident-VRAM GPU!
+    // 5. All `depth` GKR Layers on Resident-VRAM GPU with persistent `GpuLayerScratch` (ZERO per-layer alloc!)
     let mut claim = first.clone();
     let mixed_pts = mixed_points();
     for step in 0..depth {
@@ -475,9 +536,9 @@ pub fn prove_keccak_batch_gpu(
             .into_iter()
             .map(to_gpu)
             .collect();
-        let (per_pack_gpu, pp_lut_ms, pp_ms) =
-            pipe.pack_products_resident(&gpu_w, &rounds, &claim_weights_gpu, &task_weights_gpu, 512, 1);
-        tm.gkr_pack_ms += pp_lut_ms + pp_ms;
+        let (per_pack_gpu, pp_ms) =
+            pipe.pack_products_scratch(&layer_sc, &gpu_w, &rounds, &claim_weights_gpu, &task_weights_gpu);
+        tm.gkr_pack_ms += pp_ms;
 
         let t_h = Instant::now();
         let per_pack: [[F128; PRODUCT_BITS]; PACKS] =
@@ -495,10 +556,9 @@ pub fn prove_keccak_batch_gpu(
         let s_gpu = to_gpu(s);
         let field_gpu = GpuPowerField::new(s_gpu).expect("generic s");
         let weight_polys: [GpuElement; BITS] = std::array::from_fn(|j| field_gpu.to_poly(claim_weights_gpu[j]));
-        let constant_polys: [GpuElement; BITS] = std::array::from_fn(|j| {
-            let c = kappa * (claim.weights[j] + claim.weights[along(j, 2)]);
-            field_gpu.to_poly(to_gpu(c))
-        });
+        let const_f128: [F128; BITS] =
+            std::array::from_fn(|j| kappa * (claim.weights[j] + claim.weights[along(j, 2)]));
+        let const_f128_gpu: [GpuF128; BITS] = std::array::from_fn(|j| to_gpu(const_f128[j]));
 
         let half = claim.point[SKIP];
         let binary: [F128; GROUP] = std::array::from_fn(|q| {
@@ -507,10 +567,13 @@ pub fn prove_keccak_batch_gpu(
         let eq_group_gpu: Vec<GpuF128> = eq_table(&claim.point[SKIP..]).into_iter().map(to_gpu).collect();
         tm.gkr_host_local_ms += t_h.elapsed().as_secs_f64() * 1e3;
 
-        // 5b. `Layer::skip_sums` (`skip_sums_bs.wgsl` v9 — 39.6 ms!)
-        let (mixed_gpu, skip_lut_ms, skip_ms) =
-            pipe.skip_sums_bs_resident(&gpu_w, &rounds, &weight_polys, &eq_group_gpu, s_gpu, 256, 1);
-        tm.gkr_skip_ms += skip_lut_ms + skip_ms;
+        // 5b. `Layer::skip_sums` (`skip_sums_bs.wgsl` v10 + GPU `reduce_skip_bs`)
+        let (mixed_gpu, skip_ms) =
+            pipe.skip_sums_bs_scratch(&layer_sc, &gpu_w, &rounds, &weight_polys, &eq_group_gpu, s_gpu);
+        tm.gkr_skip_ms += skip_ms;
+        if n_log == 20 && std::env::var("PROFILE_LAYERS").is_ok() {
+            println!("       [layer {step:2}] pack={pp_ms:.2}ms, skip={skip_ms:.2}ms (rounds={rounds:?})");
+        }
 
         let t_h = Instant::now();
         let mut sums = vec![F128::ZERO; TERNARY];
@@ -540,38 +603,11 @@ pub fn prove_keccak_batch_gpu(
         }
 
         let fold_eq = eq_table(&point);
-        let fold_polys: [[u64; GROUP]; 2] = {
-            let elems: Vec<GpuElement> = fold_eq.iter().map(|&e| field_gpu.to_poly(to_gpu(e))).collect();
-            std::array::from_fn(|k| std::array::from_fn(|q| elems[q][k]))
-        };
+        let fold_eq_gpu: [GpuF128; GROUP] = std::array::from_fn(|q| to_gpu(fold_eq[q]));
         tm.gkr_host_local_ms += t_h.elapsed().as_secs_f64() * 1e3;
 
-        // 5c. `Layer::table` (`table_maps.wgsl`) -> VRAM-resident `cur_buf`
-        let (mut cur_buf, mut cur_rows, tbl_lut_ms, tbl_ms) =
-            pipe.build_table_resident(&gpu_w, &rounds, &field_gpu, &fold_polys, 1);
-        tm.gkr_table_ms += tbl_lut_ms + tbl_ms;
-
-        let (quad_const, q_prep_ms) =
-            pipe.prepare_quad_layer_const(&field_gpu, s_gpu, &weight_polys, &constant_polys);
-        tm.gkr_quad_ms += q_prep_ms;
-
-        let mut layout = Rows {
-            m: 2 * shape.n_blocks(),
-            segments: 1 << shape.seg_log(),
-        };
-        assert_eq!(cur_rows, layout.total_rows());
-
-        let run_quad = |buf: &wgpu::Buffer,
-                        lay: Rows,
-                        tail_pt: &[F128],
-                        quad_ms: &mut f64|
-         -> ((F128, F128), Option<Quad>) {
-            let group = lay.m.min(4);
-            let eq_pt = if group == 4 { &tail_pt[1..] } else { tail_pt };
-            let eq_q: Vec<GpuF128> = eq_table(eq_pt).into_iter().map(to_gpu).collect();
-            let (raw, ms) = pipe.quad_sums_resident_grouped(buf, lay.total_rows(), group, &quad_const, &eq_q, 256, 1);
-            *quad_ms += ms;
-            let [f0, q01, f2, q23, f1, q02, q13, q0123] = raw.map(from_gpu);
+        let decode_quad = |raw: [F128; 8], group: usize, tail_pt: &[F128]| -> ((F128, F128), Option<Quad>) {
+            let [f0, q01, f2, q23, f1, q02, q13, q0123] = raw;
             if group < 4 {
                 ((f0, q01), None)
             } else {
@@ -582,11 +618,37 @@ pub fn prove_keccak_batch_gpu(
             }
         };
 
-        let (mut values, mut quad) = run_quad(&cur_buf, layout, &claim.point[SKIP + 1..], &mut tm.gkr_quad_ms);
-        let mut bound = Vec::with_capacity(2);
-        let mut alt_buf: Option<wgpu::Buffer> = None;
+        // 5c. Fused direct-F128 `Layer::table` + `Round::quad_sums` pass 0 in ONE submit (ZERO `poly_eval_s`!)
+        let mut layout = Rows {
+            m: 2 * shape.n_blocks(),
+            segments: 1 << shape.seg_log(),
+        };
+        let tail0 = &claim.point[SKIP + 1..];
+        let g0 = layout.m.min(4);
+        let eq0: Vec<GpuF128> = eq_table(if g0 == 4 { &tail0[1..] } else { tail0 })
+            .into_iter()
+            .map(to_gpu)
+            .collect();
+        let (mut cur_rows, raw0, tbl_q0_ms) = pipe.build_table_and_quad0_f128_scratch(
+            &layer_sc,
+            &gpu_w,
+            &rounds,
+            &fold_eq_gpu,
+            s_gpu,
+            &claim_weights_gpu,
+            &const_f128_gpu,
+            g0,
+            &eq0,
+        );
+        assert_eq!(cur_rows, layout.total_rows());
+        tm.gkr_table_ms += tbl_q0_ms;
 
-        // 5d. Tail sumcheck (`round_fold.wgsl` + `round_quad.wgsl` ping-ponging in VRAM!)
+        let (mut values, mut quad) = decode_quad(raw0.map(from_gpu), g0, tail0);
+        let mut bound = Vec::with_capacity(2);
+        let mut cur_is_a = true;
+        let mut cpu_rows_opt: Option<Vec<F128>> = None;
+
+        // 5d. Tail sumcheck: GPU fused `fold + quad` while `dst_rows > 32`, then ONE readback + AVX-512 CPU tail!
         for i in SKIP..claim.point.len() {
             let coeffs = round_coefficients(values.0, values.1, value, claim.point[i]);
             let challenge = bind(&mut ps, &coeffs, &mut value, &mut point);
@@ -597,29 +659,81 @@ pub fn prove_keccak_batch_gpu(
             }
             let arity = 1usize << bound.len();
             let dst_rows = cur_rows / arity;
-            let chals_gpu: Vec<GpuF128> = bound.iter().map(|&c| to_gpu(c)).collect();
-            let dst_buf = alt_buf.take().unwrap_or_else(|| pipe.alloc_table_buf(dst_rows));
-            let (f_lut_ms, f_ms) = pipe.fold_table_step(&cur_buf, &dst_buf, cur_rows, &field_gpu, &chals_gpu, 1);
-            tm.gkr_fold_ms += f_lut_ms + f_ms;
-
+            let chals_cpu: Vec<F128> = bound.iter().copied().collect();
             layout = bound.drain(..).fold(layout, |l, _| l.next());
-            cur_rows = dst_rows;
-            let prev = std::mem::replace(&mut cur_buf, dst_buf);
-            alt_buf = Some(prev);
 
-            if cur_rows > 1 {
+            if let Some(ref mut cpu_rows) = cpu_rows_opt {
+                let t_c = Instant::now();
+                *cpu_rows = fold_cpu_f128(cpu_rows, cur_rows, &chals_cpu);
+                if dst_rows > 1 {
+                    let later = claim.point.get(i + 2..).unwrap_or(&[]);
+                    let g_next = layout.m.min(4);
+                    let eq_next = eq_table(if g_next == 4 { &later[1..] } else { later });
+                    let raw = quad_sums_cpu_f128(
+                        cpu_rows,
+                        dst_rows,
+                        g_next,
+                        &eq_next,
+                        &claim.weights,
+                        &const_f128,
+                    );
+                    (values, quad) = decode_quad(raw, g_next, later);
+                }
+                tm.gkr_fold_ms += t_c.elapsed().as_secs_f64() * 1e3;
+            } else if dst_rows > 8 {
                 let later = claim.point.get(i + 2..).unwrap_or(&[]);
-                (values, quad) = run_quad(&cur_buf, layout, later, &mut tm.gkr_quad_ms);
+                let g_next = layout.m.min(4);
+                let eq_next: Vec<GpuF128> = eq_table(if g_next == 4 { &later[1..] } else { later })
+                    .into_iter()
+                    .map(to_gpu)
+                    .collect();
+                let chals_gpu: Vec<GpuF128> = chals_cpu.iter().map(|&c| to_gpu(c)).collect();
+                let (raw_opt, _, fq_ms) = pipe.fold_and_quad_or_row_f128_scratch(
+                    &layer_sc,
+                    cur_is_a,
+                    cur_rows,
+                    &chals_gpu,
+                    Some((g_next, &eq_next)),
+                );
+                tm.gkr_quad_ms += fq_ms;
+                (values, quad) = decode_quad(raw_opt.unwrap().map(from_gpu), g_next, later);
+            } else {
+                let chals_gpu: Vec<GpuF128> = chals_cpu.iter().map(|&c| to_gpu(c)).collect();
+                let (_, rows_opt, f_ms) = pipe.fold_and_quad_or_row_f128_scratch(
+                    &layer_sc,
+                    cur_is_a,
+                    cur_rows,
+                    &chals_gpu,
+                    None,
+                );
+                tm.gkr_fold_ms += f_ms;
+                let rows_cpu: Vec<F128> = rows_opt.unwrap().into_iter().map(from_gpu).collect();
+                if dst_rows > 1 {
+                    let t_c = Instant::now();
+                    let later = claim.point.get(i + 2..).unwrap_or(&[]);
+                    let g_next = layout.m.min(4);
+                    let eq_next = eq_table(if g_next == 4 { &later[1..] } else { later });
+                    let raw = quad_sums_cpu_f128(
+                        &rows_cpu,
+                        dst_rows,
+                        g_next,
+                        &eq_next,
+                        &claim.weights,
+                        &const_f128,
+                    );
+                    (values, quad) = decode_quad(raw, g_next, later);
+                    tm.gkr_fold_ms += t_c.elapsed().as_secs_f64() * 1e3;
+                }
+                cpu_rows_opt = Some(rows_cpu);
             }
+            cur_rows = dst_rows;
+            cur_is_a = !cur_is_a;
         }
         assert_eq!(cur_rows, 1);
 
-        // 5e. Local 11-round position sumcheck (1 single 25 KiB row read back from VRAM!)
+        // 5e. Local 11-round position sumcheck (final 25 KiB row ALREADY in F128!)
         let t_h = Instant::now();
-        let final_row = pipe.readback_table_row(&cur_buf, 0);
-        let t0: Vec<F128> = (0..BITS)
-            .map(|j| from_gpu(field_gpu.to_field(&get_elem(&final_row, BITS, j))))
-            .collect();
+        let t0 = cpu_rows_opt.expect("final row on dst_rows == 1");
         let mut tables: Vec<[F128; 4]> = (0..BITS)
             .map(|j| [claim.weights[j], t0[j], t0[along(j, 1)], t0[along(j, 2)]])
             .collect();
@@ -652,36 +766,39 @@ pub fn prove_keccak_batch_gpu(
         tm.gkr_host_local_ms += t_h.elapsed().as_secs_f64() * 1e3;
     }
 
-    // Free 4.88 GiB witness slabs once all 12 GKR layers complete!
-    drop(gpu_w);
-
-    // 6. Openings (`open_outputs` + `open_inputs`)
+    // 6. Zero-PCIe GPU Openings (`open_outputs` + GPU `open_inputs`)
     let t_open = Instant::now();
     let outputs_opening =
         (shape.segments() > 1).then(|| open_outputs(&mut ps, shape, &instance, &first, committed_value, folded_out));
-    let inputs_opening = open_inputs_from_committed(&mut ps, shape, &committed, &claim);
+    let inputs_opening = open_inputs_gpu(pipe, &mut ps, shape, committed_buf, &claim);
     let openings = Openings {
         outputs: outputs_opening,
         inputs: inputs_opening,
     };
     tm.gkr_openings_ms = t_open.elapsed().as_secs_f64() * 1e3;
 
-    // 7. GPU-Backed WHIR Stacked Opening (reads L0 codeword rows + CutTree directly from GPU!)
+    // 7. 100% VRAM-Resident GPU WHIR Stacked Opening (L0 fold + L1 commit + L0/L1 openings on GPU!)
     let t_pcs = Instant::now();
     let (ring, outputs_claim) = openings.into_pcs_claims(0);
+    let live_pt_projs: Vec<&[GpuF128]> = if outputs_claim.is_some() {
+        vec![out_lane_vals.as_slice(), ood_lane_vals.as_slice()]
+    } else {
+        vec![ood_lane_vals.as_slice()]
+    };
     let points: Vec<_> = outputs_claim.into_iter().chain([ood]).collect();
     open_batch_mixed_whir_stacked_gpu(
         pipe,
-        &cw_buf,
+        cw_buf,
         &cut_nodes,
         cut,
         row_words,
         n_lanes,
         &mut ps,
         mu,
-        committed,
+        committed_buf,
         &config,
         &points,
+        Some(&live_pt_projs),
         &ring,
     );
     tm.pcs_open_ms = t_pcs.elapsed().as_secs_f64() * 1e3;
