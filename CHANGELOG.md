@@ -8,12 +8,17 @@ Chronological log of all verified research, engineering, hardware, and formal ve
 
 ### Active Parallel Sprints
 - **Track 1 M6 (Running):** Porting remaining PCS WHIR opening / folding to `wgpu` on RX 9060 XT + kernel tuning to beat 9950X (`920.8 ms`) end-to-end while staying 100% byte-identical + upstream PR guide.
-- **Track 2 GPU (Running):** Standalone portable **`wgpu` GPU accelerator** for `Keccak-WARP-v1` ([`prototypes/keccak-warp-gpu/`](prototypes/keccak-warp-gpu/)) over `E256` + Keccak-384 + `WARP-8` + Depth-12 Keccak GKR.
 - **Track 2 M7 (Phase 2 — Running):** **Merkle-Only "WARP-then-Wrap"** (`src/merkle_wrap.rs`, backed by Lean 4 `+1`-query union bound) + **Bit-Sliced / `M4RI` Early GKR** (`5a` bottleneck).
 
 ---
 
 ## [Committed & Verified] — 2026-11-27
+
+### Track 2 GPU: Standalone Portable `wgpu` Accelerator for `Keccak-WARP-v1`
+- Created [`prototypes/keccak-warp-gpu/`](prototypes/keccak-warp-gpu/) + [`notes/track2-wgpu-keccak-warp.md`](notes/track2-wgpu-keccak-warp.md).
+- **6/6 bit-exact suites PASS (0 mismatches)** on AMD Radeon RX 9060 XT (Vulkan 1.4 / Mesa RADV 26.2.6): `E256` tower WGSL (`50,000` op checks), standard 24-rd Keccak-f[1600] + NIST SHA3-384 / Keccak-384 Merkle trees, VRAM-resident Additive NTT over `K`, fused VRAM `WARP M=8` accumulation (`16 KiB` LDS `M4RI-8`, `0` `clmul`s), and full 12-layer Depth-12 `E256` Keccak GKR (with zero-`E256`-mul Round-1 u16-direct skip).
+- **Real RX 9060 XT wall-clock (`11,200` `leanXMSS` sigs, `2,083,200` standard Keccak perms):** **`12.42 s` (`901.5 sigs/s`, `3.41×` speedup vs 16-core AVX-512 9950X)**:
+  - Witness Gen `103.3 ms`, Leaf NTT+Keccak-384 Merkle **`509.3 ms` (`10.05×` vs CPU)**, Fused `WARP-8`+Merkle **`116.4 ms` (`29.47×` vs CPU)**, Depth-12 `E256` GKR **`11.69 s` (`2.71×` vs CPU)**.
 
 ### Track 2 M6: AVX-512 `VPCLMULQDQ` `E256x4` + End-to-End Factor-641 Binary FRS at L0
 - Updated [`prototypes/keccak-warp-v1/`](prototypes/keccak-warp-v1/) + exported [`test_vectors/warp_step_crosscheck.json`](prototypes/keccak-warp-v1/test_vectors/warp_step_crosscheck.json) + [`notes/track2-milestone6-avx512-e256-and-frs.md`](notes/track2-milestone6-avx512-e256-and-frs.md).

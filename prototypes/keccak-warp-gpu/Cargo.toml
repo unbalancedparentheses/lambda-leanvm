@@ -1,0 +1,16 @@
+[package]
+name = "keccak-warp-gpu"
+version = "0.1.0"
+edition = "2024"
+description = "Portable wgpu GPU accelerator for Keccak-WARP-v1 (E256 tower, standard 24-round Keccak-f[1600], Keccak-384 Merkle, WARP M=8, Depth-12 E256 Keccak GKR)"
+
+[dependencies]
+wgpu = "30.0.2"
+pollster = "0.4"
+bytemuck = { version = "1.21", features = ["derive"] }
+rayon = "1.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

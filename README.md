@@ -33,7 +33,8 @@ zk-research/
 │   ├── leanvm-gpu/                   # Track 1: 100% VRAM-resident portable wgpu leanVM kernels
 │   ├── leanvm-gpu-e2e/               # Track 1 M4: Byte-identical verified EF leanVM GPU prover
 │   ├── leanvm-cuda-bmma/             # Track 1 M5: Native NVIDIA CUDA 1-bit BMMA Tensor-Core backend
-│   ├── keccak-warp-v1/               # Track 2: E2E Keccak-WARP-v1 binary (`e2e_xmss`) & Factor-641 FRS
+│   ├── keccak-warp-v1/               # Track 2: E2E Keccak-WARP-v1 binary (`e2e_xmss`), AVX-512 E256x4 & Factor-641 FRS
+│   ├── keccak-warp-gpu/              # Track 2 GPU: Portable wgpu E256 + Keccak-384 + WARP-8 + Depth-12 Keccak GKR
 │   └── leanvm-sparkle/               # Track 3: Lean 4 Sparkle HDL, AXI4-Stream/HBM2 U280 shell & Vivado TCL
 └── repos/                            # Cloned reference repos (gitignored)
 ```
