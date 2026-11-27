@@ -382,6 +382,18 @@ impl E256 {
         Self::from_limbs(limbs)
     }
 
+    /// `x * self` in `E256` (ZERO `clmul`s — 4 shifts + 4 masked XORs!).
+    #[inline(always)]
+    pub const fn times_x(self) -> Self {
+        Self::new(self.c0.times_x(), self.c1.times_x())
+    }
+
+    /// `x^2 * self` in `E256` (ZERO `clmul`s!).
+    #[inline(always)]
+    pub const fn times_x2(self) -> Self {
+        self.times_x().times_x()
+    }
+
     /// `(a0 + a1*z)^2 = (a0^2 + y*a1^2) + (x*a1^2)*z`.
     #[inline(always)]
     pub fn square(self) -> Self {

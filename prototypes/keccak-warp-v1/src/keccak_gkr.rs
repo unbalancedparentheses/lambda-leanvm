@@ -1,0 +1,2839 @@
+//! Standard 24-Round Keccak-f[1600] Depth-12 RMFE GKR + Binius64 Ring-Switching (`K -> E256`)
+//! + Direct `leanXMSS` Chain/Merkle Wiring & Public-Input Zerocheck.
+//!
+//! Strictly standard 24-round Ethereum Keccak-f[1600] throughout!
+//! Follows `leanVM`'s exact Hashcaster 2 16-permutation CRT RMFE (`c-keccak-gkr.tex`) and
+//! Frobenius-sum ring-switching (`a-ring-switching.tex`), upgraded to `E256 = GF(2^256)` +
+//! `Keccak-384` (0 grinding needed in GKR/ring-switching even at 128-bit QROM!).
+
+use std::sync::OnceLock;
+
+use rayon::prelude::*;
+
+use crate::codec::{ByteReader, ByteWriter, CodecError};
+use crate::field::{E256, K, clmul, powers_e256};
+use crate::keccak384::{RC, Transcript, keccak_f1600_rounds_raw};
+use crate::warp::{eq_eval_e256, eq_table_e256};
+use crate::xmss_direct::{
+    DirectXmssBatchTrace, DirectXmssPublicKey, LAYER_HEIGHT, VERIFY_PERMS_PER_SIG, WiringKind,
+};
+
+// =============================================================================
+// 1. Committed Witness Layout (64 K-slots per Keccak-f[1600] permutation!)
+// =============================================================================
+//
+// `Q_batch : {0, 1}^{b + 6} -> K`, index `u = (perm_idx << 6) | slot`:
+//   - `slot 0..25`  (`s5 = 0, lane = 0..25`): `input_state[0..25]` (before round 0)
+//   - `slot 26..28` (`011010`, `011011`):     `output_state[0..2]` (128-bit digest after round 24)
+//   - `slot 28..30` (`011100`, `011101`):     `prev_output_state[0..2]` (`output_state[0..2]` of `perm - 1`)
+//   - `slot 30`:                              `sel_in45_prev` (`K::ONE` iff `in[4..6] == prev_out[0..2]`)
+//   - `slot 31`:                              `sel_in67_prev` (`K::ONE` iff `in[6..8] == prev_out[0..2]`)
+//   - `slot 32..57` (`s5 = 1, lane = 0..25`): `mid_state[0..25]` (after round 12)
+//   - `slot 57..64`:                          `K::ZERO`
+//
+// Notice `slot = (seg << 5) | lane` for `seg in {0, 1}, lane in 0..25`!
+
+pub const SLOTS_LOG: usize = 6;
+pub const SLOTS_PER_PERM: usize = 1 << SLOTS_LOG; // 64
+pub const SLOT_OUT0: usize = 26;
+pub const SLOT_OUT1: usize = 27;
+pub const SLOT_PREV0: usize = 28;
+pub const SLOT_PREV1: usize = 29;
+pub const SLOT_SEL45: usize = 30;
+pub const SLOT_SEL67: usize = 31;
+pub const SLOT_MID_BASE: usize = 32;
+
+/// Build the exact `2^{b + 6}` `K`-element committed polynomial `Q_batch` from a `DirectXmssBatchTrace`.
+/// Ensures `padded_perms >= 16` (`b >= 4`) so 16-permutation RMFE packs are well-defined.
+pub fn build_batch_witness_k(trace: &DirectXmssBatchTrace) -> (Vec<K>, usize) {
+    let n_perms = trace.padded_perms.max(16);
+    assert!(n_perms.is_power_of_two());
+    let b = n_perms.trailing_zeros() as usize;
+    let mut witness = vec![K::ZERO; n_perms * SLOTS_PER_PERM];
+
+    // Zero-input padding row (used if padded_perms < 16)
+    let mut pad_mid = [0u64; 25];
+    keccak_f1600_rounds_raw(&mut pad_mid, 0, 12);
+    let mut pad_out = pad_mid;
+    keccak_f1600_rounds_raw(&mut pad_out, 12, 24);
+
+    let mut prev_out = [0u64; 2];
+    for t in 0..n_perms {
+        let base = t * SLOTS_PER_PERM;
+        let (inp, mid, out, kind) = if t < trace.rows.len() {
+            let r = &trace.rows[t];
+            (&r.input_state, &r.mid_state, &r.output_state, r.kind)
+        } else {
+            (&[0u64; 25], &pad_mid, &pad_out, WiringKind::Padding)
+        };
+        for lane in 0..25 {
+            witness[base + lane] = K(inp[lane]);
+            witness[base + SLOT_MID_BASE + lane] = K(mid[lane]);
+        }
+        witness[base + SLOT_OUT0] = K(out[0]);
+        witness[base + SLOT_OUT1] = K(out[1]);
+        witness[base + SLOT_PREV0] = K(prev_out[0]);
+        witness[base + SLOT_PREV1] = K(prev_out[1]);
+
+        let (sel45, sel67) = match kind {
+            WiringKind::ChainStep {
+                is_continuation: true,
+            } => (K::ONE, K::ZERO),
+            WiringKind::MerkleStep {
+                is_right_child: false,
+            } => (K::ONE, K::ZERO),
+            WiringKind::MerkleStep {
+                is_right_child: true,
+            } => (K::ZERO, K::ONE),
+            _ => (K::ZERO, K::ZERO),
+        };
+        witness[base + SLOT_SEL45] = sel45;
+        witness[base + SLOT_SEL67] = sel67;
+        prev_out = [out[0], out[1]];
+    }
+    (witness, b)
+}
+
+// =============================================================================
+// 2. Exact 7-Factor CRT RMFE (`F_2^16 -> F_2^{<=23}[X]`, `proj: F_2^{<=46}[X] -> F_2^16`)
+// =============================================================================
+
+struct RmfeTables {
+    /// `emb_basis[i]` is the degree `<= 23` polynomial `phi(e_i)` as a 24-bit mask (`0..16`).
+    emb_basis: [u32; 16],
+    /// `emb_all1 = XOR_i emb_basis[i]`.
+    emb_all1: u32,
+    /// 8-bit lookup tables for `emb(u: u16) = emb_lo[u & 0xff] ^ emb_hi[u >> 8]`.
+    emb_lo: [u32; 256],
+    emb_hi: [u32; 256],
+    /// `proj_masks[i]` is the 47-bit mask of coefficients of `P(X)` (deg `<= 46`) that XOR to bit `i` of `proj(P)`.
+    proj_masks: [u64; 16],
+}
+
+fn poly_mul_f2(a: u64, b: u64) -> u64 {
+    clmul(a, b) as u64
+}
+
+fn poly_deg_f2(a: u64) -> isize {
+    if a == 0 {
+        -1
+    } else {
+        63 - a.leading_zeros() as isize
+    }
+}
+
+fn poly_divrem_f2(mut a: u64, b: u64) -> (u64, u64) {
+    let db = poly_deg_f2(b);
+    assert!(db >= 0);
+    let mut q = 0u64;
+    while poly_deg_f2(a) >= db {
+        let shift = (poly_deg_f2(a) - db) as u32;
+        q ^= 1u64 << shift;
+        a ^= b << shift;
+    }
+    (q, a)
+}
+
+fn poly_inv_mod_f2(a: u64, m: u64) -> u64 {
+    let (mut r0, mut r1) = (m, a);
+    let (mut t0, mut t1) = (0u64, 1u64);
+    while r1 != 0 {
+        let (q, r2) = poly_divrem_f2(r0, r1);
+        let t2 = t0 ^ poly_mul_f2(q, t1);
+        r0 = r1;
+        r1 = r2;
+        t0 = t1;
+        t1 = t2;
+    }
+    assert_eq!(r0, 1, "polynomials not coprime");
+    t0
+}
+
+fn rmfe_tables() -> &'static RmfeTables {
+    static TABLES: OnceLock<RmfeTables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        // Exact 7 pairwise coprime irreducibles from `c-keccak-gkr.tex` (product F has degree 23):
+        let factors: [u64; 7] = [
+            0b10,     // X
+            0b11,     // X + 1
+            0b1011,   // X^3 + X + 1
+            0b1101,   // X^3 + X^2 + 1
+            0b100101, // X^5 + X^2 + 1
+            0b101001, // X^5 + X^3 + 1
+            0b101111, // X^5 + X^3 + X^2 + X + 1
+        ];
+        let mut prod_f = 1u64;
+        for &g in &factors {
+            prod_f = poly_mul_f2(prod_f, g);
+        }
+        assert_eq!(poly_deg_f2(prod_f), 23);
+
+        // Precompute CRT idempotents `e_idx = (F / g) * ((F / g)^{-1} mod g) mod F`
+        let mut idemp = [0u64; 7];
+        for (i, &g) in factors.iter().enumerate() {
+            let (fg, rem) = poly_divrem_f2(prod_f, g);
+            assert_eq!(rem, 0);
+            let inv = poly_inv_mod_f2(poly_divrem_f2(fg, g).1, g);
+            idemp[i] = poly_divrem_f2(poly_mul_f2(fg, inv), prod_f).1;
+        }
+
+        // Embed each basis bit `bit in 0..16`:
+        //   0 -> g0: a0
+        //   1 -> g1: a0
+        //   2,3 -> g2: a0 + (a0+a1)X
+        //   4,5 -> g3: a0 + (a0+a1)X
+        //   6,7,8 -> g4: a0 + (a0+a1+a2)X + a2 X^2
+        //   9,10,11 -> g5: a0 + (a0+a1+a2)X + a2 X^2
+        //   12,13,14 -> g6: a0 + (a0+a1+a2)X + a2 X^2
+        //   15 -> F
+        let mut emb_basis = [0u32; 16];
+        let mut set_bit = |bit: usize, f_idx: usize, h_poly: u64| {
+            let p = poly_divrem_f2(poly_mul_f2(h_poly, idemp[f_idx]), prod_f).1;
+            emb_basis[bit] = p as u32;
+        };
+        set_bit(0, 0, 0b1);
+        set_bit(1, 1, 0b1);
+        for (k, f_idx) in [(2, 2), (4, 3)] {
+            set_bit(k, f_idx, 0b11);     // a0=1 -> 1 + X
+            set_bit(k + 1, f_idx, 0b10); // a1=1 -> X
+        }
+        for (k, f_idx) in [(6, 4), (9, 5), (12, 6)] {
+            set_bit(k, f_idx, 0b011);     // a0=1 -> 1 + X
+            set_bit(k + 1, f_idx, 0b010); // a1=1 -> X
+            set_bit(k + 2, f_idx, 0b110); // a2=1 -> X + X^2
+        }
+        emb_basis[15] = prod_f as u32;
+
+        let mut emb_all1 = 0u32;
+        for &b in &emb_basis {
+            emb_all1 ^= b;
+        }
+        let mut emb_lo = [0u32; 256];
+        let mut emb_hi = [0u32; 256];
+        for v in 0..256usize {
+            let mut lo = 0u32;
+            let mut hi = 0u32;
+            for bit in 0..8 {
+                if (v >> bit) & 1 == 1 {
+                    lo ^= emb_basis[bit];
+                    hi ^= emb_basis[8 + bit];
+                }
+            }
+            emb_lo[v] = lo;
+            emb_hi[v] = hi;
+        }
+
+        // Projection `proj: F_2^{<=46}[X] -> F_2^16`: compute bit `i` of `proj(X^d)` for `d in 0..47`
+        let mut proj_masks = [0u64; 16];
+        for d in 0..47usize {
+            let mon = 1u64 << d;
+            // g0: R(0)
+            let (_, r0) = poly_divrem_f2(mon, factors[0]);
+            if (r0 & 1) != 0 {
+                proj_masks[0] |= mon;
+            }
+            // g1: R(0)
+            let (_, r1) = poly_divrem_f2(mon, factors[1]);
+            if (r1 & 1) != 0 {
+                proj_masks[1] |= mon;
+            }
+            // g2, g3 (deg 3): R(0), R(1)
+            for (bit_base, f_idx) in [(2, 2), (4, 3)] {
+                let (_, r) = poly_divrem_f2(mon, factors[f_idx]);
+                if (r & 1) != 0 {
+                    proj_masks[bit_base] |= mon;
+                }
+                if (r.count_ones() & 1) != 0 {
+                    proj_masks[bit_base + 1] |= mon;
+                }
+            }
+            // g4, g5, g6 (deg 5): R(0), R(1), coeff_{X^4}(R)
+            for (bit_base, f_idx) in [(6, 4), (9, 5), (12, 6)] {
+                let (_, r) = poly_divrem_f2(mon, factors[f_idx]);
+                if (r & 1) != 0 {
+                    proj_masks[bit_base] |= mon;
+                }
+                if (r.count_ones() & 1) != 0 {
+                    proj_masks[bit_base + 1] |= mon;
+                }
+                if ((r >> 4) & 1) != 0 {
+                    proj_masks[bit_base + 2] |= mon;
+                }
+            }
+            // bit 15: coeff_{X^46}(P)
+            if d == 46 {
+                proj_masks[15] |= mon;
+            }
+        }
+
+        RmfeTables {
+            emb_basis,
+            emb_all1,
+            emb_lo,
+            emb_hi,
+            proj_masks,
+        }
+    })
+}
+
+#[inline(always)]
+fn rmfe_emb(u: u16) -> u32 {
+    let t = rmfe_tables();
+    t.emb_lo[(u & 0xff) as usize] ^ t.emb_hi[(u >> 8) as usize]
+}
+
+fn rmfe_proj_e256(g: &[E256; 47]) -> [E256; 16] {
+    let masks = &rmfe_tables().proj_masks;
+    let mut out = [E256::ZERO; 16];
+    for i in 0..16 {
+        let mut m = masks[i];
+        let mut acc = E256::ZERO;
+        while m != 0 {
+            let bit = m.trailing_zeros() as usize;
+            acc += g[bit];
+            m &= m - 1;
+        }
+        out[i] = acc;
+    }
+    out
+}
+
+fn eval_poly_u32_e256(poly: u32, tau_pows: &[E256]) -> E256 {
+    let mut m = poly;
+    let mut acc = E256::ZERO;
+    while m != 0 {
+        let bit = m.trailing_zeros() as usize;
+        acc += tau_pows[bit];
+        m &= m - 1;
+    }
+    acc
+}
+
+fn eval_poly47_e256(coeffs: &[E256; 47], tau: E256) -> E256 {
+    let mut acc = E256::ZERO;
+    for &c in coeffs.iter().rev() {
+        acc = acc * tau + c;
+    }
+    acc
+}
+
+/// 6-byte L1/L2 LUT for evaluating any degree-46 binary polynomial `u64` at `tau in E256`
+/// in just 6 XORs (`ZERO` field multiplications!).
+struct Poly47TauLut {
+    bytes: Vec<[E256; 256]>,
+}
+
+impl Poly47TauLut {
+    fn new(tau_pows: &[E256; 47]) -> Self {
+        let mut bytes = vec![[E256::ZERO; 256]; 6];
+        for b in 0..6 {
+            for bit in 0..8 {
+                let deg = b * 8 + bit;
+                if deg < 47 {
+                    let v = tau_pows[deg];
+                    let stride = 1 << bit;
+                    for j in 0..stride {
+                        bytes[b][stride + j] = bytes[b][j] + v;
+                    }
+                }
+            }
+        }
+        Self { bytes }
+    }
+
+    #[inline(always)]
+    fn eval(&self, poly: u64) -> E256 {
+        self.bytes[0][(poly & 0xff) as usize]
+            + self.bytes[1][((poly >> 8) & 0xff) as usize]
+            + self.bytes[2][((poly >> 16) & 0xff) as usize]
+            + self.bytes[3][((poly >> 24) & 0xff) as usize]
+            + self.bytes[4][((poly >> 32) & 0xff) as usize]
+            + self.bytes[5][((poly >> 40) & 0x7f) as usize]
+    }
+}
+
+/// 2-byte LUT for evaluating `phi(u: u16)(tau)` in 2 XORs!
+struct Mask16TauLut {
+    lo: Vec<E256>,
+    hi: Vec<E256>,
+}
+
+impl Mask16TauLut {
+    fn new(w: &[E256; 16]) -> Self {
+        let mut lo = vec![E256::ZERO; 256];
+        let mut hi = vec![E256::ZERO; 256];
+        for bit in 0..8 {
+            let stride = 1 << bit;
+            let vl = w[bit];
+            let vh = w[8 + bit];
+            for j in 0..stride {
+                lo[stride + j] = lo[j] + vl;
+                hi[stride + j] = hi[j] + vh;
+            }
+        }
+        Self { lo, hi }
+    }
+
+    #[inline(always)]
+    fn eval(&self, mask: u16) -> E256 {
+        self.lo[(mask & 0xff) as usize] + self.hi[(mask >> 8) as usize]
+    }
+}
+
+// =============================================================================
+// 3. Exact Keccak Linear Layer (`K_lin = Pi o Rho o Theta`) & Its Transpose `K_lin^T`
+// =============================================================================
+
+/// Exact `Pi` destination lane for each source lane `0..25` (matching `keccak384.rs#L75-L99`).
+const PI_DST: [usize; 25] = [
+    0, 10, 20, 5, 15, 16, 1, 11, 21, 6, 7, 17, 2, 12, 22, 23, 8, 18, 3, 13, 14, 24, 9, 19, 4,
+];
+/// Exact `Rho` left-rotation offset for each source lane `0..25` (matching `keccak384.rs#L75-L99`).
+const RHO_ROT: [usize; 25] = [
+    0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14,
+];
+
+/// Shift bit position `j = 64 * (5*y + x) + z` along row `y` by `dx mod 5`.
+#[inline(always)]
+const fn along_x(j: usize, dx: usize) -> usize {
+    let lane = j >> 6;
+    let z = j & 63;
+    let y = lane / 5;
+    let x = lane % 5;
+    ((5 * y + ((x + dx) % 5)) << 6) | z
+}
+
+/// Apply `Theta`, `Rho`, `Pi` (linear layer ONLY, before `Chi` and `Iota`) to a 25-lane Keccak state.
+#[inline]
+fn keccak_linear_layer_u64(s: &[u64; 25]) -> [u64; 25] {
+    let mut t = *s;
+    let c0 = t[0] ^ t[5] ^ t[10] ^ t[15] ^ t[20];
+    let c1 = t[1] ^ t[6] ^ t[11] ^ t[16] ^ t[21];
+    let c2 = t[2] ^ t[7] ^ t[12] ^ t[17] ^ t[22];
+    let c3 = t[3] ^ t[8] ^ t[13] ^ t[18] ^ t[23];
+    let c4 = t[4] ^ t[9] ^ t[14] ^ t[19] ^ t[24];
+    let d = [
+        c4 ^ c1.rotate_left(1),
+        c0 ^ c2.rotate_left(1),
+        c1 ^ c3.rotate_left(1),
+        c2 ^ c4.rotate_left(1),
+        c3 ^ c0.rotate_left(1),
+    ];
+    for y in 0..5 {
+        for x in 0..5 {
+            t[5 * y + x] ^= d[x];
+        }
+    }
+    let mut b = [0u64; 25];
+    for src in 0..25 {
+        b[PI_DST[src]] = t[src].rotate_left(RHO_ROT[src] as u32);
+    }
+    b
+}
+
+/// Apply the transpose `(Pi o Rho o Theta)^T` to a 1,600-element `E256` weight vector!
+pub fn keccak_linear_transpose_e256(lam_b: &[E256]) -> Vec<E256> {
+    debug_assert_eq!(lam_b.len(), 1600);
+    // 1. `(Pi o Rho)^T`: `lam_t[src, (dst_z + 64 - rot) % 64] = lam_b[PI_DST[src], dst_z]`
+    let mut lam_t = vec![E256::ZERO; 1600];
+    for src in 0..25 {
+        let dst = PI_DST[src];
+        let rot = RHO_ROT[src];
+        let src_base = src << 6;
+        let dst_base = dst << 6;
+        for dst_z in 0..64 {
+            let src_z = (dst_z + 64 - rot) & 63;
+            lam_t[src_base + src_z] = lam_b[dst_base + dst_z];
+        }
+    }
+
+    // 2. `Theta^T`: column sums `S[x][z] = sum_y lam_t[5*y + x, z]`;
+    //    `out[5*y + x, z] = lam_t[5*y + x, z] + S[(x+1)%5][z] + S[(x+4)%5][(z+1)%64]`.
+    let mut col_sum = vec![[E256::ZERO; 64]; 5];
+    for x in 0..5 {
+        for z in 0..64 {
+            col_sum[x][z] = lam_t[x * 64 + z]
+                + lam_t[(5 + x) * 64 + z]
+                + lam_t[(10 + x) * 64 + z]
+                + lam_t[(15 + x) * 64 + z]
+                + lam_t[(20 + x) * 64 + z];
+        }
+    }
+    let mut out = vec![E256::ZERO; 1600];
+    for x in 0..5 {
+        let xp1 = (x + 1) % 5;
+        let xm1 = (x + 4) % 5;
+        for z in 0..64 {
+            let zp1 = (z + 1) & 63;
+            let delta = col_sum[xp1][z] + col_sum[xm1][zp1];
+            for y in 0..5 {
+                let idx = ((5 * y + x) << 6) | z;
+                out[idx] = lam_t[idx] + delta;
+            }
+        }
+    }
+    out
+}
+
+/// Bit-transpose 16 Keccak states (`[u64; 25]`) into `[u16; 1600]` where bit `i` of `out[64*lane + z]`
+/// is bit `z` of `states[i][lane]`.
+#[inline]
+fn transpose_16_states(states: &[[u64; 25]; 16]) -> [u16; 1600] {
+    let mut out = [0u16; 1600];
+    for lane in 0..25 {
+        let base = lane << 6;
+        for i in 0..16 {
+            let mut w = states[i][lane];
+            let bit_mask = 1u16 << i;
+            while w != 0 {
+                let z = w.trailing_zeros() as usize;
+                out[base + z] |= bit_mask;
+                w &= w - 1;
+            }
+        }
+    }
+    out
+}
+
+// =============================================================================
+// 4. Exact Degree-3 & Degree-2 Univariate Interpolation Helpers over E256
+// =============================================================================
+
+/// Degree-3 sumcheck message: evaluations at `0`, `x`, and `x + 1` (since `g(1) = claim + g(0)`!).
+#[derive(Clone, Copy, Debug)]
+pub struct Deg3Msg {
+    pub g0: E256,
+    pub gx: E256,
+    pub gx1: E256,
+}
+
+impl Deg3Msg {
+    /// Evaluate unique degree-3 polynomial `g(t)` with `g(0)=g0, g(1)=claim+g0, g(x)=gx, g(x+1)=gx1` at `r`.
+    /// Uses precomputed exact barycentric / Newton coefficients over `{0, 1, x, x+1}`!
+    pub fn eval(&self, claim: E256, r: E256) -> E256 {
+        let g0 = self.g0;
+        let g1 = claim + g0;
+        let gx = self.gx;
+        let gx1 = self.gx1;
+        // Points: p0=0, p1=1, p2=x, p3=x+1 (in K!)
+        let x = K::X;
+        let x1 = K(3); // x + 1
+        // Divided differences (char 2!):
+        // d0 = g0
+        // d1 = (g1 + g0) / 1 = g1 + g0
+        // f[1, x] = (gx + g1) / (x + 1)
+        // f[x, x+1] = (gx1 + gx) / 1 = gx1 + gx
+        let d0 = g0;
+        let d1 = g0 + g1;
+        let x_inv = x.inv();
+        let x1_inv = x1.inv();
+        let f12 = (gx + g1) * x1_inv;
+        let f23 = gx + gx1;
+        // d2 = f[0, 1, x] = (f[1, x] + f[0, 1]) / x
+        let d2 = (f12 + d1) * x_inv;
+        // f[1, x, x+1] = (f[x, x+1] + f[1, x]) / x
+        let f123 = (f23 + f12) * x_inv;
+        // d3 = f[0, 1, x, x+1] = (f[1, x, x+1] + d2) / (x + 1)
+        let d3 = (f123 + d2) * x1_inv;
+        // Newton form: d0 + r * (d1 + (r + 1) * (d2 + (r + x) * d3))
+        d0 + r * (d1 + (r + E256::ONE) * (d2 + (r + E256::from(x)) * d3))
+    }
+
+    pub fn write(&self, w: &mut ByteWriter) {
+        w.write_e256(self.g0);
+        w.write_e256(self.gx);
+        w.write_e256(self.gx1);
+    }
+
+    pub fn read(r: &mut ByteReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            g0: r.read_e256()?,
+            gx: r.read_e256()?,
+            gx1: r.read_e256()?,
+        })
+    }
+}
+
+/// Degree-2 sumcheck message: evaluations at `0` and `x` (`g(1) = claim + g(0)`).
+#[derive(Clone, Copy, Debug)]
+pub struct Deg2Msg {
+    pub g0: E256,
+    pub gx: E256,
+}
+
+impl Deg2Msg {
+    pub fn eval(&self, claim: E256, r: E256) -> E256 {
+        let g0 = self.g0;
+        let g1 = claim + g0;
+        let gx = self.gx;
+        let pt2 = E256::from(K::X);
+        let denom_inv = (K::X.square() + K::X).inv();
+        let c2 = (gx + g0 + (g0 + g1) * pt2) * denom_inv;
+        let c1 = g0 + g1 + c2;
+        g0 + c1 * r + c2 * r.square()
+    }
+
+    pub fn write(&self, w: &mut ByteWriter) {
+        w.write_e256(self.g0);
+        w.write_e256(self.gx);
+    }
+
+    pub fn read(r: &mut ByteReader<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            g0: r.read_e256()?,
+            gx: r.read_e256()?,
+        })
+    }
+}
+
+// =============================================================================
+// 5. Depth-12 Keccak-f[1600] GKR Proof Structures, Prover, & Verifier
+// =============================================================================
+
+#[derive(Clone, Debug)]
+pub struct GkrLayerProof {
+    /// Degree-46 polynomial `G(X)` in `E256[X]`.
+    pub g_poly: [E256; 47],
+    /// `(b - 3)` rounds over pack `(seg, pack)` + `11` rounds over `j in 0..2048`.
+    pub sumcheck_msgs: Vec<Deg3Msg>,
+    /// Final 3 evaluations `(e0, e1, e2)` of `S` at `(f_pack, f_pos + {0, 1, 2})`.
+    pub evals: [E256; 3],
+}
+
+#[derive(Clone, Debug)]
+pub struct KeccakGkrProof {
+    /// Claimed half-0 (`mid_state`) initial value before 5-round mask sumcheck.
+    pub c_mid: E256,
+    /// 5-round degree-2 sumcheck masking out slots `57..64` from `mid_state` (slots `32..57`).
+    pub mid_mask_sc: Vec<Deg2Msg>,
+    /// 64 bit-slice evaluations of `mid_state` at `p_mid`.
+    pub s_mid: [E256; 64],
+    /// 64 bit-slice evaluations of `output_state[0..2]` at `p_out`.
+    pub s_out: [E256; 64],
+    /// 12 GKR layers (layer `d` proves rounds `11 - d` of half 0 AND `23 - d` of half 1).
+    pub layers: Vec<GkrLayerProof>,
+    /// 10-round degree-2 sumcheck reducing terminal GKR claim over `(i: 4b, seg: 1b, lane: 5b)`.
+    pub end_sc: Vec<Deg2Msg>,
+    /// 64 bit-slice evaluations at `(r_end_pack, r_i, r_s, r_l)`.
+    pub s_end: [E256; 64],
+}
+
+impl KeccakGkrProof {
+    pub fn write(&self, w: &mut ByteWriter) {
+        w.write_e256(self.c_mid);
+        w.write_u32(self.mid_mask_sc.len() as u32);
+        for m in &self.mid_mask_sc {
+            m.write(w);
+        }
+        for &v in &self.s_mid {
+            w.write_e256(v);
+        }
+        for &v in &self.s_out {
+            w.write_e256(v);
+        }
+        w.write_u32(self.layers.len() as u32);
+        for layer in &self.layers {
+            for &c in &layer.g_poly {
+                w.write_e256(c);
+            }
+            w.write_u32(layer.sumcheck_msgs.len() as u32);
+            for m in &layer.sumcheck_msgs {
+                m.write(w);
+            }
+            for &e in &layer.evals {
+                w.write_e256(e);
+            }
+        }
+        w.write_u32(self.end_sc.len() as u32);
+        for m in &self.end_sc {
+            m.write(w);
+        }
+        for &v in &self.s_end {
+            w.write_e256(v);
+        }
+    }
+
+    pub fn read(r: &mut ByteReader<'_>, b: usize) -> Result<Self, CodecError> {
+        let c_mid = r.read_e256()?;
+        let mid_len = r.read_u32()? as usize;
+        if mid_len != 5 {
+            return Err(CodecError::InvalidLength);
+        }
+        let mut mid_mask_sc = Vec::with_capacity(5);
+        for _ in 0..5 {
+            mid_mask_sc.push(Deg2Msg::read(r)?);
+        }
+        let mut s_mid = [E256::ZERO; 64];
+        for v in &mut s_mid {
+            *v = r.read_e256()?;
+        }
+        let mut s_out = [E256::ZERO; 64];
+        for v in &mut s_out {
+            *v = r.read_e256()?;
+        }
+        let num_layers = r.read_u32()? as usize;
+        if num_layers != 12 {
+            return Err(CodecError::InvalidLength);
+        }
+        let expected_sc = (b - 3) + 11;
+        let mut layers = Vec::with_capacity(12);
+        for _ in 0..12 {
+            let mut g_poly = [E256::ZERO; 47];
+            for c in &mut g_poly {
+                *c = r.read_e256()?;
+            }
+            let sc_len = r.read_u32()? as usize;
+            if sc_len != expected_sc {
+                return Err(CodecError::InvalidLength);
+            }
+            let mut sumcheck_msgs = Vec::with_capacity(sc_len);
+            for _ in 0..sc_len {
+                sumcheck_msgs.push(Deg3Msg::read(r)?);
+            }
+            let evals = [r.read_e256()?, r.read_e256()?, r.read_e256()?];
+            layers.push(GkrLayerProof {
+                g_poly,
+                sumcheck_msgs,
+                evals,
+            });
+        }
+        let end_len = r.read_u32()? as usize;
+        if end_len != 10 {
+            return Err(CodecError::InvalidLength);
+        }
+        let mut end_sc = Vec::with_capacity(10);
+        for _ in 0..10 {
+            end_sc.push(Deg2Msg::read(r)?);
+        }
+        let mut s_end = [E256::ZERO; 64];
+        for v in &mut s_end {
+            *v = r.read_e256()?;
+        }
+        Ok(Self {
+            c_mid,
+            mid_mask_sc,
+            s_mid,
+            s_out,
+            layers,
+            end_sc,
+            s_end,
+        })
+    }
+}
+
+/// The 3 bit-slice claim points `(p_mid, p_out, p_end)` (each of length `b + 6`) produced by `KeccakGkr`.
+#[derive(Clone, Debug)]
+pub struct GkrBitSliceClaims {
+    pub p_mid: Vec<E256>,
+    pub s_mid: [E256; 64],
+    pub p_out: Vec<E256>,
+    pub s_out: [E256; 64],
+    pub p_end: Vec<E256>,
+    pub s_end: [E256; 64],
+}
+
+/// Evaluate all 64 bit-slices `Q_{0..63}` of `witness_k` at a single `(b + 6)`-coord point `point`.
+/// Uses `u64` bitmask accumulation (zero `E256` multiplications — pure conditional XORs!).
+fn eval_64_bit_slices(witness_k: &[K], point: &[E256]) -> [E256; 64] {
+    let eq = eq_table_e256(point);
+    debug_assert_eq!(witness_k.len(), eq.len());
+    if witness_k.len() >= 4096 {
+        witness_k
+            .par_chunks(1024)
+            .zip(eq.par_chunks(1024))
+            .map(|(wc, ec)| {
+                let mut acc = [E256::ZERO; 64];
+                for (&w, &e) in wc.iter().zip(ec) {
+                    let mut bits = w.0;
+                    while bits != 0 {
+                        let z = bits.trailing_zeros() as usize;
+                        acc[z] += e;
+                        bits &= bits - 1;
+                    }
+                }
+                acc
+            })
+            .reduce(
+                || [E256::ZERO; 64],
+                |mut a, b| {
+                    for z in 0..64 {
+                        a[z] += b[z];
+                    }
+                    a
+                },
+            )
+    } else {
+        let mut acc = [E256::ZERO; 64];
+        for (&w, &e) in witness_k.iter().zip(&eq) {
+            let mut bits = w.0;
+            while bits != 0 {
+                let z = bits.trailing_zeros() as usize;
+                acc[z] += e;
+                bits &= bits - 1;
+            }
+        }
+        acc
+    }
+}
+
+/// Compute `s_z[lane] = sum_{perm} eq_perm[perm] * bit_z(Q(perm, base_slot + lane))` for `lane in 0..32`.
+fn fold_perm_bits_32(
+    witness_k: &[K],
+    eq_perm: &[E256],
+    base_slot: usize,
+    max_lane: usize,
+) -> Vec<[E256; 64]> {
+    let n_perms = eq_perm.len();
+    (0..n_perms)
+        .into_par_iter()
+        .fold(
+            || vec![[E256::ZERO; 64]; 32],
+            |mut acc, perm| {
+                let e = eq_perm[perm];
+                let row_base = (perm << SLOTS_LOG) + base_slot;
+                for lane in 0..max_lane {
+                    let mut bits = witness_k[row_base + lane].0;
+                    while bits != 0 {
+                        let z = bits.trailing_zeros() as usize;
+                        acc[lane][z] += e;
+                        bits &= bits - 1;
+                    }
+                }
+                acc
+            },
+        )
+        .reduce(
+            || vec![[E256::ZERO; 64]; 32],
+            |mut a, b| {
+                for l in 0..max_lane {
+                    for z in 0..64 {
+                        a[l][z] += b[l][z];
+                    }
+                }
+                a
+            },
+        )
+}
+
+/// Compute `T[i][seg][lane][z] = sum_{pack} eq_pack[pack] * bit_z(Q((pack<<4)|i, (seg<<5)|lane))`
+/// for `i in 0..16, seg in 0..2, lane in 0..32` (`1,024` entries of `[E256; 64]`).
+/// Parallelized directly over the 1,024 output slots (ZERO per-task 2 MiB reductions!).
+fn fold_pack_bits_1024(witness_k: &[K], eq_pack: &[E256]) -> Vec<[E256; 64]> {
+    let n_packs = eq_pack.len();
+    (0..1024usize)
+        .into_par_iter()
+        .map(|idx| {
+            let i = idx >> 6;
+            let slot = idx & 63; // `(seg << 5) | lane`
+            let mut acc = [E256::ZERO; 64];
+            for pack in 0..n_packs {
+                let row_base = ((pack << 4) | i) << SLOTS_LOG;
+                let mut bits = witness_k[row_base + slot].0;
+                if bits != 0 {
+                    let e = eq_pack[pack];
+                    while bits != 0 {
+                        let z = bits.trailing_zeros() as usize;
+                        acc[z] += e;
+                        bits &= bits - 1;
+                    }
+                }
+            }
+            acc
+        })
+        .collect()
+}
+
+/// Run the full 12-layer Depth-12 Standard 24-Round Keccak-f[1600] GKR Prover!
+pub fn prove_keccak_gkr(
+    witness_k: &[K],
+    b: usize,
+    tr: &mut Transcript,
+) -> (KeccakGkrProof, GkrBitSliceClaims) {
+    assert!(b >= 4);
+    let n_perms = 1usize << b;
+    let n_packs = 1usize << (b - 4);
+    let n_half_packs = 2 * n_packs; // `2^{b - 3}` half-packs (`seg=0` then `seg=1`)
+    assert_eq!(witness_k.len(), n_perms * SLOTS_PER_PERM);
+
+    // 1. Sample initial query point for Half 0 (`mid_state[0..25]`) and Half 1 (`output_state[0..2]`).
+    let r_pack: Vec<E256> = (0..(b - 4)).map(|_| tr.challenge_e256()).collect();
+    let r_inpack: Vec<E256> = (0..4).map(|_| tr.challenge_e256()).collect();
+    let r_mid_lane: Vec<E256> = (0..5).map(|_| tr.challenge_e256()).collect();
+    let r_mid_bit: Vec<E256> = (0..6).map(|_| tr.challenge_e256()).collect();
+    let r_out_lane0 = tr.challenge_e256();
+    let r_out_bit: Vec<E256> = (0..6).map(|_| tr.challenge_e256()).collect();
+    let alpha_seg = tr.challenge_e256();
+
+    // 2. Build `lambda_mid[0..1600]` and `lambda_out[0..1600]` (zero for `j >= 128`).
+    let eq_mid_lane = eq_table_e256(&r_mid_lane);
+    let eq_mid_bit = eq_table_e256(&r_mid_bit);
+    let eq_out_bit = eq_table_e256(&r_out_bit);
+    let mut lambda_mid = vec![E256::ZERO; 1600];
+    for lane in 0..25 {
+        let el = eq_mid_lane[lane];
+        for z in 0..64 {
+            lambda_mid[(lane << 6) | z] = el * eq_mid_bit[z];
+        }
+    }
+    let mut lambda_out = vec![E256::ZERO; 1600];
+    let eq_ol = [E256::ONE + r_out_lane0, r_out_lane0];
+    for lane in 0..2 {
+        let el = eq_ol[lane];
+        for z in 0..64 {
+            lambda_out[(lane << 6) | z] = el * eq_out_bit[z];
+        }
+    }
+
+    // 3. Initial Half-0 (`mid_state`) claim via exact 5-round degree-2 sumcheck over `lane in 0..32`
+    //    (masks out lanes `25..32` without assuming zero-padding!).
+    let mut r_perm_init = r_pack.clone();
+    r_perm_init.extend_from_slice(&r_inpack);
+    let eq_perm_init = eq_table_e256(&r_perm_init);
+    let mid_bits_32 = fold_perm_bits_32(witness_k, &eq_perm_init, SLOT_MID_BASE, 32);
+
+    // `A_lane[l] = eq_mid_lane[l]` for `l < 25` else `0`; `B_lane[l] = sum_z eq_mid_bit[z] * mid_bits_32[l][z]`
+    let mut a_lane: Vec<E256> = (0..32)
+        .map(|l| if l < 25 { eq_mid_lane[l] } else { E256::ZERO })
+        .collect();
+    let mut b_lane: Vec<E256> = (0..32)
+        .map(|l| {
+            let mut acc = E256::ZERO;
+            for z in 0..64 {
+                acc += eq_mid_bit[z] * mid_bits_32[l][z];
+            }
+            acc
+        })
+        .collect();
+    let mut mid_bits_cur: Vec<[E256; 64]> = mid_bits_32.to_vec();
+
+    // True `c_mid` = sum_{l < 25} a_lane[l] * b_lane[l]
+    let c_mid = (0..25).fold(E256::ZERO, |acc, l| acc + a_lane[l] * b_lane[l]);
+    // True `c_out` directly at `p_out = (r_pack, r_inpack, 0, 1, 1, 0, 1, r_out_lane0)`!
+    let mut p_out = r_perm_init.clone();
+    p_out.extend_from_slice(&[
+        E256::ZERO,
+        E256::ONE,
+        E256::ONE,
+        E256::ZERO,
+        E256::ONE,
+        r_out_lane0,
+    ]);
+    let s_out = eval_64_bit_slices(witness_k, &p_out);
+    let c_out = (0..64).fold(E256::ZERO, |acc, z| acc + eq_out_bit[z] * s_out[z]);
+
+    // Absorb `s_out` and run 5-round `mid_mask_sc` (binding `r'_mid_lane`), then absorb `s_mid`!
+    for &v in &s_out {
+        tr.absorb_e256(v);
+    }
+    tr.absorb_e256(c_mid);
+
+    let pt2 = E256::from(K::X);
+    let mut mid_mask_sc = Vec::with_capacity(5);
+    let mut r_mid_lane_prime = Vec::with_capacity(5);
+    let mut half = 16usize;
+    for _ in 0..5 {
+        let mut g0 = E256::ZERO;
+        let mut gx = E256::ZERO;
+        for i in 0..half {
+            let (a0, a1) = (a_lane[i], a_lane[i + half]);
+            let (b0, b1) = (b_lane[i], b_lane[i + half]);
+            g0 += a0 * b0;
+            let ax = a0 + (a0 + a1) * pt2;
+            let bx = b0 + (b0 + b1) * pt2;
+            gx += ax * bx;
+        }
+        let msg = Deg2Msg { g0, gx };
+        tr.absorb_e256(msg.g0);
+        tr.absorb_e256(msg.gx);
+        mid_mask_sc.push(msg);
+        let chal = tr.challenge_e256();
+        r_mid_lane_prime.push(chal);
+
+        for i in 0..half {
+            a_lane[i] = a_lane[i] + (a_lane[i] + a_lane[i + half]) * chal;
+            b_lane[i] = b_lane[i] + (b_lane[i] + b_lane[i + half]) * chal;
+            for z in 0..64 {
+                mid_bits_cur[i][z] =
+                    mid_bits_cur[i][z] + (mid_bits_cur[i][z] + mid_bits_cur[i + half][z]) * chal;
+            }
+        }
+        half /= 2;
+    }
+    let s_mid = mid_bits_cur[0];
+    for &v in &s_mid {
+        tr.absorb_e256(v);
+    }
+    let mut p_mid = r_perm_init.clone();
+    p_mid.push(E256::ONE); // `s5 = 1` (slots `32..57`)
+    p_mid.extend_from_slice(&r_mid_lane_prime);
+
+    // 4. Precompute the 12 intermediate states (AFTER linear layer `Pi o Rho o Theta`, BEFORE `Chi`+`Iota`)
+    //    for all `2^{b+1}` half-permutations, bit-transposed into packs of 16 (`[u16; 1600]`).
+    //    Stored flat as `layer_b_states[d][hp]` without extra intermediate copy!
+    let mut layer_b_states: Vec<Vec<[u16; 1600]>> = (0..12)
+        .map(|_| vec![[0u16; 1600]; n_half_packs])
+        .collect();
+    // Compute in parallel chunks of half-packs and scatter into each layer directly
+    let chunk_hp = (n_half_packs / (rayon::current_num_threads() * 2)).max(16);
+    let num_chunks = (n_half_packs + chunk_hp - 1) / chunk_hp;
+    let chunk_results: Vec<Vec<Vec<[u16; 1600]>>> = (0..num_chunks)
+        .into_par_iter()
+        .map(|cid| {
+            let start = cid * chunk_hp;
+            let end = (start + chunk_hp).min(n_half_packs);
+            let len = end - start;
+            let mut local: Vec<Vec<[u16; 1600]>> = (0..12).map(|_| vec![[0u16; 1600]; len]).collect();
+            for (off, hp) in (start..end).enumerate() {
+                let seg = hp >> (b - 4);
+                let pack = hp & (n_packs - 1);
+                let slot_base = seg << 5;
+                let mut states = [[0u64; 25]; 16];
+                for i in 0..16 {
+                    let row_base = ((pack << 4) | i) << SLOTS_LOG;
+                    for lane in 0..25 {
+                        states[i][lane] = witness_k[row_base + slot_base + lane].0;
+                    }
+                }
+                let rc_offset = seg * 12;
+                for r in 0..12 {
+                    let mut b_states = [[0u64; 25]; 16];
+                    for i in 0..16 {
+                        b_states[i] = keccak_linear_layer_u64(&states[i]);
+                    }
+                    local[11 - r][off] = transpose_16_states(&b_states);
+                    let rc = RC[rc_offset + r];
+                    for i in 0..16 {
+                        let b_s = &b_states[i];
+                        let dst = &mut states[i];
+                        for row in 0..5 {
+                            let base = row * 5;
+                            dst[base] = b_s[base] ^ ((!b_s[base + 1]) & b_s[base + 2]);
+                            dst[base + 1] = b_s[base + 1] ^ ((!b_s[base + 2]) & b_s[base + 3]);
+                            dst[base + 2] = b_s[base + 2] ^ ((!b_s[base + 3]) & b_s[base + 4]);
+                            dst[base + 3] = b_s[base + 3] ^ ((!b_s[base + 4]) & b_s[base]);
+                            dst[base + 4] = b_s[base + 4] ^ ((!b_s[base]) & b_s[base + 1]);
+                        }
+                        dst[0] ^= rc;
+                    }
+                }
+            }
+            local
+        })
+        .collect();
+    layer_b_states
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(d, dst_layer)| {
+            let mut off = 0;
+            for ch in &chunk_results {
+                let src = &ch[d];
+                dst_layer[off..off + src.len()].copy_from_slice(src);
+                off += src.len();
+            }
+        });
+    drop(chunk_results);
+
+    // 5. Run the 12 GKR layers (`d = 0..12`) with ONE single reused flat `s_buf` (ZERO per-round allocs!)
+    let mut w_cur: [E256; 16] = eq_table_e256(&r_inpack).try_into().unwrap();
+    let mut r_cur: Vec<E256> = Vec::with_capacity(b - 3);
+    r_cur.push(E256::ZERO);
+    r_cur.extend_from_slice(&r_pack);
+    let mut lam_cur = lambda_mid.clone();
+    let mut claim_cur = c_mid + alpha_seg * c_out;
+
+    let rmfe = rmfe_tables();
+    let one_poly = rmfe.emb_all1;
+    let mut layers = Vec::with_capacity(12);
+    // Single flat buffer reused across ALL 12 layers and ALL pack rounds (folded in-place!)
+    let mut s_buf: Vec<E256> = vec![E256::ZERO; n_packs * 1600];
+
+    for d in 0..12usize {
+        let packs = &layer_b_states[d];
+        let _rc0 = RC[11 - d];
+        let _rc1 = RC[23 - d];
+
+        // 5a. Compute degree-46 polynomial `G_d(X)` in parallel across half-packs!
+        //     `eq_pack_weights[hp]` holds `eq(r_cur, hp)` (for `d==0`: `eq(r_pack, pack)` for `seg=0`, `alpha_seg * eq(r_pack, pack)` for `seg=1`!)
+        let eq_hp: Vec<E256> = if d == 0 {
+            let ep = eq_table_e256(&r_pack);
+            let mut v = Vec::with_capacity(n_half_packs);
+            v.extend_from_slice(&ep);
+            for &e in &ep {
+                v.push(e * alpha_seg);
+            }
+            v
+        } else {
+            eq_table_e256(&r_cur)
+        };
+
+        let g_poly: [E256; 47] = (0..n_half_packs)
+            .into_par_iter()
+            .fold(
+                || [E256::ZERO; 47],
+                |mut acc, hp| {
+                    let seg = hp >> (b - 4);
+                    let eq_w = eq_hp[hp];
+                    let lam = if d == 0 && seg == 1 {
+                        &lambda_out
+                    } else {
+                        &lam_cur
+                    };
+                    let max_j = if d == 0 && seg == 1 { 128 } else { 1600 };
+                    let bits = &packs[hp];
+                    let mut local_g = [E256::ZERO; 47];
+                    for j in 0..max_j {
+                        let lj = lam[j];
+                        let s0 = rmfe_emb(bits[j]);
+                        let s1 = rmfe_emb(bits[along_x(j, 1)]);
+                        let s2 = rmfe_emb(bits[along_x(j, 2)]);
+                        let poly = clmul(one_poly as u64, s0 as u64) as u64
+                            ^ clmul((one_poly ^ s1) as u64, s2 as u64) as u64;
+                        let mut m = poly;
+                        while m != 0 {
+                            let deg = m.trailing_zeros() as usize;
+                            local_g[deg] += lj;
+                            m &= m - 1;
+                        }
+                    }
+                    for deg in 0..47 {
+                        acc[deg] += eq_w * local_g[deg];
+                    }
+                    acc
+                },
+            )
+            .reduce(
+                || [E256::ZERO; 47],
+                |mut a, b| {
+                    for deg in 0..47 {
+                        a[deg] += b[deg];
+                    }
+                    a
+                },
+            );
+
+        // Sanity-check `G_d` against `claim_cur` in debug builds!
+        #[cfg(debug_assertions)]
+        {
+            let proj_g = rmfe_proj_e256(&g_poly);
+            let w_sum = w_cur.iter().fold(E256::ZERO, |a, &x| a + x);
+            let mut iota_term = E256::ZERO;
+            let (s0_w, s1_w) = if d == 0 {
+                (E256::ONE, alpha_seg)
+            } else {
+                (E256::ONE + r_cur[0], r_cur[0])
+            };
+            for z in 0..64 {
+                if (_rc0 >> z) & 1 == 1 {
+                    iota_term += s0_w * lam_cur[z];
+                }
+                if (_rc1 >> z) & 1 == 1 {
+                    let l1 = if d == 0 { lambda_out[z] } else { lam_cur[z] };
+                    iota_term += s1_w * l1;
+                }
+            }
+            let lhs = (0..16).fold(E256::ZERO, |a, i| a + w_cur[i] * proj_g[i]) + w_sum * iota_term;
+            debug_assert_eq!(lhs, claim_cur, "GKR layer {d} G_poly claim mismatch!");
+        }
+
+        // Absorb `G_d`, draw `tau`, evaluate `w'_i = phi_i(tau)`, `w'_sum = phi_1(tau)`, `c_sc = G_d(tau)`
+        for &c in &g_poly {
+            tr.absorb_e256(c);
+        }
+        let tau = tr.challenge_e256();
+        let tau_pows_vec = powers_e256(tau, 47);
+        let tau_pows: [E256; 47] = tau_pows_vec.try_into().unwrap();
+        let mut w_next = [E256::ZERO; 16];
+        for i in 0..16 {
+            w_next[i] = eval_poly_u32_e256(rmfe.emb_basis[i], &tau_pows);
+        }
+        let w_sum = eval_poly_u32_e256(one_poly, &tau_pows);
+        let mut sc_claim = eval_poly47_e256(&g_poly, tau);
+
+        let poly47_lut = Poly47TauLut::new(&tau_pows);
+        let mask16_lut = Mask16TauLut::new(&w_next);
+
+        let num_pack_rounds = b - 3;
+        let mut sumcheck_msgs = Vec::with_capacity(num_pack_rounds + 11);
+        let mut f_pack = Vec::with_capacity(num_pack_rounds);
+
+        // 5b. Round 0 of pack sumcheck (`seg` bit, splitting `n_half_packs -> n_packs`) directly from `u16`!
+        let half0 = n_packs;
+        let (g0_r0, gx_r0, gx1_r0) = if d == 0 {
+            // Layer 0 special case: `eq_hp[hp] = eq_pack[pack]` (seg=0) and `alpha_seg * eq_pack[pack]` (seg=1),
+            // AND `lam(seg, j) = (1-seg)*lambda_mid[j] + seg*(alpha_seg * lambda_out[j])`!
+            // Here `eq_pack[pack]` is ALREADY factored out of `seg` (so `seg` is ONLY in `lam(seg, j) * chi(S(seg, pack, j))` = degree 3!).
+            let eq_p = eq_table_e256(&r_pack);
+            (0..half0)
+                .into_par_iter()
+                .map(|p| {
+                    let b0 = &packs[p];
+                    let b1 = &packs[p + half0];
+                    let mut a0 = E256::ZERO;
+                    let mut ax = E256::ZERO;
+                    let mut ax1 = E256::ZERO;
+                    for j in 0..1600 {
+                        let l0 = lambda_mid[j];
+                        let l1 = if j < 128 {
+                            alpha_seg * lambda_out[j]
+                        } else {
+                            E256::ZERO
+                        };
+                        let dl = l0 + l1;
+                        let lx = l0 + dl.times_x();
+                        let lx1 = lx + dl;
+
+                        let s0a = rmfe_emb(b0[j]);
+                        let s0b = rmfe_emb(b0[along_x(j, 1)]);
+                        let s0c = rmfe_emb(b0[along_x(j, 2)]);
+                        let da = rmfe_emb(b0[j] ^ b1[j]);
+                        let db = rmfe_emb(b0[along_x(j, 1)] ^ b1[along_x(j, 1)]);
+                        let dc = rmfe_emb(b0[along_x(j, 2)] ^ b1[along_x(j, 2)]);
+
+                        let p0 = clmul(one_poly as u64, s0a as u64) as u64
+                            ^ clmul((one_poly ^ s0b) as u64, s0c as u64) as u64;
+                        let p1 = clmul(one_poly as u64, da as u64) as u64
+                            ^ clmul((one_poly ^ s0b) as u64, dc as u64) as u64
+                            ^ clmul(db as u64, s0c as u64) as u64;
+                        let p2 = clmul(db as u64, dc as u64) as u64;
+
+                        let c0 = poly47_lut.eval(p0);
+                        let c1 = poly47_lut.eval(p1);
+                        let c2 = poly47_lut.eval(p2);
+                        let cx = c0 + c1.times_x() + c2.times_x2();
+                        let cx1 = cx + c1 + c2;
+
+                        a0 += l0 * c0;
+                        ax += lx * cx;
+                        ax1 += lx1 * cx1;
+                    }
+                    let ep = eq_p[p];
+                    (ep * a0, ep * ax, ep * ax1)
+                })
+                .reduce(
+                    || (E256::ZERO, E256::ZERO, E256::ZERO),
+                    |u, v| (u.0 + v.0, u.1 + v.1, u.2 + v.2),
+                )
+        } else {
+            // Layers `d >= 1`: `eq(r_cur, p)` is degree 1 in `seg`, `lam_cur` is shared across `seg`!
+            (0..half0)
+                .into_par_iter()
+                .map(|p| {
+                    let b0 = &packs[p];
+                    let b1 = &packs[p + half0];
+                    let mut s0_acc = E256::ZERO;
+                    let mut s1_acc = E256::ZERO;
+                    let mut s2_acc = E256::ZERO;
+                    for j in 0..1600 {
+                        let lj = lam_cur[j];
+                        let s0a = rmfe_emb(b0[j]);
+                        let s0b = rmfe_emb(b0[along_x(j, 1)]);
+                        let s0c = rmfe_emb(b0[along_x(j, 2)]);
+                        let da = rmfe_emb(b0[j] ^ b1[j]);
+                        let db = rmfe_emb(b0[along_x(j, 1)] ^ b1[along_x(j, 1)]);
+                        let dc = rmfe_emb(b0[along_x(j, 2)] ^ b1[along_x(j, 2)]);
+
+                        let p0 = clmul(one_poly as u64, s0a as u64) as u64
+                            ^ clmul((one_poly ^ s0b) as u64, s0c as u64) as u64;
+                        let p1 = clmul(one_poly as u64, da as u64) as u64
+                            ^ clmul((one_poly ^ s0b) as u64, dc as u64) as u64
+                            ^ clmul(db as u64, s0c as u64) as u64;
+                        let p2 = clmul(db as u64, dc as u64) as u64;
+
+                        s0_acc += lj * poly47_lut.eval(p0);
+                        s1_acc += lj * poly47_lut.eval(p1);
+                        s2_acc += lj * poly47_lut.eval(p2);
+                    }
+                    let chi_0 = s0_acc;
+                    let chi_x = s0_acc + s1_acc.times_x() + s2_acc.times_x2();
+                    let chi_x1 = chi_x + s1_acc + s2_acc;
+
+                    let (e0, e1) = (eq_hp[p], eq_hp[p + half0]);
+                    let de = e0 + e1;
+                    let ex = e0 + de.times_x();
+                    let ex1 = ex + de;
+                    (e0 * chi_0, ex * chi_x, ex1 * chi_x1)
+                })
+                .reduce(
+                    || (E256::ZERO, E256::ZERO, E256::ZERO),
+                    |u, v| (u.0 + v.0, u.1 + v.1, u.2 + v.2),
+                )
+        };
+
+        let msg0 = Deg3Msg {
+            g0: g0_r0,
+            gx: gx_r0,
+            gx1: gx1_r0,
+        };
+        tr.absorb_e256(msg0.g0);
+        tr.absorb_e256(msg0.gx);
+        tr.absorb_e256(msg0.gx1);
+        sumcheck_msgs.push(msg0);
+        let chal0 = tr.challenge_e256();
+        sc_claim = msg0.eval(sc_claim, chal0);
+        f_pack.push(chal0);
+
+        // Fold Round 0 directly into reused flat `s_buf` (ZERO allocations!)
+        let lam_active: Vec<E256> = if d == 0 {
+            let one_p_c = E256::ONE + chal0;
+            let c_alpha = chal0 * alpha_seg;
+            (0..1600)
+                .map(|j| {
+                    if j < 128 {
+                        one_p_c * lambda_mid[j] + c_alpha * lambda_out[j]
+                    } else {
+                        one_p_c * lambda_mid[j]
+                    }
+                })
+                .collect()
+        } else {
+            lam_cur.clone()
+        };
+        // Precompute `lam_w[j] = lam_active[j] * w_sum` ONCE per layer!
+        let lam_w: Vec<E256> = lam_active.iter().map(|&l| l * w_sum).collect();
+
+        let mut eq_cur: Vec<E256> = if d == 0 {
+            eq_table_e256(&r_pack)
+        } else {
+            (0..half0)
+                .map(|p| eq_hp[p] + (eq_hp[p] + eq_hp[p + half0]) * chal0)
+                .collect()
+        };
+
+        s_buf[..half0 * 1600]
+            .par_chunks_mut(1600)
+            .enumerate()
+            .for_each(|(p, row)| {
+                let b0 = &packs[p];
+                let b1 = &packs[p + half0];
+                for j in 0..1600 {
+                    let v0 = mask16_lut.eval(b0[j]);
+                    let dv = mask16_lut.eval(b0[j] ^ b1[j]);
+                    row[j] = v0 + dv * chal0;
+                }
+            });
+
+        // 5c. Remaining `num_pack_rounds - 1` (`b - 4`) rounds over `pack` — IN-PLACE on `s_buf`
+        //     with ZERO allocations and algebraic factor-out cutting 93 CLMULs/j -> 63 CLMULs/j!
+        let mut cur_len = half0;
+        for _ in 1..num_pack_rounds {
+            let h = cur_len / 2;
+            let (s_lo, s_hi) = s_buf[..cur_len * 1600].split_at_mut(h * 1600);
+            let (g0, gx, gx1) = s_lo
+                .par_chunks(1600)
+                .zip(s_hi.par_chunks(1600))
+                .enumerate()
+                .map(|(p, (r0, r1))| {
+                    let mut sum_a0 = E256::ZERO;
+                    let mut sum_da = E256::ZERO;
+                    let mut sum_q0 = E256::ZERO;
+                    let mut sum_qx = E256::ZERO;
+                    let mut sum_qx1 = E256::ZERO;
+                    for j in 0..1600 {
+                        let lj = lam_active[j];
+                        let lw = lam_w[j];
+                        let j1 = along_x(j, 1);
+                        let j2 = along_x(j, 2);
+
+                        let a0 = r0[j];
+                        let da = a0 + r1[j];
+                        sum_a0 += lw * a0;
+                        sum_da += lw * da;
+
+                        let b0 = r0[j1];
+                        let db = b0 + r1[j1];
+                        let c0 = r0[j2];
+                        let dc = c0 + r1[j2];
+
+                        let lb0 = lw + lj * b0;
+                        let ldb = lj * db;
+                        let lbx = lb0 + ldb.times_x();
+                        let lbx1 = lbx + ldb;
+
+                        let cx = c0 + dc.times_x();
+                        let cx1 = cx + dc;
+
+                        sum_q0 += lb0 * c0;
+                        sum_qx += lbx * cx;
+                        sum_qx1 += lbx1 * cx1;
+                    }
+                    let ax_sum = sum_a0 + sum_da.times_x();
+                    let ax1_sum = ax_sum + sum_da;
+                    let sum0 = sum_a0 + sum_q0;
+                    let sum_x = ax_sum + sum_qx;
+                    let sum_x1 = ax1_sum + sum_qx1;
+
+                    let (e0, e1) = (eq_cur[p], eq_cur[p + h]);
+                    let de = e0 + e1;
+                    let ex = e0 + de.times_x();
+                    let ex1 = ex + de;
+                    (e0 * sum0, ex * sum_x, ex1 * sum_x1)
+                })
+                .reduce(
+                    || (E256::ZERO, E256::ZERO, E256::ZERO),
+                    |u, v| (u.0 + v.0, u.1 + v.1, u.2 + v.2),
+                );
+
+            let msg = Deg3Msg { g0, gx, gx1 };
+            tr.absorb_e256(msg.g0);
+            tr.absorb_e256(msg.gx);
+            tr.absorb_e256(msg.gx1);
+            sumcheck_msgs.push(msg);
+            let chal = tr.challenge_e256();
+            sc_claim = msg.eval(sc_claim, chal);
+            f_pack.push(chal);
+
+            for p in 0..h {
+                eq_cur[p] = eq_cur[p] + (eq_cur[p] + eq_cur[p + h]) * chal;
+            }
+            eq_cur.truncate(h);
+            // Fold `s_lo` in-place from `(s_lo, s_hi)` — ZERO heap allocation!
+            s_lo.par_chunks_mut(1600)
+                .zip(s_hi.par_chunks(1600))
+                .for_each(|(r0, r1)| {
+                    for j in 0..1600 {
+                        r0[j] = r0[j] + (r0[j] + r1[j]) * chal;
+                    }
+                });
+            cur_len = h;
+        }
+
+        // 5d. 11 rounds over bit position `j in 0..2048` (padded from 1600 to 2048 with zeros)!
+        let eq_pack_val = eq_cur[0];
+        let s_vec = &s_buf[..1600];
+        let mut l_pos = vec![E256::ZERO; 2048];
+        let mut a_pos = vec![E256::ZERO; 2048];
+        let mut b_pos = vec![E256::ZERO; 2048];
+        let mut c_pos = vec![E256::ZERO; 2048];
+        for j in 0..1600 {
+            l_pos[j] = eq_pack_val * lam_active[j];
+            a_pos[j] = s_vec[j];
+            b_pos[j] = s_vec[along_x(j, 1)];
+            c_pos[j] = s_vec[along_x(j, 2)];
+        }
+        let mut f_pos = Vec::with_capacity(11);
+        let mut pos_half = 1024usize;
+        for _ in 0..11 {
+            let mut g0 = E256::ZERO;
+            let mut gx = E256::ZERO;
+            let mut gx1 = E256::ZERO;
+            for j in 0..pos_half {
+                let (l0, dl) = (l_pos[j], l_pos[j] + l_pos[j + pos_half]);
+                let (a0, da) = (a_pos[j], a_pos[j] + a_pos[j + pos_half]);
+                let (b0, db) = (b_pos[j], b_pos[j] + b_pos[j + pos_half]);
+                let (c0, dc) = (c_pos[j], c_pos[j] + c_pos[j + pos_half]);
+
+                let lx = l0 + dl.times_x();
+                let ax = a0 + da.times_x();
+                let bx = b0 + db.times_x();
+                let cx = c0 + dc.times_x();
+
+                let lx1 = lx + dl;
+                let ax1 = ax + da;
+                let bx1 = bx + db;
+                let cx1 = cx + dc;
+
+                g0 += l0 * (w_sum * a0 + (w_sum + b0) * c0);
+                gx += lx * (w_sum * ax + (w_sum + bx) * cx);
+                gx1 += lx1 * (w_sum * ax1 + (w_sum + bx1) * cx1);
+            }
+            let msg = Deg3Msg { g0, gx, gx1 };
+            tr.absorb_e256(msg.g0);
+            tr.absorb_e256(msg.gx);
+            tr.absorb_e256(msg.gx1);
+            sumcheck_msgs.push(msg);
+            let chal = tr.challenge_e256();
+            sc_claim = msg.eval(sc_claim, chal);
+            f_pos.push(chal);
+
+            for j in 0..pos_half {
+                l_pos[j] = l_pos[j] + (l_pos[j] + l_pos[j + pos_half]) * chal;
+                a_pos[j] = a_pos[j] + (a_pos[j] + a_pos[j + pos_half]) * chal;
+                b_pos[j] = b_pos[j] + (b_pos[j] + b_pos[j + pos_half]) * chal;
+                c_pos[j] = c_pos[j] + (c_pos[j] + c_pos[j + pos_half]) * chal;
+            }
+            pos_half /= 2;
+        }
+
+        let evals = [a_pos[0], b_pos[0], c_pos[0]];
+        debug_assert_eq!(
+            l_pos[0] * (w_sum * evals[0] + (w_sum + evals[1]) * evals[2]),
+            sc_claim,
+            "GKR layer {d} pos sumcheck terminal mismatch!"
+        );
+        for &e in &evals {
+            tr.absorb_e256(e);
+        }
+
+        // 5e. Batch `(e0, e1, e2)` with `beta`, shift weights, and apply `(Pi o Rho o Theta)^T`!
+        let beta = tr.challenge_e256();
+        let beta2 = beta.square();
+        claim_cur = evals[0] + beta * evals[1] + beta2 * evals[2];
+
+        let eq_fpos = eq_table_e256(&f_pos);
+        let mut lam_flat = vec![E256::ZERO; 1600];
+        for j in 0..1600 {
+            lam_flat[j] = eq_fpos[j]
+                + beta * eq_fpos[along_x(j, 4)]
+                + beta2 * eq_fpos[along_x(j, 3)];
+        }
+        lam_cur = keccak_linear_transpose_e256(&lam_flat);
+        w_cur = w_next;
+        r_cur = f_pack;
+
+        layers.push(GkrLayerProof {
+            g_poly,
+            sumcheck_msgs,
+            evals,
+        });
+    }
+
+    // 6. Terminal 10-round degree-2 sumcheck reducing `claim_cur` over `(i: 4b, seg: 1b, lane: 5b)`
+    //    at fixed `r_end_pack = r_cur[1..]` to 64 bit-slice evaluations `s_end[0..64]`!
+    let r_end_seg = r_cur[0];
+    let r_end_pack = &r_cur[1..];
+    let eq_end_pack = eq_table_e256(r_end_pack);
+    let mut t_bits = fold_pack_bits_1024(witness_k, &eq_end_pack);
+
+    // Build `u_tab[1024]` and `v_tab[1024]`? Wait: `lambda_end` depends on `z`!
+    // Look at the sum:
+    //   `sum_{i<16, seg<2, lane<32} w_cur[i] * eq(r_end_seg, seg) * (sum_{z<64} lam_cur[64*lane + z] * t_bits[i,seg,lane][z])`
+    // Notice for the first 5 rounds (`i` then `seg`), `lam_cur[64*lane + z]` doesn't change,
+    // and for the last 5 rounds (`lane`), it is STILL a sum of 64 degree-2 products `sum_z L_z[lane] * T_z[lane]`!
+    let eq_seg = [E256::ONE + r_end_seg, r_end_seg];
+    let mut w_iseg = vec![E256::ZERO; 32]; // index `(i << 1) | seg`
+    for i in 0..16 {
+        w_iseg[i << 1] = w_cur[i] * eq_seg[0];
+        w_iseg[(i << 1) | 1] = w_cur[i] * eq_seg[1];
+    }
+    let mut l_lane_z = vec![[E256::ZERO; 64]; 32];
+    for lane in 0..25 {
+        for z in 0..64 {
+            l_lane_z[lane][z] = lam_cur[(lane << 6) | z];
+        }
+    }
+    // Collapse `lane` and `z` into a 32-element `v_iseg[i, seg]` for the first 5 rounds (`i`, `seg`)!
+    let mut v_iseg = vec![E256::ZERO; 32];
+    for idx_is in 0..32 {
+        let mut acc = E256::ZERO;
+        for lane in 0..25 {
+            let t_row = &t_bits[(idx_is << 5) | lane];
+            let l_row = &l_lane_z[lane];
+            for z in 0..64 {
+                acc += l_row[z] * t_row[z];
+            }
+        }
+        v_iseg[idx_is] = acc;
+    }
+    debug_assert_eq!(
+        (0..32).fold(E256::ZERO, |a, k| a + w_iseg[k] * v_iseg[k]),
+        claim_cur,
+        "GKR terminal claim mismatch before end_sc!"
+    );
+
+    let mut end_sc = Vec::with_capacity(10);
+    let mut r_iseg = Vec::with_capacity(5);
+    let mut h_is = 16usize;
+    for _ in 0..5 {
+        let mut g0 = E256::ZERO;
+        let mut gx = E256::ZERO;
+        for k in 0..h_is {
+            let (w0, w1) = (w_iseg[k], w_iseg[k + h_is]);
+            let (v0, v1) = (v_iseg[k], v_iseg[k + h_is]);
+            g0 += w0 * v0;
+            gx += (w0 + (w0 + w1) * pt2) * (v0 + (v0 + v1) * pt2);
+        }
+        let msg = Deg2Msg { g0, gx };
+        tr.absorb_e256(msg.g0);
+        tr.absorb_e256(msg.gx);
+        end_sc.push(msg);
+        let chal = tr.challenge_e256();
+        claim_cur = msg.eval(claim_cur, chal);
+        r_iseg.push(chal);
+
+        for k in 0..h_is {
+            w_iseg[k] = w_iseg[k] + (w_iseg[k] + w_iseg[k + h_is]) * chal;
+            v_iseg[k] = v_iseg[k] + (v_iseg[k] + v_iseg[k + h_is]) * chal;
+            for lane in 0..32 {
+                let dst = (k << 5) | lane;
+                let src = ((k + h_is) << 5) | lane;
+                for z in 0..64 {
+                    let a = t_bits[dst][z];
+                    let b_v = t_bits[src][z];
+                    t_bits[dst][z] = a + (a + b_v) * chal;
+                }
+            }
+        }
+        h_is /= 2;
+    }
+    let w_iseg_final = w_iseg[0];
+
+    // Last 5 rounds over `lane in 0..32` (`w_iseg_final * sum_lane sum_z l_lane_z[lane][z] * t_bits[lane][z]`)
+    let mut r_lane = Vec::with_capacity(5);
+    let mut h_l = 16usize;
+    for _ in 0..5 {
+        let mut g0 = E256::ZERO;
+        let mut gx = E256::ZERO;
+        for l in 0..h_l {
+            let mut s0 = E256::ZERO;
+            let mut sx = E256::ZERO;
+            for z in 0..64 {
+                let (l0, l1) = (l_lane_z[l][z], l_lane_z[l + h_l][z]);
+                let (t0, t1) = (t_bits[l][z], t_bits[l + h_l][z]);
+                s0 += l0 * t0;
+                sx += (l0 + (l0 + l1) * pt2) * (t0 + (t0 + t1) * pt2);
+            }
+            g0 += s0;
+            gx += sx;
+        }
+        let msg = Deg2Msg {
+            g0: w_iseg_final * g0,
+            gx: w_iseg_final * gx,
+        };
+        tr.absorb_e256(msg.g0);
+        tr.absorb_e256(msg.gx);
+        end_sc.push(msg);
+        let chal = tr.challenge_e256();
+        claim_cur = msg.eval(claim_cur, chal);
+        r_lane.push(chal);
+
+        for l in 0..h_l {
+            for z in 0..64 {
+                l_lane_z[l][z] = l_lane_z[l][z] + (l_lane_z[l][z] + l_lane_z[l + h_l][z]) * chal;
+                t_bits[l][z] = t_bits[l][z] + (t_bits[l][z] + t_bits[l + h_l][z]) * chal;
+            }
+        }
+        h_l /= 2;
+    }
+
+    let s_end = t_bits[0];
+    for &v in &s_end {
+        tr.absorb_e256(v);
+    }
+    let mut p_end = r_end_pack.to_vec();
+    p_end.extend_from_slice(&r_iseg); // 4 `in_pack` bits + 1 `seg` (= `s5`) bit!
+    p_end.extend_from_slice(&r_lane); // 5 `lane` bits (`s4..s0`)!
+
+    debug_assert_eq!(
+        w_iseg_final * (0..64).fold(E256::ZERO, |a, z| a + l_lane_z[0][z] * s_end[z]),
+        claim_cur,
+        "GKR end_sc terminal mismatch!"
+    );
+
+    let proof = KeccakGkrProof {
+        c_mid,
+        mid_mask_sc,
+        s_mid,
+        s_out,
+        layers,
+        end_sc,
+        s_end,
+    };
+    let claims = GkrBitSliceClaims {
+        p_mid,
+        s_mid,
+        p_out,
+        s_out,
+        p_end,
+        s_end,
+    };
+    (proof, claims)
+}
+
+/// Standalone verifier for the 12-layer Depth-12 Standard 24-Round Keccak-f[1600] GKR!
+/// Returns the 3 verified bit-slice claim bundles `(p_mid, p_out, p_end)` to be opened by ring-switching.
+pub fn verify_keccak_gkr(
+    proof: &KeccakGkrProof,
+    b: usize,
+    tr: &mut Transcript,
+) -> Result<GkrBitSliceClaims, &'static str> {
+    if b < 4 || proof.layers.len() != 12 || proof.mid_mask_sc.len() != 5 || proof.end_sc.len() != 10
+    {
+        return Err("keccak GKR shape mismatch");
+    }
+    let num_pack_rounds = b - 3;
+    let rmfe = rmfe_tables();
+    let one_poly = rmfe.emb_all1;
+
+    let r_pack: Vec<E256> = (0..(b - 4)).map(|_| tr.challenge_e256()).collect();
+    let r_inpack: Vec<E256> = (0..4).map(|_| tr.challenge_e256()).collect();
+    let r_mid_lane: Vec<E256> = (0..5).map(|_| tr.challenge_e256()).collect();
+    let r_mid_bit: Vec<E256> = (0..6).map(|_| tr.challenge_e256()).collect();
+    let r_out_lane0 = tr.challenge_e256();
+    let r_out_bit: Vec<E256> = (0..6).map(|_| tr.challenge_e256()).collect();
+    let alpha_seg = tr.challenge_e256();
+
+    let eq_mid_lane = eq_table_e256(&r_mid_lane);
+    let eq_mid_bit = eq_table_e256(&r_mid_bit);
+    let eq_out_bit = eq_table_e256(&r_out_bit);
+    let mut lambda_mid = vec![E256::ZERO; 1600];
+    for lane in 0..25 {
+        let el = eq_mid_lane[lane];
+        for z in 0..64 {
+            lambda_mid[(lane << 6) | z] = el * eq_mid_bit[z];
+        }
+    }
+    let mut lambda_out = vec![E256::ZERO; 1600];
+    let eq_ol = [E256::ONE + r_out_lane0, r_out_lane0];
+    for lane in 0..2 {
+        let el = eq_ol[lane];
+        for z in 0..64 {
+            lambda_out[(lane << 6) | z] = el * eq_out_bit[z];
+        }
+    }
+
+    // 1. Verify `c_out` and 5-round `mid_mask_sc` reducing `c_mid` to `s_mid` at `p_mid`
+    let c_out = (0..64).fold(E256::ZERO, |acc, z| acc + eq_out_bit[z] * proof.s_out[z]);
+    for &v in &proof.s_out {
+        tr.absorb_e256(v);
+    }
+    tr.absorb_e256(proof.c_mid);
+
+    let mut mid_running = proof.c_mid;
+    let mut r_mid_lane_prime = Vec::with_capacity(5);
+    for msg in &proof.mid_mask_sc {
+        tr.absorb_e256(msg.g0);
+        tr.absorb_e256(msg.gx);
+        let chal = tr.challenge_e256();
+        mid_running = msg.eval(mid_running, chal);
+        r_mid_lane_prime.push(chal);
+    }
+    for &v in &proof.s_mid {
+        tr.absorb_e256(v);
+    }
+    let eq_mid_prime = eq_table_e256(&r_mid_lane_prime);
+    let a_mid_val = (0..25).fold(E256::ZERO, |acc, l| acc + eq_mid_lane[l] * eq_mid_prime[l]);
+    let b_mid_val = (0..64).fold(E256::ZERO, |acc, z| acc + eq_mid_bit[z] * proof.s_mid[z]);
+    if a_mid_val * b_mid_val != mid_running {
+        return Err("keccak GKR mid_mask_sc terminal mismatch");
+    }
+
+    let mut p_out = r_pack.clone();
+    p_out.extend_from_slice(&r_inpack);
+    p_out.extend_from_slice(&[
+        E256::ZERO,
+        E256::ONE,
+        E256::ONE,
+        E256::ZERO,
+        E256::ONE,
+        r_out_lane0,
+    ]);
+    let mut p_mid = r_pack.clone();
+    p_mid.extend_from_slice(&r_inpack);
+    p_mid.push(E256::ONE);
+    p_mid.extend_from_slice(&r_mid_lane_prime);
+
+    // 2. Verify all 12 GKR layers!
+    let mut w_cur: [E256; 16] = eq_table_e256(&r_inpack).try_into().unwrap();
+    let mut r_cur = Vec::with_capacity(num_pack_rounds);
+    r_cur.push(E256::ZERO);
+    r_cur.extend_from_slice(&r_pack);
+    let mut lam_cur = lambda_mid.clone();
+    let mut claim_cur = proof.c_mid + alpha_seg * c_out;
+
+    for (d, layer) in proof.layers.iter().enumerate() {
+        if layer.sumcheck_msgs.len() != num_pack_rounds + 11 {
+            return Err("keccak GKR layer sumcheck length mismatch");
+        }
+        let rc0 = RC[11 - d];
+        let rc1 = RC[23 - d];
+
+        // 2a. Check RMFE projection of `G_d` + Iota round constant term == `claim_cur`
+        let proj_g = rmfe_proj_e256(&layer.g_poly);
+        let w_sum_prev = w_cur.iter().fold(E256::ZERO, |a, &x| a + x);
+        let (s0_w, s1_w) = if d == 0 {
+            (E256::ONE, alpha_seg)
+        } else {
+            (E256::ONE + r_cur[0], r_cur[0])
+        };
+        let mut iota_term = E256::ZERO;
+        for z in 0..64 {
+            if (rc0 >> z) & 1 == 1 {
+                iota_term += s0_w * lam_cur[z];
+            }
+            if (rc1 >> z) & 1 == 1 {
+                let l1 = if d == 0 { lambda_out[z] } else { lam_cur[z] };
+                iota_term += s1_w * l1;
+            }
+        }
+        let lhs = (0..16).fold(E256::ZERO, |a, i| a + w_cur[i] * proj_g[i]) + w_sum_prev * iota_term;
+        if lhs != claim_cur {
+            return Err("keccak GKR G_poly projection mismatch");
+        }
+
+        // 2b. Absorb `G_d`, sample `tau`, verify `(b - 3) + 11` degree-3 sumcheck rounds
+        for &c in &layer.g_poly {
+            tr.absorb_e256(c);
+        }
+        let tau = tr.challenge_e256();
+        let tau_pows: [E256; 47] = powers_e256(tau, 47).try_into().unwrap();
+        let mut w_next = [E256::ZERO; 16];
+        for i in 0..16 {
+            w_next[i] = eval_poly_u32_e256(rmfe.emb_basis[i], &tau_pows);
+        }
+        let w_sum = eval_poly_u32_e256(one_poly, &tau_pows);
+        let mut sc_claim = eval_poly47_e256(&layer.g_poly, tau);
+
+        let mut f_pack = Vec::with_capacity(num_pack_rounds);
+        for msg in &layer.sumcheck_msgs[..num_pack_rounds] {
+            tr.absorb_e256(msg.g0);
+            tr.absorb_e256(msg.gx);
+            tr.absorb_e256(msg.gx1);
+            let chal = tr.challenge_e256();
+            sc_claim = msg.eval(sc_claim, chal);
+            f_pack.push(chal);
+        }
+        let mut f_pos = Vec::with_capacity(11);
+        for msg in &layer.sumcheck_msgs[num_pack_rounds..] {
+            tr.absorb_e256(msg.g0);
+            tr.absorb_e256(msg.gx);
+            tr.absorb_e256(msg.gx1);
+            let chal = tr.challenge_e256();
+            sc_claim = msg.eval(sc_claim, chal);
+            f_pos.push(chal);
+        }
+
+        // 2c. Check terminal sumcheck evaluation against `(e0, e1, e2)`!
+        let eq_fpos = eq_table_e256(&f_pos);
+        let (eq_pack_val, lam_at_fpos) = if d == 0 {
+            let ep = eq_eval_e256(&r_pack, &f_pack[1..]);
+            let one_p_c = E256::ONE + f_pack[0];
+            let c_alpha = f_pack[0] * alpha_seg;
+            let mut acc = E256::ZERO;
+            for j in 0..1600 {
+                let lj = if j < 128 {
+                    one_p_c * lambda_mid[j] + c_alpha * lambda_out[j]
+                } else {
+                    one_p_c * lambda_mid[j]
+                };
+                acc += eq_fpos[j] * lj;
+            }
+            (ep, acc)
+        } else {
+            let ep = eq_eval_e256(&r_cur, &f_pack);
+            let acc = (0..1600).fold(E256::ZERO, |a, j| a + eq_fpos[j] * lam_cur[j]);
+            (ep, acc)
+        };
+        let [e0, e1, e2] = layer.evals;
+        let expected_sc = eq_pack_val * lam_at_fpos * (w_sum * e0 + (w_sum + e1) * e2);
+        if expected_sc != sc_claim {
+            return Err("keccak GKR layer sumcheck terminal mismatch");
+        }
+        for &e in &layer.evals {
+            tr.absorb_e256(e);
+        }
+
+        // 2d. Batch `(e0, e1, e2)` with `beta`, shift weights, apply `(Pi o Rho o Theta)^T`
+        let beta = tr.challenge_e256();
+        let beta2 = beta.square();
+        claim_cur = e0 + beta * e1 + beta2 * e2;
+
+        let mut lam_flat = vec![E256::ZERO; 1600];
+        for j in 0..1600 {
+            lam_flat[j] =
+                eq_fpos[j] + beta * eq_fpos[along_x(j, 4)] + beta2 * eq_fpos[along_x(j, 3)];
+        }
+        lam_cur = keccak_linear_transpose_e256(&lam_flat);
+        w_cur = w_next;
+        r_cur = f_pack;
+    }
+
+    // 3. Verify 10-round `end_sc` reducing `claim_cur` to `s_end[0..64]` at `p_end`!
+    let r_end_seg = r_cur[0];
+    let r_end_pack = &r_cur[1..];
+    let mut r_iseg = Vec::with_capacity(5);
+    for msg in &proof.end_sc[..5] {
+        tr.absorb_e256(msg.g0);
+        tr.absorb_e256(msg.gx);
+        let chal = tr.challenge_e256();
+        claim_cur = msg.eval(claim_cur, chal);
+        r_iseg.push(chal);
+    }
+    let mut r_lane = Vec::with_capacity(5);
+    for msg in &proof.end_sc[5..] {
+        tr.absorb_e256(msg.g0);
+        tr.absorb_e256(msg.gx);
+        let chal = tr.challenge_e256();
+        claim_cur = msg.eval(claim_cur, chal);
+        r_lane.push(chal);
+    }
+    for &v in &proof.s_end {
+        tr.absorb_e256(v);
+    }
+
+    let eq_ri = eq_table_e256(&r_iseg[..4]);
+    let w_at_ri = (0..16).fold(E256::ZERO, |a, i| a + w_cur[i] * eq_ri[i]);
+    let eq_rs = E256::ONE + r_end_seg + r_iseg[4];
+    let eq_rl = eq_table_e256(&r_lane);
+    let mut dot_lz = E256::ZERO;
+    for lane in 0..25 {
+        let el = eq_rl[lane];
+        for z in 0..64 {
+            dot_lz += el * lam_cur[(lane << 6) | z] * proof.s_end[z];
+        }
+    }
+    if w_at_ri * eq_rs * dot_lz != claim_cur {
+        return Err("keccak GKR end_sc terminal mismatch");
+    }
+
+    let mut p_end = r_end_pack.to_vec();
+    p_end.extend_from_slice(&r_iseg);
+    p_end.extend_from_slice(&r_lane);
+
+    Ok(GkrBitSliceClaims {
+        p_mid,
+        s_mid: proof.s_mid,
+        p_out,
+        s_out: proof.s_out,
+        p_end,
+        s_end: proof.s_end,
+    })
+}
+
+// =============================================================================
+// 6. Exact Binius64 Ring-Switching over `K = GF(2^64) -> E256` (`a-ring-switching.tex`)
+// =============================================================================
+
+/// 2-stage Frobenius map `Phi(a) = sum_{k=0}^{63} c_k * a^{2^k}` with `c_{8p+b} = f_p * g_b^{2^{8p}}`.
+/// Soundness error `<= 2 / |E256| = 2^{-255}` (exceeds 128-bit QROM with >120 bits margin!).
+#[derive(Clone, Debug)]
+pub struct RingSwitchMap {
+    pub f: [E256; 8],
+    pub g: [E256; 8],
+    pub c: [E256; 64],
+}
+
+impl RingSwitchMap {
+    pub fn sample(tr: &mut Transcript) -> Self {
+        let f: [E256; 8] = core::array::from_fn(|_| tr.challenge_e256());
+        let g: [E256; 8] = core::array::from_fn(|_| tr.challenge_e256());
+        let mut c = [E256::ZERO; 64];
+        for b in 0..8 {
+            let mut gb_pow = g[b];
+            for p in 0..8 {
+                c[8 * p + b] = f[p] * gb_pow;
+                for _ in 0..8 {
+                    gb_pow = gb_pow.square();
+                }
+            }
+        }
+        Self { f, g, c }
+    }
+
+    /// Evaluate `Phi(a) = sum_{p<8} f_p * (sum_{b<8} g_b * a^{2^b})^{2^{8p}}`.
+    pub fn apply(&self, a: E256) -> E256 {
+        let mut a_pow = a;
+        let mut psi = E256::ZERO;
+        for b in 0..8 {
+            psi += self.g[b] * a_pow;
+            a_pow = a_pow.square();
+        }
+        let mut acc = E256::ZERO;
+        let mut cur = psi;
+        for p in 0..8 {
+            acc += self.f[p] * cur;
+            for _ in 0..8 {
+                cur = cur.square();
+            }
+        }
+        acc
+    }
+
+    /// Build `256 KiB` M4RI-8 byte lookup table (`32 × 256 × 32B`, fits in Zen-5 L2 cache!)
+    /// evaluating `Phi(a)` in just 32 XORs (~8 ns, ZERO field multiplications!).
+    pub fn build_lut(&self) -> RingSwitchLut {
+        let mut lut = vec![[E256::ZERO; 256]; 32];
+        for byte_idx in 0..32 {
+            for bit in 0..8 {
+                let mut raw = [0u8; 32];
+                raw[byte_idx] = 1u8 << bit;
+                let basis_val = E256::from_le_bytes(&raw);
+                let img = self.apply(basis_val);
+                let stride = 1 << bit;
+                for j in 0..stride {
+                    lut[byte_idx][stride + j] = lut[byte_idx][j] + img;
+                }
+            }
+        }
+        RingSwitchLut { lut }
+    }
+
+    /// Compute ring-switched target `T = sum_{i=0}^{63} x^i * Phi(s_i)`.
+    pub fn target_from_slices(&self, s: &[E256; 64]) -> E256 {
+        let mut acc = E256::ZERO;
+        for i in (0..64).rev() {
+            // Horner in `x`: `acc = acc * K::X + Phi(s_i)`
+            acc = acc * K::X + self.apply(s[i]);
+        }
+        acc
+    }
+
+    /// Exact verifier MLE evaluation `W_rs(r') = sum_{k=0}^{63} c_k * eq(p^{2^k}, r')` (`a-ring-switching.tex` §A.5).
+    pub fn eval_weight_at(&self, p: &[E256], r_prime: &[E256]) -> E256 {
+        debug_assert_eq!(p.len(), r_prime.len());
+        let mut p_pow = p.to_vec();
+        let mut acc = E256::ZERO;
+        for k in 0..64 {
+            let eq_val = eq_eval_e256(&p_pow, r_prime);
+            acc += self.c[k] * eq_val;
+            for v in &mut p_pow {
+                *v = v.square();
+            }
+        }
+        acc
+    }
+}
+
+pub struct RingSwitchLut {
+    lut: Vec<[E256; 256]>,
+}
+
+impl RingSwitchLut {
+    #[inline(always)]
+    pub fn apply(&self, a: E256) -> E256 {
+        let bytes = a.to_le_bytes();
+        let mut acc = E256::ZERO;
+        for i in 0..32 {
+            acc += self.lut[i][bytes[i] as usize];
+        }
+        acc
+    }
+}
+
+// =============================================================================
+// 7. Direct `leanXMSS` Wiring, 1-Shift, & Public-Input Zerocheck (Zero VM Glue!)
+// =============================================================================
+
+/// Exact `O(b)` MLE evaluation of the 1-shift kernel:
+/// `shift_eq_eval(r, r') = sum_{t=0}^{2^b - 2} eq(r, t + 1) * eq(r', t)`!
+pub fn shift_eq_eval(r: &[E256], rp: &[E256]) -> E256 {
+    let b = r.len();
+    debug_assert_eq!(b, rp.len());
+    // `prefix[m] = prod_{i=0}^{m-1} eq(r[i], rp[i])`
+    let mut prefix = vec![E256::ONE; b + 1];
+    for i in 0..b {
+        prefix[i + 1] = prefix[i] * (E256::ONE + r[i] + rp[i]);
+    }
+    // `suffix_carry`: for `k` trailing ones in `t` (flipped to `0` in `t+1`), factor `(1 + r[j]) * rp[j]`
+    let mut total = E256::ZERO;
+    let mut suffix = E256::ONE;
+    for k in 0..b {
+        let bit_pos = b - 1 - k; // position that flips `0 -> 1`
+        let flip = r[bit_pos] * (E256::ONE + rp[bit_pos]);
+        total += prefix[bit_pos] * flip * suffix;
+        suffix *= (E256::ONE + r[bit_pos]) * rp[bit_pos];
+    }
+    total
+}
+
+/// Split-table fast evaluator for `eq(r, idx)` in 1 single `E256` mul per index!
+struct SplitEq {
+    lo_bits: usize,
+    lo_mask: usize,
+    hi: Vec<E256>,
+    lo: Vec<E256>,
+}
+
+impl SplitEq {
+    fn new(r: &[E256]) -> Self {
+        let b = r.len();
+        let hi_bits = b / 2;
+        let lo_bits = b - hi_bits;
+        let hi = eq_table_e256(&r[..hi_bits]);
+        let lo = eq_table_e256(&r[hi_bits..]);
+        Self {
+            lo_bits,
+            lo_mask: (1usize << lo_bits) - 1,
+            hi,
+            lo,
+        }
+    }
+
+    #[inline(always)]
+    fn at(&self, idx: usize) -> E256 {
+        self.hi[idx >> self.lo_bits] * self.lo[idx & self.lo_mask]
+    }
+}
+
+/// Proof of direct `leanXMSS` chain-continuity + Merkle-path wiring zerocheck (zero VM instructions!).
+#[derive(Clone, Debug)]
+pub struct XmssWiringProof {
+    /// `b`-round degree-3 zerocheck over `t in {0, 1}^b` proving:
+    ///   `sel45 * (in4 + prev0) == 0`, `sel45 * (in5 + prev1) == 0`,
+    ///   `sel67 * (in6 + prev0) == 0`, `sel67 * (in7 + prev1) == 0`,
+    ///   `sel45 * (sel45 + 1) == 0`, `sel67 * (sel67 + 1) == 0`.
+    pub wire_sc: Vec<Deg3Msg>,
+    /// The 8 committed slot evaluations at `r_wire_prime`:
+    /// `[in4, in5, in6, in7, prev0, prev1, sel45, sel67]`.
+    pub wire_evals: [E256; 8],
+}
+
+impl XmssWiringProof {
+    pub fn write(&self, w: &mut ByteWriter) {
+        w.write_u32(self.wire_sc.len() as u32);
+        for m in &self.wire_sc {
+            m.write(w);
+        }
+        for &e in &self.wire_evals {
+            w.write_e256(e);
+        }
+    }
+
+    pub fn read(r: &mut ByteReader<'_>, b: usize) -> Result<Self, CodecError> {
+        let len = r.read_u32()? as usize;
+        if len != b {
+            return Err(CodecError::InvalidLength);
+        }
+        let mut wire_sc = Vec::with_capacity(b);
+        for _ in 0..b {
+            wire_sc.push(Deg3Msg::read(r)?);
+        }
+        let mut wire_evals = [E256::ZERO; 8];
+        for e in &mut wire_evals {
+            *e = r.read_e256()?;
+        }
+        Ok(Self {
+            wire_sc,
+            wire_evals,
+        })
+    }
+}
+
+/// Complete per-batch proof (Depth-12 Keccak-f[1600] GKR + Direct XMSS Wiring Zerocheck).
+#[derive(Clone, Debug)]
+pub struct BatchCircuitProof {
+    pub gkr: KeccakGkrProof,
+    pub wiring: XmssWiringProof,
+}
+
+impl BatchCircuitProof {
+    pub fn write(&self, w: &mut ByteWriter) {
+        self.gkr.write(w);
+        self.wiring.write(w);
+    }
+
+    pub fn read(r: &mut ByteReader<'_>, b: usize) -> Result<Self, CodecError> {
+        let gkr = KeccakGkrProof::read(r, b)?;
+        let wiring = XmssWiringProof::read(r, b)?;
+        Ok(Self { gkr, wiring })
+    }
+}
+
+/// Exact verifier-evaluable combined weighted-sum specification on `Q_batch : {0,1}^{b+6} -> K`:
+/// `sum_{u in {0,1}^{b+6}} W(u) * Q_batch(u) == target`!
+/// Combines:
+///  1. Ring-switched Keccak GKR bit-slice claims (`p_mid, p_out, p_end`),
+///  2. 1-shift `prev_out(t) == out(t - 1)` linear identity,
+///  3. Public-key roots, public params, messages, layer-1 root link, & Merkle selector sum `sel45 + sel67 == 1`,
+///  4. The 8 slot evaluations from the wiring zerocheck at `r_wire_prime`.
+#[derive(Clone, Debug)]
+pub struct BatchWeightSpec {
+    pub b: usize,
+    pub num_sigs: usize,
+    // Ring-switching
+    pub rs_map: RingSwitchMap,
+    pub eta: E256,
+    pub p_mid: Vec<E256>,
+    pub p_out: Vec<E256>,
+    pub p_end: Vec<E256>,
+    // Linear batching weights
+    pub w_shift: E256,
+    pub w_pub: E256,
+    pub w_wire: E256,
+    // Shift + public-input challenge point & gamma powers
+    pub r_shift: Vec<E256>,
+    pub gamma_shift: E256,
+    pub r_pub: Vec<E256>,
+    pub gamma_pub: E256,
+    // Wiring terminal point & gamma powers
+    pub r_wire_prime: Vec<E256>,
+    pub gamma_wire_evals: E256,
+    // Combined target `sum_u W(u) * Q_batch(u)`
+    pub target: E256,
+}
+
+/// Slot indices bound by `wire_evals`: `[in4, in5, in6, in7, prev0, prev1, sel45, sel67]`.
+const WIRE_SLOTS: [usize; 8] = [4, 5, 6, 7, SLOT_PREV0, SLOT_PREV1, SLOT_SEL45, SLOT_SEL67];
+
+impl BatchWeightSpec {
+    /// Materialize the full `2^{b+6}` `E256` weight vector `W[u]` in parallel using the `256 KiB`
+    /// `M4RI-8` `RingSwitchLut` (~8 ms at `b = 18`!).
+    pub fn materialize_weight(&self) -> Vec<E256> {
+        let n_perms = 1usize << self.b;
+        let total_len = n_perms * SLOTS_PER_PERM;
+        let rs_lut = self.rs_map.build_lut();
+
+        let eq_mid_p = eq_table_e256(&self.p_mid[..self.b]);
+        let eq_mid_s = eq_table_e256(&self.p_mid[self.b..]);
+        let eq_out_p = eq_table_e256(&self.p_out[..self.b]);
+        let eq_out_s = eq_table_e256(&self.p_out[self.b..]);
+        let eq_end_p = eq_table_e256(&self.p_end[..self.b]);
+        let eq_end_s = eq_table_e256(&self.p_end[self.b..]);
+        let eta = self.eta;
+        let eta2 = eta.square();
+
+        let eq_sh = eq_table_e256(&self.r_shift);
+        let eq_wp = eq_table_e256(&self.r_wire_prime);
+        let g_we = powers_e256(self.gamma_wire_evals, 8);
+        let w_shift = self.w_shift;
+        let w_shift_g = w_shift * self.gamma_shift;
+        let w_wire = self.w_wire;
+
+        // 1. Parallel per-permutation fill for Ring-Switching + 1-Shift + Wire Evals
+        let mut w = vec![E256::ZERO; total_len];
+        w.par_chunks_mut(SLOTS_PER_PERM)
+            .enumerate()
+            .for_each(|(t, row)| {
+                let mp = eq_mid_p[t];
+                let op = eq_out_p[t] * eta;
+                let ep = eq_end_p[t] * eta2;
+                for s in 0..SLOTS_PER_PERM {
+                    let arg = mp * eq_mid_s[s] + op * eq_out_s[s] + ep * eq_end_s[s];
+                    row[s] = rs_lut.apply(arg);
+                }
+                // 1-shift: `eq(r_shift, t) * (prev0 + g*prev1) + eq(r_shift, t+1) * (out0 + g*out1)`
+                let es = eq_sh[t];
+                row[SLOT_PREV0] += w_shift * es;
+                row[SLOT_PREV1] += w_shift_g * es;
+                if t + 1 < n_perms {
+                    let es_next = eq_sh[t + 1];
+                    row[SLOT_OUT0] += w_shift * es_next;
+                    row[SLOT_OUT1] += w_shift_g * es_next;
+                }
+                // 8 wire slot evals at `r_wire_prime`
+                let ew = eq_wp[t] * w_wire;
+                for k in 0..8 {
+                    row[WIRE_SLOTS[k]] += ew * g_we[k];
+                }
+            });
+
+        // 2. Sparse public-input, root, layer-1 link, & Merkle-selector sum terms (`O(num_sigs)`!)
+        let eq_pub = SplitEq::new(&self.r_pub);
+        let gp = powers_e256(self.gamma_pub, 12);
+        let wp = self.w_pub;
+        for s in 0..self.num_sigs {
+            let base_t = s * VERIFY_PERMS_PER_SIG;
+            // End row (`s * 186 + 185`): `out0 + gp[1] * out1 == pk.root[0] + gp[1] * pk.root[1]`
+            let t_end = base_t + (VERIFY_PERMS_PER_SIG - 1);
+            let e_end = wp * eq_pub.at(t_end);
+            w[t_end * SLOTS_PER_PERM + SLOT_OUT0] += e_end * gp[0];
+            w[t_end * SLOTS_PER_PERM + SLOT_OUT1] += e_end * gp[1];
+
+            // Layer-0 msg digest row (`s * 186 + 0`): `in[0..2] == pk.public_param`, `in[6..10] == msg[0..4]`
+            let t_m0 = base_t;
+            let e_m0 = wp * eq_pub.at(t_m0);
+            w[t_m0 * SLOTS_PER_PERM + 0] += e_m0 * gp[2];
+            w[t_m0 * SLOTS_PER_PERM + 1] += e_m0 * gp[3];
+            w[t_m0 * SLOTS_PER_PERM + 6] += e_m0 * gp[4];
+            w[t_m0 * SLOTS_PER_PERM + 7] += e_m0 * gp[5];
+            w[t_m0 * SLOTS_PER_PERM + 8] += e_m0 * gp[6];
+            w[t_m0 * SLOTS_PER_PERM + 9] += e_m0 * gp[7];
+
+            // Layer-1 msg digest row (`s * 186 + 93`): `in[0..2] == pk.public_param` and `in[6..8] == prev[0..2]`
+            let t_m1 = base_t + 93;
+            let e_m1 = wp * eq_pub.at(t_m1);
+            w[t_m1 * SLOTS_PER_PERM + 0] += e_m1 * gp[8];
+            w[t_m1 * SLOTS_PER_PERM + 1] += e_m1 * gp[9];
+            w[t_m1 * SLOTS_PER_PERM + 6] += e_m1 * gp[10];
+            w[t_m1 * SLOTS_PER_PERM + SLOT_PREV0] += e_m1 * gp[10];
+            w[t_m1 * SLOTS_PER_PERM + 7] += e_m1 * gp[11];
+            w[t_m1 * SLOTS_PER_PERM + SLOT_PREV1] += e_m1 * gp[11];
+
+            // Merkle steps (layer 0: `77..93`, layer 1: `170..186`): `sel45 + sel67 == 1`!
+            for off in (77..77 + LAYER_HEIGHT).chain(170..170 + LAYER_HEIGHT) {
+                let tm = base_t + off;
+                let em = wp * eq_pub.at(tm) * gp[11];
+                w[tm * SLOTS_PER_PERM + SLOT_SEL45] += em;
+                w[tm * SLOTS_PER_PERM + SLOT_SEL67] += em;
+            }
+        }
+        w
+    }
+
+    /// Exact fast verifier evaluation of `W_mle(r_acc)` at a single point `r_acc in E256^{b+6}`!
+    /// Takes `< 0.15 ms` even for `1,400` signatures!
+    pub fn eval_at(&self, r_acc: &[E256]) -> E256 {
+        debug_assert_eq!(r_acc.len(), self.b + SLOTS_LOG);
+        let r_perm = &r_acc[..self.b];
+        let r_slot = &r_acc[self.b..];
+        let eq_slot = eq_table_e256(r_slot);
+
+        // 1. Ring-switching MLE weight (`a-ring-switching.tex` §A.5):
+        //    `sum_{k=0}^{63} c_k * (eq(p_mid^{2^k}, r_acc) + eta^{2^k}*eq(p_out^{2^k}, r_acc) + (eta^2)^{2^k}*eq(p_end^{2^k}, r_acc))`
+        let mut p_mid_pow = self.p_mid.clone();
+        let mut p_out_pow = self.p_out.clone();
+        let mut p_end_pow = self.p_end.clone();
+        let mut eta_pow = self.eta;
+        let mut eta2_pow = self.eta.square();
+        let mut val_rs = E256::ZERO;
+        for k in 0..64 {
+            let term = eq_eval_e256(&p_mid_pow, r_acc)
+                + eta_pow * eq_eval_e256(&p_out_pow, r_acc)
+                + eta2_pow * eq_eval_e256(&p_end_pow, r_acc);
+            val_rs += self.rs_map.c[k] * term;
+            for v in &mut p_mid_pow {
+                *v = v.square();
+            }
+            for v in &mut p_out_pow {
+                *v = v.square();
+            }
+            for v in &mut p_end_pow {
+                *v = v.square();
+            }
+            eta_pow = eta_pow.square();
+            eta2_pow = eta2_pow.square();
+        }
+
+        // 2. 1-shift MLE weight (`O(b)` closed form!):
+        let eq_sh_r = eq_eval_e256(&self.r_shift, r_perm);
+        let sh_eq_r = shift_eq_eval(&self.r_shift, r_perm);
+        let val_shift = self.w_shift
+            * (eq_sh_r * (eq_slot[SLOT_PREV0] + self.gamma_shift * eq_slot[SLOT_PREV1])
+                + sh_eq_r * (eq_slot[SLOT_OUT0] + self.gamma_shift * eq_slot[SLOT_OUT1]));
+
+        // 3. 8 wiring eval claims at `r_wire_prime`
+        let eq_wp_r = eq_eval_e256(&self.r_wire_prime, r_perm);
+        let g_we = powers_e256(self.gamma_wire_evals, 8);
+        let slot_wire_sum = (0..8).fold(E256::ZERO, |a, k| a + g_we[k] * eq_slot[WIRE_SLOTS[k]]);
+        let val_wire = self.w_wire * eq_wp_r * slot_wire_sum;
+
+        // 4. Sparse public-input, root, layer-1 link, & Merkle-selector sum terms (`O(num_sigs)` via SplitEq!)
+        let eq_pub = SplitEq::new(&self.r_pub);
+        let eq_r = SplitEq::new(r_perm);
+        let gp = powers_e256(self.gamma_pub, 12);
+
+        let slot_end = gp[0] * eq_slot[SLOT_OUT0] + gp[1] * eq_slot[SLOT_OUT1];
+        let slot_m0 = gp[2] * eq_slot[0]
+            + gp[3] * eq_slot[1]
+            + gp[4] * eq_slot[6]
+            + gp[5] * eq_slot[7]
+            + gp[6] * eq_slot[8]
+            + gp[7] * eq_slot[9];
+        let slot_m1 = gp[8] * eq_slot[0]
+            + gp[9] * eq_slot[1]
+            + gp[10] * (eq_slot[6] + eq_slot[SLOT_PREV0])
+            + gp[11] * (eq_slot[7] + eq_slot[SLOT_PREV1]);
+        let slot_merkle = gp[11] * (eq_slot[SLOT_SEL45] + eq_slot[SLOT_SEL67]);
+
+        let mut sum_end = E256::ZERO;
+        let mut sum_m0 = E256::ZERO;
+        let mut sum_m1 = E256::ZERO;
+        let mut sum_merkle = E256::ZERO;
+        for s in 0..self.num_sigs {
+            let base_t = s * VERIFY_PERMS_PER_SIG;
+            let t_end = base_t + (VERIFY_PERMS_PER_SIG - 1);
+            sum_end += eq_pub.at(t_end) * eq_r.at(t_end);
+            sum_m0 += eq_pub.at(base_t) * eq_r.at(base_t);
+            let t_m1 = base_t + 93;
+            sum_m1 += eq_pub.at(t_m1) * eq_r.at(t_m1);
+            for off in (77..77 + LAYER_HEIGHT).chain(170..170 + LAYER_HEIGHT) {
+                let tm = base_t + off;
+                sum_merkle += eq_pub.at(tm) * eq_r.at(tm);
+            }
+        }
+        let val_pub = self.w_pub
+            * (sum_end * slot_end + sum_m0 * slot_m0 + sum_m1 * slot_m1 + sum_merkle * slot_merkle);
+
+        val_rs + val_shift + val_wire + val_pub
+    }
+}
+
+/// Compute the expected public target `T_pub` from `(pks, msgs)` and `(r_pub, gamma_pub)`.
+fn compute_public_target(
+    pks: &[DirectXmssPublicKey],
+    msgs: &[[u64; 4]],
+    r_pub: &[E256],
+    gamma_pub: E256,
+) -> E256 {
+    let eq_pub = SplitEq::new(r_pub);
+    let gp = powers_e256(gamma_pub, 12);
+    let mut acc = E256::ZERO;
+    for (s, (pk, msg)) in pks.iter().zip(msgs).enumerate() {
+        let base_t = s * VERIFY_PERMS_PER_SIG;
+        let t_end = base_t + (VERIFY_PERMS_PER_SIG - 1);
+        acc += eq_pub.at(t_end) * (gp[0] * K(pk.root[0]) + gp[1] * K(pk.root[1]));
+
+        acc += eq_pub.at(base_t)
+            * (gp[2] * K(pk.public_param[0])
+                + gp[3] * K(pk.public_param[1])
+                + gp[4] * K(msg[0])
+                + gp[5] * K(msg[1])
+                + gp[6] * K(msg[2])
+                + gp[7] * K(msg[3]));
+
+        let t_m1 = base_t + 93;
+        acc += eq_pub.at(t_m1) * (gp[8] * K(pk.public_param[0]) + gp[9] * K(pk.public_param[1]));
+
+        // Merkle selector sum `sel45 + sel67 == 1` (`K::ONE`)
+        for off in (77..77 + LAYER_HEIGHT).chain(170..170 + LAYER_HEIGHT) {
+            acc += eq_pub.at(base_t + off) * gp[11];
+        }
+    }
+    acc
+}
+
+/// Prove BOTH Depth-12 Standard 24-Round Keccak-f[1600] GKR AND Direct `leanXMSS` Wiring/Public-Input
+/// constraints for one batch, returning `(BatchCircuitProof, BatchWeightSpec)`.
+pub fn prove_batch_circuit(
+    witness_k: &[K],
+    b: usize,
+    pks: &[DirectXmssPublicKey],
+    msgs: &[[u64; 4]],
+    tr: &mut Transcript,
+) -> (BatchCircuitProof, BatchWeightSpec) {
+    let n_perms = 1usize << b;
+    assert_eq!(witness_k.len(), n_perms * SLOTS_PER_PERM);
+    assert_eq!(pks.len(), msgs.len());
+
+    // 1. Depth-12 Keccak-f[1600] GKR
+    let (gkr_proof, gkr_claims) = prove_keccak_gkr(witness_k, b, tr);
+
+    // 2. Direct XMSS Chain & Merkle Wiring Degree-3 Zerocheck over `t in {0, 1}^b`
+    let r_wire: Vec<E256> = (0..b).map(|_| tr.challenge_e256()).collect();
+    let gamma_w = tr.challenge_e256();
+    let gw = powers_e256(gamma_w, 6);
+
+    let mut eq_w = eq_table_e256(&r_wire);
+    // Extract the 8 slot columns of length `n_perms` (starts in base field `K`, then folds to `E256`)
+    let mut cols: [Vec<E256>; 8] = core::array::from_fn(|k| {
+        let slot = WIRE_SLOTS[k];
+        (0..n_perms)
+            .into_par_iter()
+            .map(|t| E256::from(witness_k[t * SLOTS_PER_PERM + slot]))
+            .collect()
+    });
+
+    let eval_c = |v: [E256; 8]| -> E256 {
+        let [in4, in5, in6, in7, prev0, prev1, s45, s67] = v;
+        gw[0] * s45 * (in4 + prev0)
+            + gw[1] * s45 * (in5 + prev1)
+            + gw[2] * s67 * (in6 + prev0)
+            + gw[3] * s67 * (in7 + prev1)
+            + gw[4] * s45 * (s45 + E256::ONE)
+            + gw[5] * s67 * (s67 + E256::ONE)
+    };
+
+    let x_k = K::X;
+    let mut wire_sc = Vec::with_capacity(b);
+    let mut r_wire_prime = Vec::with_capacity(b);
+    let mut running = E256::ZERO;
+    let mut half = n_perms / 2;
+
+    for _ in 0..b {
+        let (g0, gx, gx1) = if half >= 1024 {
+            (0..half)
+                .into_par_iter()
+                .fold(
+                    || (E256::ZERO, E256::ZERO, E256::ZERO),
+                    |(a0, ax, ax1), i| {
+                        let (e0, e1) = (eq_w[i], eq_w[i + half]);
+                        let de = e0 + e1;
+                        let ex = e0 + de * x_k;
+                        let ex1 = ex + de;
+
+                        let mut v0 = [E256::ZERO; 8];
+                        let mut vx = [E256::ZERO; 8];
+                        let mut vx1 = [E256::ZERO; 8];
+                        for k in 0..8 {
+                            let c0 = cols[k][i];
+                            let dc = c0 + cols[k][i + half];
+                            v0[k] = c0;
+                            vx[k] = c0 + dc * x_k;
+                            vx1[k] = vx[k] + dc;
+                        }
+                        (
+                            a0 + e0 * eval_c(v0),
+                            ax + ex * eval_c(vx),
+                            ax1 + ex1 * eval_c(vx1),
+                        )
+                    },
+                )
+                .reduce(
+                    || (E256::ZERO, E256::ZERO, E256::ZERO),
+                    |u, v| (u.0 + v.0, u.1 + v.1, u.2 + v.2),
+                )
+        } else {
+            let (mut a0, mut ax, mut ax1) = (E256::ZERO, E256::ZERO, E256::ZERO);
+            for i in 0..half {
+                let (e0, e1) = (eq_w[i], eq_w[i + half]);
+                let de = e0 + e1;
+                let ex = e0 + de * x_k;
+                let ex1 = ex + de;
+
+                let mut v0 = [E256::ZERO; 8];
+                let mut vx = [E256::ZERO; 8];
+                let mut vx1 = [E256::ZERO; 8];
+                for k in 0..8 {
+                    let c0 = cols[k][i];
+                    let dc = c0 + cols[k][i + half];
+                    v0[k] = c0;
+                    vx[k] = c0 + dc * x_k;
+                    vx1[k] = vx[k] + dc;
+                }
+                a0 += e0 * eval_c(v0);
+                ax += ex * eval_c(vx);
+                ax1 += ex1 * eval_c(vx1);
+            }
+            (a0, ax, ax1)
+        };
+
+        let msg = Deg3Msg { g0, gx, gx1 };
+        tr.absorb_e256(msg.g0);
+        tr.absorb_e256(msg.gx);
+        tr.absorb_e256(msg.gx1);
+        wire_sc.push(msg);
+
+        let chal = tr.challenge_e256();
+        running = msg.eval(running, chal);
+        r_wire_prime.push(chal);
+
+        let next_eq: Vec<E256> = (0..half)
+            .map(|i| eq_w[i] + (eq_w[i] + eq_w[i + half]) * chal)
+            .collect();
+        eq_w = next_eq;
+        for col in &mut cols {
+            let next_c: Vec<E256> = if half >= 4096 {
+                (0..half)
+                    .into_par_iter()
+                    .map(|i| col[i] + (col[i] + col[i + half]) * chal)
+                    .collect()
+            } else {
+                (0..half)
+                    .map(|i| col[i] + (col[i] + col[i + half]) * chal)
+                    .collect()
+            };
+            *col = next_c;
+        }
+        half /= 2;
+    }
+
+    let wire_evals: [E256; 8] = core::array::from_fn(|k| cols[k][0]);
+    debug_assert_eq!(eq_w[0] * eval_c(wire_evals), running, "wire zerocheck terminal mismatch");
+    for &e in &wire_evals {
+        tr.absorb_e256(e);
+    }
+
+    // 3. Draw Ring-Switching map + shift/public/wire batching challenges!
+    let rs_map = RingSwitchMap::sample(tr);
+    let eta = tr.challenge_e256();
+    let eta2 = eta.square();
+    let w_shift = tr.challenge_e256();
+    let w_pub = tr.challenge_e256();
+    let w_wire = tr.challenge_e256();
+    let r_shift: Vec<E256> = (0..b).map(|_| tr.challenge_e256()).collect();
+    let gamma_shift = tr.challenge_e256();
+    let r_pub: Vec<E256> = (0..b).map(|_| tr.challenge_e256()).collect();
+    let gamma_pub = tr.challenge_e256();
+    let gamma_wire_evals = tr.challenge_e256();
+
+    let combined_slices: [E256; 64] = core::array::from_fn(|z| {
+        gkr_claims.s_mid[z] + eta * gkr_claims.s_out[z] + eta2 * gkr_claims.s_end[z]
+    });
+    let t_rs = rs_map.target_from_slices(&combined_slices);
+    let t_pub = compute_public_target(pks, msgs, &r_pub, gamma_pub);
+    let g_we = powers_e256(gamma_wire_evals, 8);
+    let t_wire = (0..8).fold(E256::ZERO, |a, k| a + g_we[k] * wire_evals[k]);
+    let target = t_rs + w_pub * t_pub + w_wire * t_wire; // `t_shift == 0`!
+
+    let proof = BatchCircuitProof {
+        gkr: gkr_proof,
+        wiring: XmssWiringProof {
+            wire_sc,
+            wire_evals,
+        },
+    };
+    let spec = BatchWeightSpec {
+        b,
+        num_sigs: pks.len(),
+        rs_map,
+        eta,
+        p_mid: gkr_claims.p_mid,
+        p_out: gkr_claims.p_out,
+        p_end: gkr_claims.p_end,
+        w_shift,
+        w_pub,
+        w_wire,
+        r_shift,
+        gamma_shift,
+        r_pub,
+        gamma_pub,
+        r_wire_prime,
+        gamma_wire_evals,
+        target,
+    };
+    (proof, spec)
+}
+
+/// Standalone verifier for ONE batch's Depth-12 Keccak-f[1600] GKR + Direct XMSS Wiring Zerocheck!
+/// Returns the verified `BatchWeightSpec` (to be folded across all `M=8` batches inside WARP!).
+pub fn verify_batch_circuit(
+    proof: &BatchCircuitProof,
+    b: usize,
+    pks: &[DirectXmssPublicKey],
+    msgs: &[[u64; 4]],
+    tr: &mut Transcript,
+) -> Result<BatchWeightSpec, &'static str> {
+    if pks.len() != msgs.len() || proof.wiring.wire_sc.len() != b {
+        return Err("batch circuit shape mismatch");
+    }
+    let gkr_claims = verify_keccak_gkr(&proof.gkr, b, tr)?;
+
+    // Verify Direct XMSS Wiring Zerocheck
+    let r_wire: Vec<E256> = (0..b).map(|_| tr.challenge_e256()).collect();
+    let gamma_w = tr.challenge_e256();
+    let gw = powers_e256(gamma_w, 6);
+
+    let mut running = E256::ZERO;
+    let mut r_wire_prime = Vec::with_capacity(b);
+    for msg in &proof.wiring.wire_sc {
+        tr.absorb_e256(msg.g0);
+        tr.absorb_e256(msg.gx);
+        tr.absorb_e256(msg.gx1);
+        let chal = tr.challenge_e256();
+        running = msg.eval(running, chal);
+        r_wire_prime.push(chal);
+    }
+    let [in4, in5, in6, in7, prev0, prev1, s45, s67] = proof.wiring.wire_evals;
+    let c_val = gw[0] * s45 * (in4 + prev0)
+        + gw[1] * s45 * (in5 + prev1)
+        + gw[2] * s67 * (in6 + prev0)
+        + gw[3] * s67 * (in7 + prev1)
+        + gw[4] * s45 * (s45 + E256::ONE)
+        + gw[5] * s67 * (s67 + E256::ONE);
+    if eq_eval_e256(&r_wire, &r_wire_prime) * c_val != running {
+        return Err("XMSS wiring zerocheck terminal mismatch");
+    }
+    for &e in &proof.wiring.wire_evals {
+        tr.absorb_e256(e);
+    }
+
+    // Reconstruct Ring-Switching + Shift + Public + Wire combined weighted-sum target!
+    let rs_map = RingSwitchMap::sample(tr);
+    let eta = tr.challenge_e256();
+    let eta2 = eta.square();
+    let w_shift = tr.challenge_e256();
+    let w_pub = tr.challenge_e256();
+    let w_wire = tr.challenge_e256();
+    let r_shift: Vec<E256> = (0..b).map(|_| tr.challenge_e256()).collect();
+    let gamma_shift = tr.challenge_e256();
+    let r_pub: Vec<E256> = (0..b).map(|_| tr.challenge_e256()).collect();
+    let gamma_pub = tr.challenge_e256();
+    let gamma_wire_evals = tr.challenge_e256();
+
+    let combined_slices: [E256; 64] = core::array::from_fn(|z| {
+        gkr_claims.s_mid[z] + eta * gkr_claims.s_out[z] + eta2 * gkr_claims.s_end[z]
+    });
+    let t_rs = rs_map.target_from_slices(&combined_slices);
+    let t_pub = compute_public_target(pks, msgs, &r_pub, gamma_pub);
+    let g_we = powers_e256(gamma_wire_evals, 8);
+    let t_wire = (0..8).fold(E256::ZERO, |a, k| a + g_we[k] * proof.wiring.wire_evals[k]);
+    let target = t_rs + w_pub * t_pub + w_wire * t_wire;
+
+    Ok(BatchWeightSpec {
+        b,
+        num_sigs: pks.len(),
+        rs_map,
+        eta,
+        p_mid: gkr_claims.p_mid,
+        p_out: gkr_claims.p_out,
+        p_end: gkr_claims.p_end,
+        w_shift,
+        w_pub,
+        w_wire,
+        r_shift,
+        gamma_shift,
+        r_pub,
+        gamma_pub,
+        r_wire_prime,
+        gamma_wire_evals,
+        target,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::field::E128;
+    use crate::warp::mle_eval_e256;
+    use crate::xmss_direct::{build_direct_xmss_batch, generate_valid_lean_xmss_sig};
+
+    fn rand_e256(s: &mut u64) -> E256 {
+        let mut next = || {
+            *s ^= *s << 13;
+            *s ^= *s >> 7;
+            *s ^= *s << 17;
+            *s
+        };
+        E256::new(E128::new(next(), next()), E128::new(next(), next()))
+    }
+
+    #[test]
+    fn rmfe_16_bit_product_identity_is_exact() {
+        let rmfe = rmfe_tables();
+        let mut s = 0x1234_5678_9abc_def1u64;
+        for case in 0..2000u64 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            let (u, v) = if case == 0 {
+                (0xffffu16, 0xffffu16)
+            } else if case <= 16 {
+                (1u16 << (case - 1), 0xffffu16)
+            } else {
+                (s as u16, (s >> 16) as u16)
+            };
+            let pu = rmfe_emb(u);
+            let pv = rmfe_emb(v);
+            let prod = clmul(pu as u64, pv as u64) as u64;
+            let mut got = 0u16;
+            for bit in 0..16 {
+                if ((prod & rmfe.proj_masks[bit]).count_ones() & 1) == 1 {
+                    got |= 1u16 << bit;
+                }
+            }
+            assert_eq!(got, u & v, "RMFE failed for u={u:#x}, v={v:#x}");
+        }
+    }
+
+    #[test]
+    fn keccak_linear_transpose_is_exact_adjoint() {
+        let mut s = 0xcafe_babe_dead_beefu64;
+        for _ in 0..20 {
+            let state: [u64; 25] = core::array::from_fn(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                s
+            });
+            let lin = keccak_linear_layer_u64(&state);
+            let lam: [E256; 1600] = core::array::from_fn(|_| rand_e256(&mut s));
+            let lam_t = keccak_linear_transpose_e256(&lam);
+
+            let mut lhs = E256::ZERO;
+            let mut rhs = E256::ZERO;
+            for lane in 0..25 {
+                for z in 0..64 {
+                    let idx = (lane << 6) | z;
+                    if (lin[lane] >> z) & 1 == 1 {
+                        lhs += lam[idx];
+                    }
+                    if (state[lane] >> z) & 1 == 1 {
+                        rhs += lam_t[idx];
+                    }
+                }
+            }
+            assert_eq!(lhs, rhs, "K_lin^T adjoint identity failed!");
+        }
+    }
+
+    #[test]
+    fn shift_eq_and_ring_switching_exactness() {
+        let mut s = 0xfeed_face_0123_4567u64;
+        // 1. Shift-eq identity on `b = 6`
+        let b = 6;
+        let r: Vec<E256> = (0..b).map(|_| rand_e256(&mut s)).collect();
+        let rp: Vec<E256> = (0..b).map(|_| rand_e256(&mut s)).collect();
+        let eq_r = eq_table_e256(&r);
+        let eq_rp = eq_table_e256(&rp);
+        let direct = (0..(1 << b) - 1).fold(E256::ZERO, |a, t| a + eq_r[t + 1] * eq_rp[t]);
+        assert_eq!(shift_eq_eval(&r, &rp), direct);
+
+        // 2. Ring-switching over `K -> E256` + M4RI-8 LUT exactness
+        let mu = 8;
+        let q: Vec<K> = (0..1 << mu)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                K(s)
+            })
+            .collect();
+        let p: Vec<E256> = (0..mu).map(|_| rand_e256(&mut s)).collect();
+        let r_prime: Vec<E256> = (0..mu).map(|_| rand_e256(&mut s)).collect();
+        let slices = eval_64_bit_slices(&q, &p);
+
+        let mut tr = Transcript::new(b"test-rs");
+        let rs_map = RingSwitchMap::sample(&mut tr);
+        let rs_lut = rs_map.build_lut();
+
+        let eq_p = eq_table_e256(&p);
+        let w_vec: Vec<E256> = eq_p.iter().map(|&e| rs_lut.apply(e)).collect();
+        let lhs = w_vec
+            .iter()
+            .zip(&q)
+            .fold(E256::ZERO, |a, (&wi, &qi)| a + wi * qi);
+        let rhs = rs_map.target_from_slices(&slices);
+        assert_eq!(lhs, rhs, "Ring-switching target identity failed!");
+        assert_eq!(
+            mle_eval_e256(&w_vec, &r_prime),
+            rs_map.eval_weight_at(&p, &r_prime),
+            "Ring-switching MLE weight evaluation failed!"
+        );
+    }
+
+    #[test]
+    fn batch_keccak_gkr_and_xmss_wiring_completeness_and_tamper_rejection() {
+        // Generate 2 real valid 2-layer leanXMSS signatures (`2 * 186 = 372` -> `padded_perms = 512`, `b = 9`)
+        let triples: Vec<_> = (0..2u64)
+            .into_par_iter()
+            .map(|i| generate_valid_lean_xmss_sig(5000 + i))
+            .collect();
+        let (mut pks, mut msgs, mut sigs) = (Vec::new(), Vec::new(), Vec::new());
+        for (pk, msg, sig) in triples {
+            pks.push(pk);
+            msgs.push(msg);
+            sigs.push(sig);
+        }
+        let trace = build_direct_xmss_batch(&pks, &msgs, &sigs).unwrap();
+        let (witness_k, b) = build_batch_witness_k(&trace);
+        assert_eq!(b, 9);
+
+        let mut tr_p = Transcript::new(b"test-batch-circuit");
+        let (proof, spec_p) = prove_batch_circuit(&witness_k, b, &pks, &msgs, &mut tr_p);
+
+        // Verify proof & exact weighted-sum identity on `witness_k`!
+        let mut tr_v = Transcript::new(b"test-batch-circuit");
+        let spec_v = verify_batch_circuit(&proof, b, &pks, &msgs, &mut tr_v).expect("valid batch");
+        assert_eq!(spec_p.target, spec_v.target);
+
+        // Check `sum_u W(u) * witness_k[u] == target` AND `mle_eval(W, r_rand) == spec.eval_at(r_rand)`!
+        let w_full = spec_p.materialize_weight();
+        let inner = w_full
+            .iter()
+            .zip(&witness_k)
+            .fold(E256::ZERO, |a, (&wu, &qu)| a + wu * qu);
+        assert_eq!(inner, spec_p.target, "BatchWeightSpec inner product mismatch!");
+
+        let mut s = 0xabcd_ef01_2345_6789u64;
+        let r_rand: Vec<E256> = (0..b + SLOTS_LOG).map(|_| rand_e256(&mut s)).collect();
+        assert_eq!(
+            mle_eval_e256(&w_full, &r_rand),
+            spec_v.eval_at(&r_rand),
+            "BatchWeightSpec verifier eval_at mismatch!"
+        );
+
+        // Tamper 1: corrupt GKR round poly `g_poly` -> MUST fail!
+        let mut bad1 = proof.clone();
+        bad1.gkr.layers[5].g_poly[13] += E256::ONE;
+        let mut tr1 = Transcript::new(b"test-batch-circuit");
+        assert!(verify_batch_circuit(&bad1, b, &pks, &msgs, &mut tr1).is_err());
+
+        // Tamper 2: corrupt GKR sumcheck message -> MUST fail!
+        let mut bad2 = proof.clone();
+        bad2.gkr.layers[0].sumcheck_msgs[3].gx += E256::ONE;
+        let mut tr2 = Transcript::new(b"test-batch-circuit");
+        assert!(verify_batch_circuit(&bad2, b, &pks, &msgs, &mut tr2).is_err());
+
+        // Tamper 3: corrupt XMSS wiring zerocheck -> MUST fail!
+        let mut bad3 = proof.clone();
+        bad3.wiring.wire_sc[2].g0 += E256::ONE;
+        let mut tr3 = Transcript::new(b"test-batch-circuit");
+        assert!(verify_batch_circuit(&bad3, b, &pks, &msgs, &mut tr3).is_err());
+
+        // Tamper 4: corrupt a public key root -> `spec_v.target != inner`!
+        let mut bad_pks = pks.clone();
+        bad_pks[1].root[0] ^= 1;
+        let mut tr4 = Transcript::new(b"test-batch-circuit");
+        let spec_bad = verify_batch_circuit(&proof, b, &bad_pks, &msgs, &mut tr4).unwrap();
+        assert_ne!(spec_bad.target, inner, "corrupted pk root must invalidate target!");
+    }
+}
