@@ -1,7 +1,10 @@
-//! Keccak-f[1600], Keccak-384 (48-byte digest, 104-byte rate, 128-bit BHT QROM collision),
-//! and a domain-separated Duplex Sponge Transcript for E256 challenges + PoW grinding.
+//! Standard 24-round Keccak-f[1600] (scalar + 8-way AVX-512 SIMD), Keccak-384
+//! (48-byte digest, 104-byte rate, 128-bit BHT QROM collision), and a domain-separated
+//! Duplex Sponge Transcript for E256 challenges + multi-threaded AVX-512 PoW grinding.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use rayon::prelude::*;
 
 use crate::field::E256;
 
@@ -12,7 +15,6 @@ pub const DIGEST_BYTES: usize = 48;
 
 pub type Digest384 = [u8; DIGEST_BYTES];
 
-/// Global permutation counter (for exact benchmark instrumentation).
 static PERM_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
@@ -25,7 +27,12 @@ pub fn keccak_count() -> u64 {
     PERM_COUNTER.load(Ordering::Relaxed)
 }
 
-const RC: [u64; 24] = [
+#[inline]
+pub fn add_keccak_count(n: u64) {
+    PERM_COUNTER.fetch_add(n, Ordering::Relaxed);
+}
+
+pub const RC: [u64; 24] = [
     0x0000_0000_0000_0001, 0x0000_0000_0000_8082, 0x8000_0000_0000_808a, 0x8000_0000_8000_8000,
     0x0000_0000_0000_808b, 0x0000_0000_8000_0001, 0x8000_0000_8000_8081, 0x8000_0000_0000_8009,
     0x0000_0000_0000_008a, 0x0000_0000_0000_0088, 0x0000_0000_8000_8009, 0x0000_0000_8000_000a,
@@ -34,15 +41,16 @@ const RC: [u64; 24] = [
     0x8000_0000_8000_8081, 0x8000_0000_0000_8080, 0x0000_0000_8000_0001, 0x8000_0000_8000_8008,
 ];
 
-#[inline]
-pub fn add_keccak_count(n: u64) {
-    PERM_COUNTER.fetch_add(n, Ordering::Relaxed);
-}
-
-/// Raw uncounted Keccak-f[1600] 24-round permutation (zero atomic contention inside parallel loops).
+/// Raw uncounted standard 24-round Keccak-f[1600] permutation.
 #[inline]
 pub fn keccak_f1600_raw(s: &mut [u64; 25]) {
-    for &rc in &RC {
+    keccak_f1600_rounds_raw(s, 0, 24);
+}
+
+/// Run rounds `start..end` of standard 24-round Keccak-f[1600] (used for `depth=12` GKR mid-state!).
+#[inline]
+pub fn keccak_f1600_rounds_raw(s: &mut [u64; 25], start: usize, end: usize) {
+    for &rc in &RC[start..end] {
         // Theta
         let c0 = s[0] ^ s[5] ^ s[10] ^ s[15] ^ s[20];
         let c1 = s[1] ^ s[6] ^ s[11] ^ s[16] ^ s[21];
@@ -105,11 +113,279 @@ pub fn keccak_f1600_raw(s: &mut [u64; 25]) {
     }
 }
 
-/// Standard counted Keccak-f[1600] 24-round permutation.
+/// Standard counted 24-round Keccak-f[1600] permutation.
 #[inline]
 pub fn keccak_f1600(s: &mut [u64; 25]) {
     PERM_COUNTER.fetch_add(1, Ordering::Relaxed);
     keccak_f1600_raw(s);
+}
+
+/// 8-way AVX-512 batched standard 24-round Keccak-f[1600] operating on 25 transposed `__m512i` lanes
+/// (each lane holds 8 independent 64-bit words from 8 parallel permutations).
+/// Uses native AVX-512 `vprolq` (`_mm512_rol_epi64`) and `vpternlogq` (`_mm512_ternarylogic_epi64`)!
+#[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+#[inline]
+pub fn keccak_f1600_x8_transposed(s: &mut [core::arch::x86_64::__m512i; 25]) {
+    use core::arch::x86_64::{
+        _mm512_rol_epi64, _mm512_set1_epi64, _mm512_ternarylogic_epi64, _mm512_xor_si512,
+    };
+    unsafe {
+        for &rc in &RC {
+            // Theta: 5-input XOR via two 3-input vpternlogq (imm8 = 0x96 = a ^ b ^ c)
+            let c0 = _mm512_ternarylogic_epi64(
+                _mm512_ternarylogic_epi64(s[0], s[5], s[10], 0x96),
+                s[15],
+                s[20],
+                0x96,
+            );
+            let c1 = _mm512_ternarylogic_epi64(
+                _mm512_ternarylogic_epi64(s[1], s[6], s[11], 0x96),
+                s[16],
+                s[21],
+                0x96,
+            );
+            let c2 = _mm512_ternarylogic_epi64(
+                _mm512_ternarylogic_epi64(s[2], s[7], s[12], 0x96),
+                s[17],
+                s[22],
+                0x96,
+            );
+            let c3 = _mm512_ternarylogic_epi64(
+                _mm512_ternarylogic_epi64(s[3], s[8], s[13], 0x96),
+                s[18],
+                s[23],
+                0x96,
+            );
+            let c4 = _mm512_ternarylogic_epi64(
+                _mm512_ternarylogic_epi64(s[4], s[9], s[14], 0x96),
+                s[19],
+                s[24],
+                0x96,
+            );
+
+            let d0 = _mm512_xor_si512(c4, _mm512_rol_epi64::<1>(c1));
+            let d1 = _mm512_xor_si512(c0, _mm512_rol_epi64::<1>(c2));
+            let d2 = _mm512_xor_si512(c1, _mm512_rol_epi64::<1>(c3));
+            let d3 = _mm512_xor_si512(c2, _mm512_rol_epi64::<1>(c4));
+            let d4 = _mm512_xor_si512(c3, _mm512_rol_epi64::<1>(c0));
+
+            s[0] = _mm512_xor_si512(s[0], d0);
+            s[5] = _mm512_xor_si512(s[5], d0);
+            s[10] = _mm512_xor_si512(s[10], d0);
+            s[15] = _mm512_xor_si512(s[15], d0);
+            s[20] = _mm512_xor_si512(s[20], d0);
+
+            s[1] = _mm512_xor_si512(s[1], d1);
+            s[6] = _mm512_xor_si512(s[6], d1);
+            s[11] = _mm512_xor_si512(s[11], d1);
+            s[16] = _mm512_xor_si512(s[16], d1);
+            s[21] = _mm512_xor_si512(s[21], d1);
+
+            s[2] = _mm512_xor_si512(s[2], d2);
+            s[7] = _mm512_xor_si512(s[7], d2);
+            s[12] = _mm512_xor_si512(s[12], d2);
+            s[17] = _mm512_xor_si512(s[17], d2);
+            s[22] = _mm512_xor_si512(s[22], d2);
+
+            s[3] = _mm512_xor_si512(s[3], d3);
+            s[8] = _mm512_xor_si512(s[8], d3);
+            s[13] = _mm512_xor_si512(s[13], d3);
+            s[18] = _mm512_xor_si512(s[18], d3);
+            s[23] = _mm512_xor_si512(s[23], d3);
+
+            s[4] = _mm512_xor_si512(s[4], d4);
+            s[9] = _mm512_xor_si512(s[9], d4);
+            s[14] = _mm512_xor_si512(s[14], d4);
+            s[19] = _mm512_xor_si512(s[19], d4);
+            s[24] = _mm512_xor_si512(s[24], d4);
+
+            // Rho + Pi
+            let mut b = *s;
+            b[0] = s[0];
+            b[10] = _mm512_rol_epi64::<1>(s[1]);
+            b[20] = _mm512_rol_epi64::<62>(s[2]);
+            b[5] = _mm512_rol_epi64::<28>(s[3]);
+            b[15] = _mm512_rol_epi64::<27>(s[4]);
+            b[16] = _mm512_rol_epi64::<36>(s[5]);
+            b[1] = _mm512_rol_epi64::<44>(s[6]);
+            b[11] = _mm512_rol_epi64::<6>(s[7]);
+            b[21] = _mm512_rol_epi64::<55>(s[8]);
+            b[6] = _mm512_rol_epi64::<20>(s[9]);
+            b[7] = _mm512_rol_epi64::<3>(s[10]);
+            b[17] = _mm512_rol_epi64::<10>(s[11]);
+            b[2] = _mm512_rol_epi64::<43>(s[12]);
+            b[12] = _mm512_rol_epi64::<25>(s[13]);
+            b[22] = _mm512_rol_epi64::<39>(s[14]);
+            b[23] = _mm512_rol_epi64::<41>(s[15]);
+            b[8] = _mm512_rol_epi64::<45>(s[16]);
+            b[18] = _mm512_rol_epi64::<15>(s[17]);
+            b[3] = _mm512_rol_epi64::<21>(s[18]);
+            b[13] = _mm512_rol_epi64::<8>(s[19]);
+            b[14] = _mm512_rol_epi64::<18>(s[20]);
+            b[24] = _mm512_rol_epi64::<2>(s[21]);
+            b[9] = _mm512_rol_epi64::<61>(s[22]);
+            b[19] = _mm512_rol_epi64::<56>(s[23]);
+            b[4] = _mm512_rol_epi64::<14>(s[24]);
+
+            // Chi: a ^ ((!b) & c) = vpternlogq(a, b, c, 0xD2)!
+            for row in 0..5 {
+                let r = row * 5;
+                s[r] = _mm512_ternarylogic_epi64(b[r], b[r + 1], b[r + 2], 0xD2);
+                s[r + 1] = _mm512_ternarylogic_epi64(b[r + 1], b[r + 2], b[r + 3], 0xD2);
+                s[r + 2] = _mm512_ternarylogic_epi64(b[r + 2], b[r + 3], b[r + 4], 0xD2);
+                s[r + 3] = _mm512_ternarylogic_epi64(b[r + 3], b[r + 4], b[r], 0xD2);
+                s[r + 4] = _mm512_ternarylogic_epi64(b[r + 4], b[r], b[r + 1], 0xD2);
+            }
+
+            // Iota
+            s[0] = _mm512_xor_si512(s[0], _mm512_set1_epi64(rc as i64));
+        }
+    }
+}
+
+/// 8-way batched Keccak-384 Merkle internal-node compression (exact 1 AVX-512 Keccak-f[1600]x8!).
+#[inline]
+pub fn compress_384_x8_raw(lefts: &[Digest384; 8], rights: &[Digest384; 8]) -> [Digest384; 8] {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    unsafe {
+        use core::arch::x86_64::{__m512i, _mm512_loadu_si512, _mm512_setzero_si512, _mm512_storeu_si512};
+        let mut blocks = [[0u64; 8]; 13];
+        for lane_idx in 0..8 {
+            let mut blk = [0u8; KECCAK384_RATE];
+            blk[0] = 0x01;
+            blk[1..49].copy_from_slice(&lefts[lane_idx]);
+            blk[49..97].copy_from_slice(&rights[lane_idx]);
+            blk[97] = 0x01;
+            blk[KECCAK384_RATE - 1] |= 0x80;
+            for w in 0..13 {
+                blocks[w][lane_idx] = u64::from_le_bytes(blk[w * 8..(w + 1) * 8].try_into().unwrap());
+            }
+        }
+        let mut s = [_mm512_setzero_si512(); 25];
+        for w in 0..13 {
+            s[w] = _mm512_loadu_si512(blocks[w].as_ptr() as *const __m512i);
+        }
+        keccak_f1600_x8_transposed(&mut s);
+        let mut out_words = [[0u64; 8]; 6];
+        for w in 0..6 {
+            _mm512_storeu_si512(out_words[w].as_mut_ptr() as *mut __m512i, s[w]);
+        }
+        let mut out = [[0u8; DIGEST_BYTES]; 8];
+        for lane_idx in 0..8 {
+            for w in 0..6 {
+                out[lane_idx][w * 8..(w + 1) * 8]
+                    .copy_from_slice(&out_words[w][lane_idx].to_le_bytes());
+            }
+        }
+        out
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
+    {
+        let mut out = [[0u8; DIGEST_BYTES]; 8];
+        for i in 0..8 {
+            out[i] = compress_384_raw(&lefts[i], &rights[i]);
+        }
+        out
+    }
+}
+
+/// 8-way batched Keccak-384 Merkle leaf hashing for 8 fixed-length payloads (`stride` bytes each).
+/// Returns `(digests, total_perms)`.
+#[inline]
+pub fn hash_leaf_384_x8_raw(payloads: &[&[u8]; 8]) -> ([Digest384; 8], u64) {
+    let stride = payloads[0].len();
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    unsafe {
+        use core::arch::x86_64::{
+            __m512i, _mm512_loadu_si512, _mm512_setzero_si512, _mm512_storeu_si512, _mm512_xor_si512,
+        };
+        let mut s = [_mm512_setzero_si512(); 25];
+        let total_len = stride + 1; // 0x00 domain prefix + payload
+        let full_blocks = total_len / KECCAK384_RATE;
+        let mut perms = 0u64;
+
+        let mut bufs = [[0u8; KECCAK384_RATE]; 8];
+        let mut offset = 0usize;
+        let mut first = true;
+
+        for _ in 0..full_blocks {
+            let mut words = [[0u64; 8]; 13];
+            for k in 0..8 {
+                if first {
+                    bufs[k][0] = 0x00;
+                    bufs[k][1..KECCAK384_RATE].copy_from_slice(&payloads[k][0..KECCAK384_RATE - 1]);
+                } else {
+                    bufs[k].copy_from_slice(&payloads[k][offset..offset + KECCAK384_RATE]);
+                }
+                for w in 0..13 {
+                    words[w][k] =
+                        u64::from_le_bytes(bufs[k][w * 8..(w + 1) * 8].try_into().unwrap());
+                }
+            }
+            if first {
+                offset = KECCAK384_RATE - 1;
+                first = false;
+            } else {
+                offset += KECCAK384_RATE;
+            }
+            for w in 0..13 {
+                let v = _mm512_loadu_si512(words[w].as_ptr() as *const __m512i);
+                s[w] = _mm512_xor_si512(s[w], v);
+            }
+            keccak_f1600_x8_transposed(&mut s);
+            perms += 8;
+        }
+
+        // Final padded block
+        let mut words = [[0u64; 8]; 13];
+        for k in 0..8 {
+            bufs[k] = [0u8; KECCAK384_RATE];
+            let rem = stride - offset;
+            let pos = if first {
+                bufs[k][0] = 0x00;
+                bufs[k][1..1 + rem].copy_from_slice(&payloads[k][offset..]);
+                1 + rem
+            } else {
+                bufs[k][..rem].copy_from_slice(&payloads[k][offset..]);
+                rem
+            };
+            bufs[k][pos] ^= 0x01;
+            bufs[k][KECCAK384_RATE - 1] ^= 0x80;
+            for w in 0..13 {
+                words[w][k] = u64::from_le_bytes(bufs[k][w * 8..(w + 1) * 8].try_into().unwrap());
+            }
+        }
+        for w in 0..13 {
+            let v = _mm512_loadu_si512(words[w].as_ptr() as *const __m512i);
+            s[w] = _mm512_xor_si512(s[w], v);
+        }
+        keccak_f1600_x8_transposed(&mut s);
+        perms += 8;
+
+        let mut out_words = [[0u64; 8]; 6];
+        for w in 0..6 {
+            _mm512_storeu_si512(out_words[w].as_mut_ptr() as *mut __m512i, s[w]);
+        }
+        let mut out = [[0u8; DIGEST_BYTES]; 8];
+        for k in 0..8 {
+            for w in 0..6 {
+                out[k][w * 8..(w + 1) * 8].copy_from_slice(&out_words[w][k].to_le_bytes());
+            }
+        }
+        (out, perms)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
+    {
+        let _ = stride;
+        let mut out = [[0u8; DIGEST_BYTES]; 8];
+        let mut perms = 0u64;
+        for i in 0..8 {
+            let (d, p) = hash_leaf_384_raw(payloads[i]);
+            out[i] = d;
+            perms += p;
+        }
+        (out, perms)
+    }
 }
 
 /// Core sponge for Keccak-384 (`domain_byte = 0x01`) or FIPS-202 SHA3-384 (`domain_byte = 0x06`).
@@ -152,15 +428,15 @@ pub fn sha3_384(data: &[u8]) -> Digest384 {
     sponge_384(data, 0x06)
 }
 
-/// Raw uncounted single-permutation 2-to-1 Merkle internal node compression (for contention-free parallel loops).
+/// Raw uncounted single-permutation 2-to-1 Merkle internal node compression.
 #[inline]
 pub fn compress_384_raw(left: &Digest384, right: &Digest384) -> Digest384 {
     let mut state = [0u64; 25];
     let mut block = [0u8; KECCAK384_RATE];
-    block[0] = 0x01; // internal-node domain separator
+    block[0] = 0x01;
     block[1..49].copy_from_slice(left);
     block[49..97].copy_from_slice(right);
-    block[97] = 0x01; // Keccak padding start
+    block[97] = 0x01;
     block[KECCAK384_RATE - 1] |= 0x80;
     for i in 0..13 {
         state[i] = u64::from_le_bytes(block[i * 8..(i + 1) * 8].try_into().unwrap());
@@ -173,8 +449,6 @@ pub fn compress_384_raw(left: &Digest384, right: &Digest384) -> Digest384 {
     out
 }
 
-/// Fast single-permutation 2-to-1 Merkle internal node compression:
-/// hashes `0x01 || left (48B) || right (48B)` = 97 bytes <= 104-byte rate -> EXACTLY 1 permutation!
 #[inline]
 pub fn compress_384(left: &Digest384, right: &Digest384) -> Digest384 {
     add_keccak_count(1);
@@ -186,7 +460,7 @@ pub fn compress_384(left: &Digest384, right: &Digest384) -> Digest384 {
 pub fn hash_leaf_384_raw(payload: &[u8]) -> (Digest384, u64) {
     let mut state = [0u64; 25];
     let mut buf = [0u8; KECCAK384_RATE];
-    buf[0] = 0x00; // leaf domain separator
+    buf[0] = 0x00;
     let mut pos = 1usize;
     let mut offset = 0usize;
     let mut perms = 0u64;
@@ -219,7 +493,6 @@ pub fn hash_leaf_384_raw(payload: &[u8]) -> (Digest384, u64) {
     (out, perms)
 }
 
-/// Domain-separated Merkle leaf hash (`0x00 || payload`).
 #[inline]
 pub fn hash_leaf_384(payload: &[u8]) -> Digest384 {
     let (out, perms) = hash_leaf_384_raw(payload);
@@ -290,13 +563,11 @@ impl Transcript {
         self.absorb_bytes(&v.to_le_bytes());
     }
 
-    /// Squeeze one uniform `E256` challenge (32 bytes = 4 lanes from rate).
     pub fn challenge_e256(&mut self) -> E256 {
         self.permute();
         E256::from_limbs([self.state[0], self.state[1], self.state[2], self.state[3]])
     }
 
-    /// Squeeze `count` uniform query indices in `[0, domain_size)` (power of two).
     pub fn challenge_indices(&mut self, domain_size: usize, count: usize) -> Vec<usize> {
         assert!(domain_size.is_power_of_two());
         let mask = (domain_size - 1) as u64;
@@ -318,7 +589,7 @@ impl Transcript {
     }
 
     /// Find PoW nonce `n` such that absorbing `n` and permuting leaves low `bits` of lane 0 zero.
-    /// Parallelized across available CPU cores for `bits >= 14`.
+    /// Uses 8-way AVX-512 Keccak-f[1600] across all Rayon worker threads!
     pub fn grind(&mut self, bits: u32) -> u64 {
         if bits == 0 {
             return 0;
@@ -330,15 +601,7 @@ impl Transcript {
         }
         let base_state = self.state;
 
-        let n_threads = if bits >= 14 {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-        } else {
-            1
-        };
-
-        if n_threads <= 1 {
+        if bits < 12 {
             let mut nonce = 0u64;
             loop {
                 let mut s = base_state;
@@ -354,38 +617,92 @@ impl Transcript {
             }
         }
 
-        use std::sync::atomic::AtomicBool;
         let found = AtomicBool::new(false);
         let winning_nonce = AtomicU64::new(u64::MAX);
-        let stride = n_threads as u64;
-        std::thread::scope(|sc| {
-            for tid in 0..n_threads {
-                let found_ref = &found;
-                let win_ref = &winning_nonce;
-                sc.spawn(move || {
-                    let mut nonce = tid as u64;
-                    let mut local_iters = 0u64;
-                    loop {
-                        if (local_iters & 0x3ff) == 0 && found_ref.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let mut s = base_state;
-                        s[0] ^= nonce;
-                        s[1] ^= 0x01;
-                        s[12] ^= 0x8000_0000_0000_0000;
-                        keccak_f1600_raw(&mut s);
-                        local_iters += 1;
-                        if (s[0] & mask) == 0 {
-                            win_ref.fetch_min(nonce, Ordering::Relaxed);
-                            found_ref.store(true, Ordering::Relaxed);
-                            break;
-                        }
-                        nonce += stride;
+        let n_workers = rayon::current_num_threads().max(1);
+
+        (0..n_workers).into_par_iter().for_each(|tid| {
+            let mut local_perms = 0u64;
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+            unsafe {
+                use core::arch::x86_64::{
+                    __m512i, _mm512_loadu_si512, _mm512_set1_epi64, _mm512_storeu_si512,
+                    _mm512_xor_si512,
+                };
+                let mut base_vec = [_mm512_set1_epi64(0); 25];
+                for i in 0..25 {
+                    let mut v = base_state[i];
+                    if i == 1 {
+                        v ^= 0x01;
+                    } else if i == 12 {
+                        v ^= 0x8000_0000_0000_0000;
                     }
-                    add_keccak_count(local_iters);
-                });
+                    base_vec[i] = _mm512_set1_epi64(v as i64);
+                }
+                let mut batch = tid as u64;
+                let step = n_workers as u64;
+                let mut iter = 0u32;
+                loop {
+                    if (iter & 0x7f) == 0 && found.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let base_nonce = batch * 8;
+                    let nonces = [
+                        base_nonce,
+                        base_nonce + 1,
+                        base_nonce + 2,
+                        base_nonce + 3,
+                        base_nonce + 4,
+                        base_nonce + 5,
+                        base_nonce + 6,
+                        base_nonce + 7,
+                    ];
+                    let mut s = base_vec;
+                    let nv = _mm512_loadu_si512(nonces.as_ptr() as *const __m512i);
+                    s[0] = _mm512_xor_si512(s[0], nv);
+                    keccak_f1600_x8_transposed(&mut s);
+                    local_perms += 8;
+                    let mut out0 = [0u64; 8];
+                    _mm512_storeu_si512(out0.as_mut_ptr() as *mut __m512i, s[0]);
+                    for k in 0..8 {
+                        if (out0[k] & mask) == 0 {
+                            winning_nonce.fetch_min(nonces[k], Ordering::Relaxed);
+                            found.store(true, Ordering::Relaxed);
+                            add_keccak_count(local_perms);
+                            return;
+                        }
+                    }
+                    batch += step;
+                    iter = iter.wrapping_add(1);
+                }
             }
+            #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
+            {
+                let mut nonce = tid as u64;
+                let step = n_workers as u64;
+                let mut iter = 0u32;
+                loop {
+                    if (iter & 0x3ff) == 0 && found.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let mut s = base_state;
+                    s[0] ^= nonce;
+                    s[1] ^= 0x01;
+                    s[12] ^= 0x8000_0000_0000_0000;
+                    keccak_f1600_raw(&mut s);
+                    local_perms += 1;
+                    if (s[0] & mask) == 0 {
+                        winning_nonce.fetch_min(nonce, Ordering::Relaxed);
+                        found.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    nonce += step;
+                    iter = iter.wrapping_add(1);
+                }
+            }
+            add_keccak_count(local_perms);
         });
+
         let nonce = winning_nonce.load(Ordering::Relaxed);
         let mut s = base_state;
         s[0] ^= nonce;
@@ -397,7 +714,6 @@ impl Transcript {
         nonce
     }
 
-    /// Verify a prover's PoW grinding nonce.
     pub fn verify_grind(&mut self, bits: u32, nonce: u64) -> bool {
         if bits == 0 {
             return nonce == 0;
@@ -428,13 +744,11 @@ mod tests {
 
     #[test]
     fn sha3_384_matches_nist_fips202_vectors() {
-        // Official NIST FIPS-202 SHA3-384("") vector
         let empty_expected = hex_decode(
             "0c63a75b845e4f7d01107d852e4c2485c51a50aaaa94fc61995e71bbee983a2ac3713831264adb47fb6bd1e058d5f004",
         );
         assert_eq!(sha3_384(b"").as_slice(), empty_expected.as_slice());
 
-        // Official NIST FIPS-202 SHA3-384("abc") vector
         let abc_expected = hex_decode(
             "ec01498288516fc926459f58e2c6ad8df9b473cb0fc08c2596da7cf0e49be4b298d88cea927ac7f539f1edf228376d25",
         );
@@ -442,20 +756,51 @@ mod tests {
     }
 
     #[test]
+    fn avx512_x8_keccak_matches_scalar_bit_exact() {
+        let mut lefts = [[0u8; DIGEST_BYTES]; 8];
+        let mut rights = [[0u8; DIGEST_BYTES]; 8];
+        for i in 0..8 {
+            for b in 0..DIGEST_BYTES {
+                lefts[i][b] = ((i * 37 + b * 13) & 0xff) as u8;
+                rights[i][b] = ((i * 53 + b * 29 + 7) & 0xff) as u8;
+            }
+        }
+        let batch_out = compress_384_x8_raw(&lefts, &rights);
+        for i in 0..8 {
+            assert_eq!(batch_out[i], compress_384_raw(&lefts[i], &rights[i]));
+        }
+
+        // Test 8-way leaf hashing on both 512B and 2048B leaves (and small 32B leaves)
+        for &stride in &[32usize, 103, 104, 512, 2048] {
+            let bufs: Vec<Vec<u8>> = (0..8)
+                .map(|i| (0..stride).map(|b| ((i * 19 + b * 7) & 0xff) as u8).collect())
+                .collect();
+            let refs: [&[u8]; 8] = core::array::from_fn(|i| bufs[i].as_slice());
+            let (out_x8, _) = hash_leaf_384_x8_raw(&refs);
+            for i in 0..8 {
+                let (exp, _) = hash_leaf_384_raw(refs[i]);
+                assert_eq!(out_x8[i], exp, "leaf x8 mismatch at stride={stride}, i={i}");
+            }
+        }
+    }
+
+    #[test]
     fn transcript_grind_roundtrip() {
-        let mut p = Transcript::new(b"test-warp");
-        p.absorb_u64(42);
-        let nonce = p.grind(12);
-        let c_p = p.challenge_e256();
+        for bits in [8u32, 14] {
+            let mut p = Transcript::new(b"test-warp");
+            p.absorb_u64(42);
+            let nonce = p.grind(bits);
+            let c_p = p.challenge_e256();
 
-        let mut v = Transcript::new(b"test-warp");
-        v.absorb_u64(42);
-        assert!(v.verify_grind(12, nonce));
-        let c_v = v.challenge_e256();
-        assert_eq!(c_p, c_v);
+            let mut v = Transcript::new(b"test-warp");
+            v.absorb_u64(42);
+            assert!(v.verify_grind(bits, nonce));
+            let c_v = v.challenge_e256();
+            assert_eq!(c_p, c_v);
 
-        let mut v_bad = Transcript::new(b"test-warp");
-        v_bad.absorb_u64(42);
-        assert!(!v_bad.verify_grind(12, nonce ^ 1));
+            let mut v_bad = Transcript::new(b"test-warp");
+            v_bad.absorb_u64(42);
+            assert!(!v_bad.verify_grind(bits, nonce ^ 1));
+        }
     }
 }

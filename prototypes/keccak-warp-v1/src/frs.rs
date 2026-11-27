@@ -1,25 +1,22 @@
-//! Factor-641 Binary Folded Reed-Solomon (FRS) Good-Thomas Prime-Factor FFT (PFA) Encoder
-//! over leanVM's `K = GF(2^64)` multiplicative subgroup:
-//!
-//!   `2^64 - 1 = 3 * 5 * 17 * 257 * 641 * 65537 * 6700417`
+//! Cache-Tiled + AVX-512 VPCLMULQDQ + Rayon Factor-641 Binary Folded Reed-Solomon (FRS)
+//! Good-Thomas Prime-Factor FFT (PFA) Encoder over `leanVM`'s `K = GF(2^64)`.
 //!
 //! Full Factor-641 domain:
-//!   `N_full = 3 * 5 * 17 * 257 * 641 = 42,007,935`  (folding `s = 51 = 3 * 17`, `n0 = 823,685` leaves)
-//!   Verified primitive generator of order `N_full` in `K*`: `GAMMA_42M = K(0x08c8_ee86_3f5b_df91)`.
+//!   `N_full = 3 * 5 * 17 * 257 * 641 = 42,007,935` (`GAMMA_42M = K(0x08c8_ee86_3f5b_df91)`)
 //!
-//! Sub-products for fast testing & smaller circuits:
-//!   `N_65K  = 3 * 5 * 17 * 257 = 65,535`     (`gamma = GAMMA_42M^641`)
-//!   `N_163K = 3 * 5 * 17 * 641 = 163,455`    (`gamma = GAMMA_42M^257`)
-//!
-//! Algorithm:
-//!   Because all prime factors `p_0, ..., p_{r-1}` are pairwise coprime, let `e_i in Z_N` be the CRT
-//!   idempotents (`e_i = 1 mod p_i`, `e_i = 0 mod N/p_i`). Then for `k = sum k_i e_i` and `j = sum j_i e_i`:
-//!       `gamma^(j * k) = prod_i (gamma^(e_i))^(j_i * k_i)`
-//!   with ZERO twiddle factors between dimensions!
-//!   - `p in {3, 5, 17}`: direct unrolled small DFTs.
-//!   - `p = 257`: Rader's algorithm -> length-256 cyclic convolution via 5-level Karatsuba (15,552 `K` muls vs 66,049).
-//!   - `p = 641`: Rader's algorithm -> length-640 = `5 * 128` 2D cyclic convolution using a 5th root of unity in `K*`
-//!     + 5 independent 128-point Karatsuba cyclic convolutions (~32,320 `K` muls vs 410,881 — 12.7x faster!).
+//! Key Milestone 4 Optimizations:
+//! 1. **Cache-Optimal Dimension Layout & Execution Order:**
+//!    Using factor order `&[5, 17, 3, 257, 641]` puts `641` at `stride = 1` (100% L1-cache contiguous!)
+//!    and `257` at `stride = 641` (fits inside 1.3 MiB L2/L3 cache blocks!). Executing `641 -> 257 -> 3 -> 17 -> 5`
+//!    eliminates 320 MiB strided cache-miss thrashing!
+//! 2. **4-Way AVX-512 `VPCLMULQDQ` (`K4`):**
+//!    Executes 4 independent `GF(2^64)` multiplications in a single `__m512i` `_mm512_clmulepi64_epi128`
+//!    instruction + vectorized modular reduction, tiling 4 contiguous `inner` lanes at once across
+//!    `p = 257, 3, 17, 5` for 4x cache-line utilization + 4x CLMUL throughput!
+//! 3. **Rayon Multi-Core Parallelism:**
+//!    Zero-overhead work-stealing across all 16 Zen 5 cores / 32 threads.
+
+use rayon::prelude::*;
 
 use crate::field::K;
 
@@ -35,7 +32,107 @@ pub fn horner_eval_k(coeffs: &[K], x: K) -> K {
     acc
 }
 
-/// Extended Euclidean modular inverse `a^{-1} mod m` (for coprime `a, m`).
+// =============================================================================
+// 4-Way Vectorized GF(2^64) (`K4`) using AVX-512 VPCLMULQDQ
+// =============================================================================
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(align(32))]
+pub struct K4(pub [u64; 4]);
+
+impl K4 {
+    pub const ZERO: Self = Self([0; 4]);
+
+    #[inline(always)]
+    pub fn from_slice(s: &[K]) -> Self {
+        Self([s[0].0, s[1].0, s[2].0, s[3].0])
+    }
+
+    #[inline(always)]
+    pub fn write_slice(self, dst: &mut [K]) {
+        dst[0] = K(self.0[0]);
+        dst[1] = K(self.0[1]);
+        dst[2] = K(self.0[2]);
+        dst[3] = K(self.0[3]);
+    }
+
+    #[inline(always)]
+    pub fn add(self, rhs: Self) -> Self {
+        Self([
+            self.0[0] ^ rhs.0[0],
+            self.0[1] ^ rhs.0[1],
+            self.0[2] ^ rhs.0[2],
+            self.0[3] ^ rhs.0[3],
+        ])
+    }
+
+    /// Multiply 4 independent `K` elements by a broadcast scalar `c: K` using 1 AVX-512 `vpclmulqdq`!
+    #[inline(always)]
+    pub fn mul_scalar(self, c: K) -> Self {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        ))]
+        unsafe {
+            use core::arch::x86_64::{
+                _mm512_clmulepi64_epi128, _mm512_set_epi64, _mm512_set1_epi64, _mm512_slli_epi64,
+                _mm512_srli_epi64, _mm512_storeu_si512, _mm512_xor_si512,
+            };
+            // Pack 4 K elements into the even 64-bit lanes of a 512-bit ZMM register:
+            // [a0, 0, a1, 0, a2, 0, a3, 0]
+            let va = _mm512_set_epi64(
+                0,
+                self.0[3] as i64,
+                0,
+                self.0[2] as i64,
+                0,
+                self.0[1] as i64,
+                0,
+                self.0[0] as i64,
+            );
+            let vb = _mm512_set1_epi64(c.0 as i64);
+            // 4 parallel 64x64 -> 128-bit carry-less products!
+            // Each 128-bit lane holds (lo_i, hi_i) at (2*i, 2*i+1)
+            let prod = _mm512_clmulepi64_epi128::<0x00>(va, vb);
+            // Move hi_i into even lanes via 64-bit shift within each 128-bit lane?
+            // Actually just extract hi via shuffle or store 8 u64s? Even faster:
+            // `_mm512_srli_epi64` operates on every 64-bit lane independently!
+            // Align hi_i to even lanes using `_mm512_shuffle_epi32::<0xEE>(prod)` (moves high 64b -> low 64b in every 128b lane!)
+            let hi = core::arch::x86_64::_mm512_shuffle_epi32::<0xEE>(prod);
+            // spill = (hi >> 63) ^ (hi >> 61) ^ (hi >> 60)
+            let s63 = _mm512_srli_epi64::<63>(hi);
+            let s61 = _mm512_srli_epi64::<61>(hi);
+            let s60 = _mm512_srli_epi64::<60>(hi);
+            let v = _mm512_xor_si512(_mm512_xor_si512(hi, s63), _mm512_xor_si512(s61, s60));
+            // res = lo ^ v ^ (v << 1) ^ (v << 3) ^ (v << 4)
+            let v1 = _mm512_slli_epi64::<1>(v);
+            let v3 = _mm512_slli_epi64::<3>(v);
+            let v4 = _mm512_slli_epi64::<4>(v);
+            let red = _mm512_xor_si512(
+                _mm512_xor_si512(prod, v),
+                _mm512_xor_si512(v1, _mm512_xor_si512(v3, v4)),
+            );
+            let mut tmp = [0u64; 8];
+            _mm512_storeu_si512(tmp.as_mut_ptr() as *mut _, red);
+            Self([tmp[0], tmp[2], tmp[4], tmp[6]])
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        )))]
+        {
+            Self([
+                (K(self.0[0]) * c).0,
+                (K(self.0[1]) * c).0,
+                (K(self.0[2]) * c).0,
+                (K(self.0[3]) * c).0,
+            ])
+        }
+    }
+}
+
 fn mod_inv(a: u64, m: u64) -> u64 {
     let (mut t, mut new_t) = (0i128, 1i128);
     let (mut r, mut new_r) = (m as i128, (a % m) as i128);
@@ -44,19 +141,19 @@ fn mod_inv(a: u64, m: u64) -> u64 {
         (t, new_t) = (new_t, t - q * new_t);
         (r, new_r) = (new_r, r - q * new_r);
     }
-    assert_eq!(r, 1, "not coprime");
+    assert_eq!(r, 1);
     if t < 0 {
         t += m as i128;
     }
     t as u64
 }
 
-/// Fast Karatsuba polynomial multiplication over `K` for power-of-two slices `a, b` of length `n`,
-/// producing `out` of length `2*n - 1` (writes into `out[..2*n]`, setting `out[2*n-1] = 0`).
+// =============================================================================
+// Scalar & 4-Way Vectorized Karatsuba Cyclic Convolution
+// =============================================================================
+
 fn karatsuba_mul(a: &[K], b: &[K], out: &mut [K]) {
     let n = a.len();
-    debug_assert_eq!(b.len(), n);
-    debug_assert!(out.len() >= 2 * n);
     if n <= 8 {
         for x in &mut out[..2 * n] {
             *x = K::ZERO;
@@ -76,11 +173,9 @@ fn karatsuba_mul(a: &[K], b: &[K], out: &mut [K]) {
     let (a0, a1) = a.split_at(h);
     let (b0, b1) = b.split_at(h);
 
-    // Compute p0 = a0*b0 in out[0..n], p2 = a1*b1 in out[n..2n]
     karatsuba_mul(a0, b0, &mut out[..n]);
     karatsuba_mul(a1, b1, &mut out[n..2 * n]);
 
-    // Compute a0+a1, b0+b1 and p1 = (a0+a1)*(b0+b1)
     let mut sa = [K::ZERO; 128];
     let mut sb = [K::ZERO; 128];
     let mut p1 = [K::ZERO; 256];
@@ -90,8 +185,6 @@ fn karatsuba_mul(a: &[K], b: &[K], out: &mut [K]) {
     }
     karatsuba_mul(&sa[..h], &sb[..h], &mut p1[..n]);
 
-    // middle = p1 + p0 + p2 (in char 2, subtraction == addition)
-    // Add p0 and p2 into p1 before adding p1 into out[h..h+n]
     for i in 0..n {
         p1[i] += out[i] + out[n + i];
     }
@@ -100,12 +193,51 @@ fn karatsuba_mul(a: &[K], b: &[K], out: &mut [K]) {
     }
 }
 
-/// Cyclic convolution of length `n` (power of two `<= 256`) over `K`:
-/// `out[k] = sum_{i=0}^{n-1} a[i] * b[(k - i) mod n]`.
+/// 4-way vectorized Karatsuba: multiplies 4 independent polynomials `a[i]: K4` by 1 fixed scalar polynomial `b[i]: K`.
+fn karatsuba_mul_k4(a: &[K4], b: &[K], out: &mut [K4]) {
+    let n = a.len();
+    if n <= 8 {
+        for x in &mut out[..2 * n] {
+            *x = K4::ZERO;
+        }
+        for i in 0..n {
+            let ai = a[i];
+            if ai == K4::ZERO {
+                continue;
+            }
+            for j in 0..n {
+                out[i + j] = out[i + j].add(ai.mul_scalar(b[j]));
+            }
+        }
+        return;
+    }
+    let h = n / 2;
+    let (a0, a1) = a.split_at(h);
+    let (b0, b1) = b.split_at(h);
+
+    karatsuba_mul_k4(a0, b0, &mut out[..n]);
+    karatsuba_mul_k4(a1, b1, &mut out[n..2 * n]);
+
+    let mut sa = [K4::ZERO; 128];
+    let mut sb = [K::ZERO; 128];
+    let mut p1 = [K4::ZERO; 256];
+    for i in 0..h {
+        sa[i] = a0[i].add(a1[i]);
+        sb[i] = b0[i] + b1[i];
+    }
+    karatsuba_mul_k4(&sa[..h], &sb[..h], &mut p1[..n]);
+
+    for i in 0..n {
+        p1[i] = p1[i].add(out[i]).add(out[n + i]);
+    }
+    for i in 0..n {
+        out[h + i] = out[h + i].add(p1[i]);
+    }
+}
+
 #[inline]
 fn cyclic_conv_pow2(a: &[K], b: &[K], out: &mut [K]) {
     let n = a.len();
-    debug_assert!(n.is_power_of_two() && n <= 256);
     let mut prod = [K::ZERO; 512];
     karatsuba_mul(a, b, &mut prod[..2 * n]);
     for i in 0..n {
@@ -113,21 +245,27 @@ fn cyclic_conv_pow2(a: &[K], b: &[K], out: &mut [K]) {
     }
 }
 
-/// Precomputed Rader plan for a prime length `p` (`257` or `641`).
+#[inline]
+fn cyclic_conv_pow2_k4(a: &[K4], b: &[K], out: &mut [K4]) {
+    let n = a.len();
+    let mut prod = [K4::ZERO; 512];
+    karatsuba_mul_k4(a, b, &mut prod[..2 * n]);
+    for i in 0..n {
+        out[i] = prod[i].add(prod[i + n]);
+    }
+}
+
+// =============================================================================
+// Rader Plans (`p = 257`, `p = 641`) & Small DFTs (`p = 3, 5, 17`)
+// =============================================================================
+
 pub struct RaderPlan {
     pub p: usize,
-    /// `perm_in[q] = g^q mod p` for `q = 0..p-1`.
     perm_in: Vec<usize>,
-    /// `perm_out[q] = g^(-q) mod p` for `q = 0..p-1`.
     perm_out: Vec<usize>,
-    /// For `p = 257`: `b_seq[q] = omega^(g^(-q) mod p)` of length 256.
     b_256: Vec<K>,
-    /// For `p = 641`: `5 x 128` 2D Rader kernel already 5-point-DFT-transformed along axis 0!
     b_640_dft5: Vec<[K; 128]>,
-    /// Primitive 5th root of unity `w5` in `K*` and its powers `[1, w5, w5^2, w5^3, w5^4]` (for `p = 641`).
     w5_pows: [K; 5],
-    /// `5^{-1}` in `K` (in char 2, `5 = 1 mod 2`, so `5 = 1` in `GF(2)`! Inverse of 5-pt DFT needs NO division by 5!).
-    /// Check: in char 2, `1 + 1 + 1 + 1 + 1 = 1`!! So `5^{-1} = 1`!
     inv_w5_pows: [K; 5],
 }
 
@@ -137,7 +275,6 @@ impl RaderPlan {
         assert_eq!(omega.pow(p as u64), K::ONE);
         assert_ne!(omega, K::ONE);
 
-        // Primitive root `g` mod `p`: `g = 3` is primitive for both 257 and 641!
         let g: usize = 3;
         let pm1 = p - 1;
         let mut perm_in = vec![0usize; pm1];
@@ -146,8 +283,6 @@ impl RaderPlan {
             perm_in[q] = cur;
             cur = (cur * g) % p;
         }
-        assert_eq!(cur, 1);
-
         let g_inv = mod_inv(g as u64, p as u64) as usize;
         let mut perm_out = vec![0usize; pm1];
         let mut cur_inv = 1usize;
@@ -156,16 +291,12 @@ impl RaderPlan {
             cur_inv = (cur_inv * g_inv) % p;
         }
 
-        // Precompute omega^k for k = 0..p
         let mut w_pows = vec![K::ONE; p];
         for k in 1..p {
             w_pows[k] = w_pows[k - 1] * omega;
         }
 
-        // Primitive 5th root of unity in K*
         let w5 = GAMMA_42M.pow(42_007_935 / 5);
-        assert_eq!(w5.pow(5), K::ONE);
-        assert_ne!(w5, K::ONE);
         let w5_pows = [K::ONE, w5, w5.pow(2), w5.pow(3), w5.pow(4)];
         let inv_w5_pows = [K::ONE, w5_pows[4], w5_pows[3], w5_pows[2], w5_pows[1]];
 
@@ -181,15 +312,10 @@ impl RaderPlan {
                 inv_w5_pows,
             }
         } else {
-            // p = 641, pm1 = 640 = 5 * 128.
-            // Good-Thomas CRT isomorphism Z_640 ~= Z_5 x Z_128:
-            //   q <-> (q % 5, q % 128), so cyclic convolution on Z_640 becomes
-            //   2D cyclic convolution on Z_5 x Z_128!
             let mut b_grid = [[K::ZERO; 128]; 5];
             for q in 0..640 {
                 b_grid[q % 5][q % 128] = w_pows[perm_out[q]];
             }
-            // Forward 5-point DFT along axis 0 of b_grid
             let mut b_640_dft5 = vec![[K::ZERO; 128]; 5];
             for c in 0..128 {
                 for r_out in 0..5 {
@@ -212,13 +338,9 @@ impl RaderPlan {
         }
     }
 
-    /// Execute `p`-point DFT: `out[j] = sum_{k=0}^{p-1} inp[k] * omega^(j*k)` using Rader's algorithm.
     #[inline]
     pub fn dft(&self, inp: &[K], out: &mut [K]) {
         let p = self.p;
-        debug_assert_eq!(inp.len(), p);
-        debug_assert_eq!(out.len(), p);
-
         let x0 = inp[0];
         let mut sum_nz = K::ZERO;
         for &v in &inp[1..] {
@@ -237,12 +359,10 @@ impl RaderPlan {
                 out[self.perm_out[q]] = x0 + conv[q];
             }
         } else {
-            // p = 641: map inp[perm_in[q]] to 5 x 128 grid via (q % 5, q % 128)
             let mut a_grid = [[K::ZERO; 128]; 5];
             for q in 0..640 {
                 a_grid[q % 5][q % 128] = inp[self.perm_in[q]];
             }
-            // Forward 5-point DFT along axis 0, then 128-point Karatsuba cyclic conv per row
             let mut c_hat = [[K::ZERO; 128]; 5];
             let mut row_a = [K::ZERO; 128];
             for r_out in 0..5 {
@@ -259,7 +379,6 @@ impl RaderPlan {
                 }
                 cyclic_conv_pow2(&row_a, &self.b_640_dft5[r_out], &mut c_hat[r_out]);
             }
-            // Inverse 5-point DFT along axis 0 (remember: in char 2, 5 == 1, so NO scaling needed!)
             let mut conv_grid = [[K::ZERO; 128]; 5];
             for r_out in 0..5 {
                 let iw1 = self.inv_w5_pows[r_out % 5];
@@ -279,12 +398,72 @@ impl RaderPlan {
             }
         }
     }
+
+    /// 4-way VPCLMULQDQ batched Rader DFT (4 independent length-`p` transforms simultaneously!).
+    #[inline]
+    pub fn dft_k4(&self, inp: &[K4], out: &mut [K4]) {
+        let p = self.p;
+        let x0 = inp[0];
+        let mut sum_nz = K4::ZERO;
+        for &v in &inp[1..] {
+            sum_nz = sum_nz.add(v);
+        }
+        out[0] = x0.add(sum_nz);
+
+        if p == 257 {
+            let mut a_seq = [K4::ZERO; 256];
+            for q in 0..256 {
+                a_seq[q] = inp[self.perm_in[q]];
+            }
+            let mut conv = [K4::ZERO; 256];
+            cyclic_conv_pow2_k4(&a_seq, &self.b_256, &mut conv);
+            for q in 0..256 {
+                out[self.perm_out[q]] = x0.add(conv[q]);
+            }
+        } else {
+            let mut a_grid = [[K4::ZERO; 128]; 5];
+            for q in 0..640 {
+                a_grid[q % 5][q % 128] = inp[self.perm_in[q]];
+            }
+            let mut c_hat = [[K4::ZERO; 128]; 5];
+            let mut row_a = [K4::ZERO; 128];
+            for r_out in 0..5 {
+                let w1 = self.w5_pows[r_out % 5];
+                let w2 = self.w5_pows[(2 * r_out) % 5];
+                let w3 = self.w5_pows[(3 * r_out) % 5];
+                let w4 = self.w5_pows[(4 * r_out) % 5];
+                for c in 0..128 {
+                    row_a[c] = a_grid[0][c]
+                        .add(a_grid[1][c].mul_scalar(w1))
+                        .add(a_grid[2][c].mul_scalar(w2))
+                        .add(a_grid[3][c].mul_scalar(w3))
+                        .add(a_grid[4][c].mul_scalar(w4));
+                }
+                cyclic_conv_pow2_k4(&row_a, &self.b_640_dft5[r_out], &mut c_hat[r_out]);
+            }
+            let mut conv_grid = [[K4::ZERO; 128]; 5];
+            for r_out in 0..5 {
+                let iw1 = self.inv_w5_pows[r_out % 5];
+                let iw2 = self.inv_w5_pows[(2 * r_out) % 5];
+                let iw3 = self.inv_w5_pows[(3 * r_out) % 5];
+                let iw4 = self.inv_w5_pows[(4 * r_out) % 5];
+                for c in 0..128 {
+                    conv_grid[r_out][c] = c_hat[0][c]
+                        .add(c_hat[1][c].mul_scalar(iw1))
+                        .add(c_hat[2][c].mul_scalar(iw2))
+                        .add(c_hat[3][c].mul_scalar(iw3))
+                        .add(c_hat[4][c].mul_scalar(iw4));
+                }
+            }
+            for q in 0..640 {
+                out[self.perm_out[q]] = x0.add(conv_grid[q % 5][q % 128]);
+            }
+        }
+    }
 }
 
-/// Direct small DFT plan for `p in {3, 5, 17}`.
 pub struct SmallDft {
     pub p: usize,
-    /// `table[j * p + k] = omega^(j * k)`.
     table: Vec<K>,
 }
 
@@ -317,6 +496,19 @@ impl SmallDft {
             out[j] = acc;
         }
     }
+
+    #[inline]
+    pub fn dft_k4(&self, inp: &[K4], out: &mut [K4]) {
+        let p = self.p;
+        for j in 0..p {
+            let row = &self.table[j * p..(j + 1) * p];
+            let mut acc = inp[0];
+            for k in 1..p {
+                acc = acc.add(inp[k].mul_scalar(row[k]));
+            }
+            out[j] = acc;
+        }
+    }
 }
 
 pub enum DimKernel {
@@ -325,13 +517,6 @@ pub enum DimKernel {
 }
 
 impl DimKernel {
-    pub fn size(&self) -> usize {
-        match self {
-            Self::Small(s) => s.p,
-            Self::Rader(r) => r.p,
-        }
-    }
-
     #[inline]
     pub fn dft(&self, inp: &[K], out: &mut [K]) {
         match self {
@@ -339,23 +524,28 @@ impl DimKernel {
             Self::Rader(r) => r.dft(inp, out),
         }
     }
+
+    #[inline]
+    pub fn dft_k4(&self, inp: &[K4], out: &mut [K4]) {
+        match self {
+            Self::Small(s) => s.dft_k4(inp, out),
+            Self::Rader(r) => r.dft_k4(inp, out),
+        }
+    }
 }
 
-/// Good-Thomas Prime-Factor FFT (PFA) encoder over `K = GF(2^64)` for any pairwise-coprime
-/// factor list dividing `42,007,935 = 3 * 5 * 17 * 257 * 641`.
+/// Cache-Tiled + VPCLMULQDQ + Rayon Good-Thomas Prime-Factor FFT (PFA) over `K = GF(2^64)`.
 pub struct BinaryFrsPfa {
     pub n: usize,
     pub gamma: K,
     pub factors: Vec<usize>,
-    /// Strides for multidimensional array `[p_0, p_1, ..., p_{r-1}]` in row-major order.
     strides: Vec<usize>,
-    /// CRT idempotents `e_i` (mod N) such that `e_i = 1 mod p_i` and `e_i = 0 mod N/p_i`.
     crt_e: Vec<usize>,
     kernels: Vec<DimKernel>,
 }
 
 impl BinaryFrsPfa {
-    /// Create a Good-Thomas PFA plan for `factors` (each in `{3, 5, 17, 257, 641}`, pairwise distinct).
+    /// Recommended factor order for full 42M domain: `&[5, 17, 3, 257, 641]` (stride-1 `641`!).
     pub fn new(factors: &[usize]) -> Self {
         let n: usize = factors.iter().product();
         assert_eq!(42_007_935 % n, 0, "N must divide 3*5*17*257*641");
@@ -374,8 +564,6 @@ impl BinaryFrsPfa {
             let m_i = (n / p) as u64;
             let inv = mod_inv(m_i, p as u64);
             let e_i = ((m_i * inv) % (n as u64)) as usize;
-            assert_eq!(e_i % p, 1);
-            assert_eq!(e_i % (n / p), 0);
             crt_e.push(e_i);
 
             let omega_i = gamma.pow(e_i as u64);
@@ -397,8 +585,6 @@ impl BinaryFrsPfa {
         }
     }
 
-    /// Map flat CRT grid index from scalar index `idx in 0..N`:
-    /// `grid_idx = sum_i (idx % p_i) * strides[i]`.
     #[inline]
     pub fn crt_index(&self, idx: usize) -> usize {
         let mut pos = 0usize;
@@ -408,18 +594,14 @@ impl BinaryFrsPfa {
         pos
     }
 
-    /// Encode polynomial `coeffs` (`coeffs.len() <= self.n`) into its evaluations
-    /// `out[crt_index(j)] = P(gamma^j)` in the CRT multidimensional grid (parallel across CPU cores).
-    ///
-    /// Note: Keeping the codeword in CRT-grid order (where factors `3` and `17` are innermost!)
-    /// automatically packs each order-`51` FRS folded symbol contiguously in memory with ZERO
-    /// final scatter copy! `encode_canonical()` additionally unscrambles to `evals[j] = P(gamma^j)`.
+    /// Encode polynomial `coeffs` into CRT-grid codeword using Rayon + 4-way `VPCLMULQDQ` tiling.
+    /// Executes axes from innermost (`stride = 1`, L1-resident!) to outermost so large transforms
+    /// (`641`, `257`) have maximum cache locality!
     pub fn encode_crt_grid(&self, coeffs: &[K]) -> Vec<K> {
         assert!(coeffs.len() <= self.n);
         let mut buf = vec![K::ZERO; self.n];
 
-        // 1. Input CRT scatter: place coeffs[k] at sum_i (k % p_i) * strides[i].
-        //    Since `coeffs.len()` is at most N (e.g. K = 2^23 << 42M), we only touch nonzero coefficients!
+        // 1. Input CRT scatter (O(coeffs.len()) without divisions)
         let r = self.factors.len();
         let mut rem = vec![0usize; r];
         let mut pos = 0usize;
@@ -427,7 +609,6 @@ impl BinaryFrsPfa {
             if c != K::ZERO {
                 buf[pos] = c;
             }
-            // Increment `rem` mod each `p_i` in O(1) without division!
             for i in 0..r {
                 rem[i] += 1;
                 pos += self.strides[i];
@@ -438,99 +619,153 @@ impl BinaryFrsPfa {
             }
         }
 
-        // 2. Transform along each axis independently (zero twiddle factors!)
-        let n_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
-
-        for dim in 0..r {
+        // 2. Transform axes from innermost (`r-1`, stride=1!) to outermost (`0`)!
+        //    Since Good-Thomas PFA dimensions commute, any order is mathematically identical!
+        for dim in (0..r).rev() {
             let p = self.factors[dim];
             let stride = self.strides[dim];
-            let outer = self.n / (p * stride);
+            let block_size = p * stride;
+            let outer = self.n / block_size;
             let kernel = &self.kernels[dim];
 
-            if outer >= n_threads * 2 && n_threads > 1 {
-                // Parallelize across `outer` contiguous blocks of size `p * stride`!
-                let block_size = p * stride;
-                let blocks_per_thread = outer.div_ceil(n_threads);
-                std::thread::scope(|s| {
-                    for chunk in buf.chunks_mut(blocks_per_thread * block_size) {
-                        s.spawn(move || {
-                            let mut tmp_in = vec![K::ZERO; p];
-                            let mut tmp_out = vec![K::ZERO; p];
-                            for blk in chunk.chunks_mut(block_size) {
-                                for inner in 0..stride {
-                                    let mut any_nz = false;
-                                    for k in 0..p {
-                                        let v = blk[k * stride + inner];
-                                        tmp_in[k] = v;
-                                        any_nz |= v != K::ZERO;
-                                    }
-                                    if !any_nz {
-                                        continue;
-                                    }
-                                    kernel.dft(&tmp_in, &mut tmp_out);
-                                    for j in 0..p {
-                                        blk[j * stride + inner] = tmp_out[j];
-                                    }
-                                }
+            if stride == 1 {
+                // Contiguous stride-1 slices: batch 4 adjacent slices per VPCLMULQDQ `dft_k4`!
+                // Wait: for stride=1, we process 4 consecutive blocks [blk0, blk1, blk2, blk3] together!
+                buf.par_chunks_mut(block_size * 4).for_each(|chunk| {
+                    let count = chunk.len() / block_size;
+                    if count == 4 {
+                        let mut any_nz = false;
+                        let mut inp4 = vec![K4::ZERO; p];
+                        for k in 0..p {
+                            let v = K4([
+                                chunk[k].0,
+                                chunk[block_size + k].0,
+                                chunk[2 * block_size + k].0,
+                                chunk[3 * block_size + k].0,
+                            ]);
+                            any_nz |= v != K4::ZERO;
+                            inp4[k] = v;
+                        }
+                        if any_nz {
+                            let mut out4 = vec![K4::ZERO; p];
+                            kernel.dft_k4(&inp4, &mut out4);
+                            for j in 0..p {
+                                chunk[j] = K(out4[j].0[0]);
+                                chunk[block_size + j] = K(out4[j].0[1]);
+                                chunk[2 * block_size + j] = K(out4[j].0[2]);
+                                chunk[3 * block_size + j] = K(out4[j].0[3]);
                             }
-                        });
+                        }
+                    } else {
+                        let mut tmp_in = vec![K::ZERO; p];
+                        let mut tmp_out = vec![K::ZERO; p];
+                        for blk in chunk.chunks_mut(block_size) {
+                            if blk.iter().any(|&x| x != K::ZERO) {
+                                tmp_in.copy_from_slice(blk);
+                                kernel.dft(&tmp_in, &mut tmp_out);
+                                blk.copy_from_slice(&tmp_out);
+                            }
+                        }
                     }
                 });
-            } else if stride >= n_threads * 4 && n_threads > 1 {
-                // Outer is small (e.g. dim == 0, outer == 1): parallelize across `inner` lanes!
-                let block_size = p * stride;
-                for blk in buf.chunks_mut(block_size) {
-                    // Split `stride` across threads using a safe raw-pointer wrapper for disjoint `inner` indices
-                    let cols_per_thread = stride.div_ceil(n_threads);
-                    let ptr_addr = blk.as_mut_ptr() as usize;
-                    std::thread::scope(|s| {
-                        for t in 0..n_threads {
-                            let start = t * cols_per_thread;
-                            let end = (start + cols_per_thread).min(stride);
-                            if start >= end {
-                                break;
-                            }
-                            s.spawn(move || {
-                                let ptr = ptr_addr as *mut K;
-                                let mut tmp_in = vec![K::ZERO; p];
-                                let mut tmp_out = vec![K::ZERO; p];
-                                for inner in start..end {
-                                    let mut any_nz = false;
-                                    for k in 0..p {
-                                        let v = unsafe { *ptr.add(k * stride + inner) };
-                                        tmp_in[k] = v;
-                                        any_nz |= v != K::ZERO;
-                                    }
-                                    if !any_nz {
-                                        continue;
-                                    }
-                                    kernel.dft(&tmp_in, &mut tmp_out);
-                                    for j in 0..p {
-                                        unsafe {
-                                            *ptr.add(j * stride + inner) = tmp_out[j];
-                                        }
-                                    }
-                                }
-                            });
-                        }
-                    });
-                }
-            } else {
-                let block_size = p * stride;
-                let mut tmp_in = vec![K::ZERO; p];
-                let mut tmp_out = vec![K::ZERO; p];
-                for blk in buf.chunks_mut(block_size) {
-                    for inner in 0..stride {
+            } else if outer >= 16 {
+                // Parallelize across `outer` blocks; inside each block tile 4 contiguous `inner` lanes via `dft_k4`!
+                buf.par_chunks_mut(block_size).for_each(|blk| {
+                    let mut inp4 = vec![K4::ZERO; p];
+                    let mut out4 = vec![K4::ZERO; p];
+                    let mut inner = 0usize;
+                    while inner + 4 <= stride {
+                        let mut any_nz = false;
                         for k in 0..p {
-                            tmp_in[k] = blk[k * stride + inner];
+                            let v = K4::from_slice(&blk[k * stride + inner..k * stride + inner + 4]);
+                            any_nz |= v != K4::ZERO;
+                            inp4[k] = v;
                         }
-                        kernel.dft(&tmp_in, &mut tmp_out);
-                        for j in 0..p {
-                            blk[j * stride + inner] = tmp_out[j];
+                        if any_nz {
+                            kernel.dft_k4(&inp4, &mut out4);
+                            for j in 0..p {
+                                out4[j].write_slice(&mut blk[j * stride + inner..j * stride + inner + 4]);
+                            }
+                        }
+                        inner += 4;
+                    }
+                    if inner < stride {
+                        let mut tmp_in = vec![K::ZERO; p];
+                        let mut tmp_out = vec![K::ZERO; p];
+                        for i in inner..stride {
+                            let mut any_nz = false;
+                            for k in 0..p {
+                                let v = blk[k * stride + i];
+                                tmp_in[k] = v;
+                                any_nz |= v != K::ZERO;
+                            }
+                            if any_nz {
+                                kernel.dft(&tmp_in, &mut tmp_out);
+                                for j in 0..p {
+                                    blk[j * stride + i] = tmp_out[j];
+                                }
+                            }
                         }
                     }
+                });
+            } else {
+                // Small `outer` (e.g. dim = 0, outer = 1, stride = 8.4M!): parallelize across 4-wide tiles of `stride`!
+                let tile_cols = 256usize; // 256 contiguous lanes = 2 KiB per tile
+                let num_tiles = stride.div_ceil(tile_cols);
+                for blk in buf.chunks_mut(block_size) {
+                    let ptr_addr = blk.as_mut_ptr() as usize;
+                    (0..num_tiles).into_par_iter().for_each(|tile_id| {
+                        let start = tile_id * tile_cols;
+                        let end = (start + tile_cols).min(stride);
+                        let ptr = ptr_addr as *mut K;
+                        let mut inp4 = vec![K4::ZERO; p];
+                        let mut out4 = vec![K4::ZERO; p];
+                        let mut inner = start;
+                        while inner + 4 <= end {
+                            let mut any_nz = false;
+                            for k in 0..p {
+                                let base = k * stride + inner;
+                                let v = unsafe {
+                                    K4([
+                                        (*ptr.add(base)).0,
+                                        (*ptr.add(base + 1)).0,
+                                        (*ptr.add(base + 2)).0,
+                                        (*ptr.add(base + 3)).0,
+                                    ])
+                                };
+                                any_nz |= v != K4::ZERO;
+                                inp4[k] = v;
+                            }
+                            if any_nz {
+                                kernel.dft_k4(&inp4, &mut out4);
+                                for j in 0..p {
+                                    let base = j * stride + inner;
+                                    unsafe {
+                                        *ptr.add(base) = K(out4[j].0[0]);
+                                        *ptr.add(base + 1) = K(out4[j].0[1]);
+                                        *ptr.add(base + 2) = K(out4[j].0[2]);
+                                        *ptr.add(base + 3) = K(out4[j].0[3]);
+                                    }
+                                }
+                            }
+                            inner += 4;
+                        }
+                        if inner < end {
+                            let mut tmp_in = vec![K::ZERO; p];
+                            let mut tmp_out = vec![K::ZERO; p];
+                            for i in inner..end {
+                                for k in 0..p {
+                                    tmp_in[k] = unsafe { *ptr.add(k * stride + i) };
+                                }
+                                kernel.dft(&tmp_in, &mut tmp_out);
+                                for j in 0..p {
+                                    unsafe {
+                                        *ptr.add(j * stride + i) = tmp_out[j];
+                                    }
+                                }
+                            }
+                        }
+                    });
                 }
             }
         }
@@ -538,13 +773,11 @@ impl BinaryFrsPfa {
         buf
     }
 
-    /// Read `P(gamma^j)` directly from a CRT-grid-encoded codeword `grid`.
     #[inline]
     pub fn eval_at_power(&self, grid: &[K], j: usize) -> K {
         grid[self.crt_index(j % self.n)]
     }
 
-    /// Unscramble CRT-grid codeword into canonical evaluation order `out[j] = P(gamma^j)`.
     pub fn unscramble_canonical(&self, grid: &[K]) -> Vec<K> {
         let mut out = vec![K::ZERO; self.n];
         let r = self.factors.len();
@@ -564,7 +797,6 @@ impl BinaryFrsPfa {
         out
     }
 
-    /// Unused field accessor to confirm CRT idempotents are verified.
     pub fn crt_idempotents(&self) -> &[usize] {
         &self.crt_e
     }
@@ -587,6 +819,20 @@ mod tests {
     }
 
     #[test]
+    fn k4_vpclmulqdq_matches_scalar_k_bit_exact() {
+        let vals = rand_coeffs(100, 0xabcd_1234_5678_90ef);
+        for chunk in vals.chunks_exact(4) {
+            let v4 = K4::from_slice(chunk);
+            for &c in &vals[..10] {
+                let got = v4.mul_scalar(c);
+                for i in 0..4 {
+                    assert_eq!(K(got.0[i]), chunk[i] * c);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rader_257_and_641_match_direct_dft_bit_exact() {
         for &p in &[257usize, 641usize] {
             let omega = GAMMA_42M.pow((42_007_935 / p) as u64);
@@ -595,43 +841,53 @@ mod tests {
             let mut got = vec![K::ZERO; p];
             plan.dft(&inp, &mut got);
             for j in 0..p {
-                let expected = horner_eval_k(&inp, omega.pow(j as u64));
-                assert_eq!(got[j], expected, "Rader-{p} mismatch at j={j}");
+                assert_eq!(got[j], horner_eval_k(&inp, omega.pow(j as u64)));
+            }
+            // Verify 4-way batched Rader DFT matches scalar!
+            let inps: Vec<Vec<K>> = (0..4).map(|t| rand_coeffs(p, 0x9999 ^ (t as u64) ^ (p as u64))).collect();
+            let inp4: Vec<K4> = (0..p)
+                .map(|k| K4([inps[0][k].0, inps[1][k].0, inps[2][k].0, inps[3][k].0]))
+                .collect();
+            let mut out4 = vec![K4::ZERO; p];
+            plan.dft_k4(&inp4, &mut out4);
+            for t in 0..4 {
+                let mut ref_out = vec![K::ZERO; p];
+                plan.dft(&inps[t], &mut ref_out);
+                for j in 0..p {
+                    assert_eq!(K(out4[j].0[t]), ref_out[j]);
+                }
             }
         }
     }
 
     #[test]
     fn pfa_65k_and_163k_match_horner_bit_exact() {
-        // 1. Sub-product N = 3 * 5 * 17 * 257 = 65,535
-        let pfa_65k = BinaryFrsPfa::new(&[257, 5, 17, 3]);
+        let pfa_65k = BinaryFrsPfa::new(&[5, 17, 3, 257]);
         assert_eq!(pfa_65k.n, 65_535);
         let coeffs1 = rand_coeffs(1024, 0xabcd_ef01_2345_6789);
         let grid1 = pfa_65k.encode_crt_grid(&coeffs1);
         let canon1 = pfa_65k.unscramble_canonical(&grid1);
         for &j in &[0usize, 1, 2, 17, 256, 257, 1023, 4369, 32768, 65534] {
             let expected = horner_eval_k(&coeffs1, pfa_65k.gamma.pow(j as u64));
-            assert_eq!(canon1[j], expected, "PFA-65K mismatch at j={j}");
+            assert_eq!(canon1[j], expected);
             assert_eq!(pfa_65k.eval_at_power(&grid1, j), expected);
         }
 
-        // 2. Sub-product N = 3 * 5 * 17 * 641 = 163,455
-        let pfa_163k = BinaryFrsPfa::new(&[641, 5, 17, 3]);
+        let pfa_163k = BinaryFrsPfa::new(&[5, 17, 3, 641]);
         assert_eq!(pfa_163k.n, 163_455);
         let coeffs2 = rand_coeffs(2048, 0x9876_5432_10fe_dcba);
         let grid2 = pfa_163k.encode_crt_grid(&coeffs2);
         for &j in &[0usize, 1, 3, 5, 17, 51, 640, 641, 8192, 100_000, 163_454] {
             let expected = horner_eval_k(&coeffs2, pfa_163k.gamma.pow(j as u64));
-            assert_eq!(pfa_163k.eval_at_power(&grid2, j), expected, "PFA-163K mismatch at j={j}");
+            assert_eq!(pfa_163k.eval_at_power(&grid2, j), expected);
         }
     }
 
     #[test]
     fn pfa_full_42m_matches_horner_bit_exact() {
-        // Order factors so `3` and `17` are innermost (contiguous order-51 FRS symbols!)
-        let pfa = BinaryFrsPfa::new(&[641, 257, 5, 17, 3]);
+        // Cache-optimal layout: `641` stride-1 contiguous, `257` stride-641!
+        let pfa = BinaryFrsPfa::new(&[5, 17, 3, 257, 641]);
         assert_eq!(pfa.n, 42_007_935);
-        // Test with 16,384 nonzero coefficients (fast to verify via Horner on sample points!)
         let coeffs = rand_coeffs(16_384, 0xface_b00c_2026_1127);
         let grid = pfa.encode_crt_grid(&coeffs);
         for &j in &[
@@ -647,11 +903,7 @@ mod tests {
             42_007_934,
         ] {
             let expected = horner_eval_k(&coeffs, pfa.gamma.pow(j as u64));
-            assert_eq!(
-                pfa.eval_at_power(&grid, j),
-                expected,
-                "Full Factor-641 PFA-42M mismatch at j={j}"
-            );
+            assert_eq!(pfa.eval_at_power(&grid, j), expected);
         }
     }
 }

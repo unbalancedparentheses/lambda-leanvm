@@ -1,15 +1,12 @@
-//! Parallel Keccak-384 binary Merkle tree with pruned multi-query openings.
-//!
-//! Layout:
-//! - Tree stored in 1-indexed binary heap order: `nodes[1]` is the root,
-//!   `nodes[num_leaves..2*num_leaves]` are leaf digests, `nodes[i] = compress_384(nodes[2*i], nodes[2*i+1])`.
-//! - Pruned multi-opening deduplicates both queried leaves and shared internal sibling hashes.
+//! Parallel AVX-512 8-way Batched Keccak-384 binary Merkle tree with pruned multi-query openings.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rayon::prelude::*;
+
 use crate::keccak384::{
-    DIGEST_BYTES, Digest384, add_keccak_count, compress_384, compress_384_raw, hash_leaf_384,
-    hash_leaf_384_raw,
+    DIGEST_BYTES, Digest384, add_keccak_count, compress_384, compress_384_raw, compress_384_x8_raw,
+    hash_leaf_384, hash_leaf_384_raw, hash_leaf_384_x8_raw,
 };
 
 pub struct MerkleTree {
@@ -17,17 +14,13 @@ pub struct MerkleTree {
     nodes: Vec<Digest384>,
 }
 
-/// Pruned multi-query opening for a single Merkle tree.
 #[derive(Clone, Debug)]
 pub struct PrunedOpening {
-    /// Sorted unique queried leaf indices and their raw leaf payloads.
     pub leaves: Vec<(usize, Vec<u8>)>,
-    /// Minimal set of auxiliary sibling digests (ordered bottom-up, left-to-right).
     pub siblings: Vec<Digest384>,
 }
 
 impl PrunedOpening {
-    /// Exact serialized proof size in bytes (excluding index table if shared across WARP trees).
     pub fn byte_size(&self, include_indices: bool) -> usize {
         let leaf_bytes: usize = self.leaves.iter().map(|(_, p)| p.len()).sum();
         let sib_bytes = self.siblings.len() * DIGEST_BYTES;
@@ -42,61 +35,68 @@ impl PrunedOpening {
 
 impl MerkleTree {
     /// Build a Keccak-384 Merkle tree over `num_leaves` fixed-size leaf chunks in `leaf_data`
-    /// using parallel threads (`std::thread::scope`).
+    /// using Rayon + 8-way AVX-512 batched Keccak-f[1600].
     pub fn build(leaf_data: &[u8], leaf_stride: usize) -> Self {
         assert!(leaf_stride > 0 && leaf_data.len() % leaf_stride == 0);
         let num_leaves = leaf_data.len() / leaf_stride;
         assert!(num_leaves.is_power_of_two() && num_leaves >= 2);
 
         let mut nodes = vec![[0u8; DIGEST_BYTES]; 2 * num_leaves];
-        let n_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(num_leaves / 64)
-            .max(1);
 
-        // 1. Hash leaves in parallel (contention-free per-thread perm counter)
-        {
+        // 1. Hash leaves in parallel batches of 8 (AVX-512 x8!)
+        if num_leaves >= 8 {
             let leaf_digests = &mut nodes[num_leaves..];
-            let chunk_leaves = num_leaves.div_ceil(n_threads);
-            std::thread::scope(|s| {
-                for (t, out_chunk) in leaf_digests.chunks_mut(chunk_leaves).enumerate() {
-                    let start_leaf = t * chunk_leaves;
-                    let in_slice =
-                        &leaf_data[start_leaf * leaf_stride..(start_leaf + out_chunk.len()) * leaf_stride];
-                    s.spawn(move || {
-                        let mut local_perms = 0u64;
-                        for (i, dst) in out_chunk.iter_mut().enumerate() {
-                            let (d, p) = hash_leaf_384_raw(&in_slice[i * leaf_stride..(i + 1) * leaf_stride]);
-                            *dst = d;
-                            local_perms += p;
-                        }
-                        add_keccak_count(local_perms);
+            let total_perms: u64 = leaf_digests
+                .par_chunks_mut(8)
+                .enumerate()
+                .map(|(batch_idx, out_batch)| {
+                    let base = batch_idx * 8;
+                    let refs: [&[u8]; 8] = core::array::from_fn(|k| {
+                        let off = (base + k) * leaf_stride;
+                        &leaf_data[off..off + leaf_stride]
                     });
-                }
-            });
+                    let (digests, perms) = hash_leaf_384_x8_raw(&refs);
+                    out_batch.copy_from_slice(&digests);
+                    perms
+                })
+                .sum();
+            add_keccak_count(total_perms);
+        } else {
+            let mut perms = 0u64;
+            for i in 0..num_leaves {
+                let (d, p) = hash_leaf_384_raw(&leaf_data[i * leaf_stride..(i + 1) * leaf_stride]);
+                nodes[num_leaves + i] = d;
+                perms += p;
+            }
+            add_keccak_count(perms);
         }
 
-        // 2. Build internal levels bottom-up (parallel for large levels)
+        // 2. Build internal levels bottom-up in parallel batches of 8 (AVX-512 x8!)
         let mut level_size = num_leaves / 2;
         while level_size >= 1 {
             let (upper, lower) = nodes.split_at_mut(2 * level_size);
             let dst = &mut upper[level_size..2 * level_size];
             let src = &lower[..2 * level_size];
-            if level_size >= 512 && n_threads > 1 {
-                let chunk = level_size.div_ceil(n_threads);
-                std::thread::scope(|s| {
-                    for (t, out_chunk) in dst.chunks_mut(chunk).enumerate() {
-                        let start = t * chunk;
-                        let in_chunk = &src[2 * start..2 * (start + out_chunk.len())];
-                        s.spawn(move || {
-                            for (i, d) in out_chunk.iter_mut().enumerate() {
-                                *d = compress_384_raw(&in_chunk[2 * i], &in_chunk[2 * i + 1]);
-                            }
-                            add_keccak_count(out_chunk.len() as u64);
-                        });
-                    }
-                });
+            if level_size >= 64 {
+                dst.par_chunks_mut(8)
+                    .enumerate()
+                    .for_each(|(batch_idx, out_batch)| {
+                        let base = batch_idx * 8;
+                        let lefts: [Digest384; 8] = core::array::from_fn(|k| src[2 * (base + k)]);
+                        let rights: [Digest384; 8] =
+                            core::array::from_fn(|k| src[2 * (base + k) + 1]);
+                        let res = compress_384_x8_raw(&lefts, &rights);
+                        out_batch.copy_from_slice(&res);
+                    });
+                add_keccak_count(level_size as u64);
+            } else if level_size >= 8 {
+                for (batch_idx, out_batch) in dst.chunks_mut(8).enumerate() {
+                    let base = batch_idx * 8;
+                    let lefts: [Digest384; 8] = core::array::from_fn(|k| src[2 * (base + k)]);
+                    let rights: [Digest384; 8] = core::array::from_fn(|k| src[2 * (base + k) + 1]);
+                    out_batch.copy_from_slice(&compress_384_x8_raw(&lefts, &rights));
+                }
+                add_keccak_count(level_size as u64);
             } else {
                 for i in 0..level_size {
                     dst[i] = compress_384_raw(&src[2 * i], &src[2 * i + 1]);
@@ -114,7 +114,6 @@ impl MerkleTree {
         self.nodes[1]
     }
 
-    /// Generate a pruned multi-query opening for `indices` (deduplicated & sorted).
     pub fn open_pruned(&self, leaf_data: &[u8], leaf_stride: usize, indices: &[usize]) -> PrunedOpening {
         let unique: BTreeSet<usize> = indices.iter().copied().collect();
         let leaves: Vec<(usize, Vec<u8>)> = unique
@@ -148,7 +147,6 @@ impl MerkleTree {
         PrunedOpening { leaves, siblings }
     }
 
-    /// Verify a pruned multi-query opening against `expected_root` and the exact expected `indices`.
     pub fn verify_pruned(
         expected_root: &Digest384,
         num_leaves: usize,
@@ -182,7 +180,6 @@ impl MerkleTree {
                 let sib = node ^ 1;
                 let parent = node >> 1;
                 if i + 1 < keys.len() && keys[i + 1] == sib {
-                    // Both children present (node is even, sib = node + 1)
                     let left = &cur_map[&node];
                     let right = &cur_map[&sib];
                     next_map.insert(parent, compress_384(left, right));
@@ -218,7 +215,7 @@ mod tests {
     #[test]
     fn pruned_merkle_completeness_and_tamper_rejection() {
         let num_leaves = 1024;
-        let stride = 64;
+        let stride = 512;
         let mut data = vec![0u8; num_leaves * stride];
         for (i, b) in data.iter_mut().enumerate() {
             *b = (i.wrapping_mul(31) ^ (i >> 5)) as u8;
@@ -229,17 +226,14 @@ mod tests {
         let opening = tree.open_pruned(&data, stride, &indices);
         assert!(MerkleTree::verify_pruned(&root, num_leaves, &indices, stride, &opening));
 
-        // Tamper leaf byte -> must reject
         let mut bad_leaf = opening.clone();
         bad_leaf.leaves[2].1[0] ^= 1;
         assert!(!MerkleTree::verify_pruned(&root, num_leaves, &indices, stride, &bad_leaf));
 
-        // Tamper sibling digest -> must reject
         let mut bad_sib = opening.clone();
         bad_sib.siblings[0][0] ^= 1;
         assert!(!MerkleTree::verify_pruned(&root, num_leaves, &indices, stride, &bad_sib));
 
-        // Tamper root -> must reject
         let mut bad_root = root;
         bad_root[47] ^= 1;
         assert!(!MerkleTree::verify_pruned(&bad_root, num_leaves, &indices, stride, &opening));
