@@ -5,6 +5,12 @@ repos/
 # Build artifacts & caches
 **/target/
 **/.lake/
+**/obj_dir/
+**/build/sim/
+*.gch
+*.o
+*.a
+*.vcd
 **/__pycache__/
 *.pyc
 .venv/

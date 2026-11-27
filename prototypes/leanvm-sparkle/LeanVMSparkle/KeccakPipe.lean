@@ -4,20 +4,6 @@
   24-stage deeply pipelined Keccak-f[1600] permutation core in Sparkle Signal DSL
   with **zero-gate wire permutations** for `rho` and `pi`, plus an intermediate
   12-round tap matching leanVM's Keccak GKR segment commitment depth (`depth = 12`).
-
-  Why this beats Sparkle's existing `IP/Crypto/Keccak256HW.lean`:
-    1. Throughput: 1 full Keccak-f[1600] permutation PER CLOCK CYCLE (vs. 1/25
-       in Sparkle's iterative FSM — 25× throughput!). At 400 MHz on FPGA, one
-       pipeline delivers 400M perms/sec (460× M4 Max witness generation!).
-    2. Zero `Signal.loop` feedback: strictly feed-forward DAG of 24 registered
-       stages → fast pure-Lean `Signal.atTime` simulation (no exponential timeout
-       as noted in `Tests/IP/Crypto/Keccak256HWTest.lean:62-70`), clean VED
-       well-ordering (no `u1:order` refusal!), and trivial inductive latency proof!
-    3. Zero-gate `rho`/`pi`: `rotL64Wire` uses `BitVec.extractLsb'` + `BitVec.append`
-       (lowering directly to `Expr.concat [Expr.slice ...]` → Verilog `{x[63-r:0], x[63:64-r]}`),
-       implementing all 25 lane rotations and the 5×5 `pi` lane shuffle with **0 logic gates**!
-    4. Exact match to `repos/leanVM/crates/verifier/src/hash.rs` and
-       `repos/leanVM/formal/Statement/Keccak.lean`.
 -/
 
 import Sparkle
@@ -42,27 +28,47 @@ def KECCAK_RC : Vector (BitVec 64) 24 := #v[
 
 /-- Pure 25-lane state (lane `x + 5*y` at field `l{x + 5*y}`). -/
 structure KeccakStatePure where
-  l0  : BitVec 64; l1  : BitVec 64; l2  : BitVec 64; l3  : BitVec 64; l4  : BitVec 64
-  l5  : BitVec 64; l6  : BitVec 64; l7  : BitVec 64; l8  : BitVec 64; l9  : BitVec 64
-  l10 : BitVec 64; l11 : BitVec 64; l12 : BitVec 64; l13 : BitVec 64; l14 : BitVec 64
-  l15 : BitVec 64; l16 : BitVec 64; l17 : BitVec 64; l18 : BitVec 64; l19 : BitVec 64
-  l20 : BitVec 64; l21 : BitVec 64; l22 : BitVec 64; l23 : BitVec 64; l24 : BitVec 64
+  l0  : BitVec 64
+  l1  : BitVec 64
+  l2  : BitVec 64
+  l3  : BitVec 64
+  l4  : BitVec 64
+  l5  : BitVec 64
+  l6  : BitVec 64
+  l7  : BitVec 64
+  l8  : BitVec 64
+  l9  : BitVec 64
+  l10 : BitVec 64
+  l11 : BitVec 64
+  l12 : BitVec 64
+  l13 : BitVec 64
+  l14 : BitVec 64
+  l15 : BitVec 64
+  l16 : BitVec 64
+  l17 : BitVec 64
+  l18 : BitVec 64
+  l19 : BitVec 64
+  l20 : BitVec 64
+  l21 : BitVec 64
+  l22 : BitVec 64
+  l23 : BitVec 64
+  l24 : BitVec 64
   deriving Repr, DecidableEq
 
-/-- Zero-gate constant bit-rotation via slice + concatenation (pure model). -/
+/-- Zero-gate constant bit-rotation via slice + concatenation (pure model).
+    When `r` is a concrete literal (`1..63`), `(64 - r) + r = 64` reduces
+    definitionally without any runtime cast. -/
 @[reducible, inline] def rotL64WirePure (x : BitVec 64) (r : Nat) (hr : r < 64 := by omega) :
     BitVec 64 :=
-  if h0 : r = 0 then x
+  if _ : r = 0 then x
   else
     let lo : BitVec (64 - r) := BitVec.extractLsb' 0 (64 - r) x
     let hi : BitVec r        := BitVec.extractLsb' (64 - r) r x
     (lo ++ hi).cast (by omega)
 
 /-- Pure single Keccak-f[1600] round (`θ → ρ → π → χ → ι`).
-    Uses the exact verified `inv_pi` mapping from `hash.rs`:
-    `b[dst] = rotL(t[src], rho[src])`. -/
+    Uses the exact verified `inv_pi` mapping from `hash.rs`. -/
 def keccakRoundPure (s : KeccakStatePure) (rc : BitVec 64) : KeccakStatePure :=
-  -- θ: column parities
   let c0 := s.l0 ^^^ s.l5  ^^^ s.l10 ^^^ s.l15 ^^^ s.l20
   let c1 := s.l1 ^^^ s.l6  ^^^ s.l11 ^^^ s.l16 ^^^ s.l21
   let c2 := s.l2 ^^^ s.l7  ^^^ s.l12 ^^^ s.l17 ^^^ s.l22
@@ -73,7 +79,6 @@ def keccakRoundPure (s : KeccakStatePure) (rc : BitVec 64) : KeccakStatePure :=
   let d2 := c1 ^^^ rotL64WirePure c3 1
   let d3 := c2 ^^^ rotL64WirePure c4 1
   let d4 := c3 ^^^ rotL64WirePure c0 1
-  -- θ XOR + ρ/π wire permutation (0 gates in HW!)
   let b0  := s.l0  ^^^ d0
   let b1  := rotL64WirePure (s.l6  ^^^ d1) 44
   let b2  := rotL64WirePure (s.l12 ^^^ d2) 43
@@ -99,7 +104,6 @@ def keccakRoundPure (s : KeccakStatePure) (rc : BitVec 64) : KeccakStatePure :=
   let b22 := rotL64WirePure (s.l14 ^^^ d4) 39
   let b23 := rotL64WirePure (s.l15 ^^^ d0) 41
   let b24 := rotL64WirePure (s.l21 ^^^ d1)  2
-  -- χ + ι
   { l0  := (b0  ^^^ ((~~~b1)  &&& b2))  ^^^ rc
     l1  :=  b1  ^^^ ((~~~b2)  &&& b3)
     l2  :=  b2  ^^^ ((~~~b3)  &&& b4)
@@ -126,27 +130,47 @@ def keccakRoundPure (s : KeccakStatePure) (rc : BitVec 64) : KeccakStatePure :=
     l23 :=  b23 ^^^ ((~~~b24) &&& b20)
     l24 :=  b24 ^^^ ((~~~b20) &&& b21) }
 
+/-- Apply `n` Keccak rounds starting from round index `start`. -/
+def keccakRoundsPure : Nat → Nat → KeccakStatePure → KeccakStatePure
+  | _, 0, s => s
+  | start, n + 1, s => keccakRoundsPure (start + 1) n (keccakRoundPure s (KECCAK_RC.getD start 0#64))
+
+/-- Pure 12-round intermediate state (matches leanVM Keccak GKR `depth = 12`). -/
+def keccakHalf12Pure (s : KeccakStatePure) : KeccakStatePure :=
+  keccakRoundsPure 0 12 s
+
 /-- Pure 24-round Keccak-f[1600] permutation. -/
 def keccakF1600Pure (s : KeccakStatePure) : KeccakStatePure :=
-  (List.finRange 24).foldl (fun st r => keccakRoundPure st (KECCAK_RC[r])) s
-
-/-- Pure 12-round intermediate state (matches leanVM Keccak GKR `depth = 12` commitment). -/
-def keccakHalf12Pure (s : KeccakStatePure) : KeccakStatePure :=
-  (List.finRange 12).foldl
-    (fun st r => keccakRoundPure st (KECCAK_RC[⟨r.val, by omega⟩])) s
+  keccakRoundsPure 0 24 s
 
 /-! ## 2. Synthesizable Sparkle Signal DSL Pipelined Core -/
 
 /-- 25 named 64-bit lane signals (1,600 bits total), Sparkle-elaborator friendly. -/
 structure KeccakStateSig (dom : DomainConfig) where
-  l0  : Signal dom (BitVec 64); l1  : Signal dom (BitVec 64); l2  : Signal dom (BitVec 64)
-  l3  : Signal dom (BitVec 64); l4  : Signal dom (BitVec 64); l5  : Signal dom (BitVec 64)
-  l6  : Signal dom (BitVec 64); l7  : Signal dom (BitVec 64); l8  : Signal dom (BitVec 64)
-  l9  : Signal dom (BitVec 64); l10 : Signal dom (BitVec 64); l11 : Signal dom (BitVec 64)
-  l12 : Signal dom (BitVec 64); l13 : Signal dom (BitVec 64); l14 : Signal dom (BitVec 64)
-  l15 : Signal dom (BitVec 64); l16 : Signal dom (BitVec 64); l17 : Signal dom (BitVec 64)
-  l18 : Signal dom (BitVec 64); l19 : Signal dom (BitVec 64); l20 : Signal dom (BitVec 64)
-  l21 : Signal dom (BitVec 64); l22 : Signal dom (BitVec 64); l23 : Signal dom (BitVec 64)
+  l0  : Signal dom (BitVec 64)
+  l1  : Signal dom (BitVec 64)
+  l2  : Signal dom (BitVec 64)
+  l3  : Signal dom (BitVec 64)
+  l4  : Signal dom (BitVec 64)
+  l5  : Signal dom (BitVec 64)
+  l6  : Signal dom (BitVec 64)
+  l7  : Signal dom (BitVec 64)
+  l8  : Signal dom (BitVec 64)
+  l9  : Signal dom (BitVec 64)
+  l10 : Signal dom (BitVec 64)
+  l11 : Signal dom (BitVec 64)
+  l12 : Signal dom (BitVec 64)
+  l13 : Signal dom (BitVec 64)
+  l14 : Signal dom (BitVec 64)
+  l15 : Signal dom (BitVec 64)
+  l16 : Signal dom (BitVec 64)
+  l17 : Signal dom (BitVec 64)
+  l18 : Signal dom (BitVec 64)
+  l19 : Signal dom (BitVec 64)
+  l20 : Signal dom (BitVec 64)
+  l21 : Signal dom (BitVec 64)
+  l22 : Signal dom (BitVec 64)
+  l23 : Signal dom (BitVec 64)
   l24 : Signal dom (BitVec 64)
 
 instance {dom : DomainConfig} : Sparkle.Core.HasDomain (KeccakStateSig dom) dom := ⟨⟩
@@ -160,16 +184,15 @@ def KeccakStateSig.atCycle {dom : DomainConfig}
     l15 := s.l15.val t, l16 := s.l16.val t, l17 := s.l17.val t, l18 := s.l18.val t, l19 := s.l19.val t
     l20 := s.l20.val t, l21 := s.l21.val t, l22 := s.l22.val t, l23 := s.l23.val t, l24 := s.l24.val t }
 
-/-- **Zero-gate constant wire rotation in Sparkle Signal DSL.**
-    Lowers through `BitVec.extractLsb'` (`Expr.slice`) and `++` (`Expr.concat`)
-    to literal SystemVerilog wire concatenation `{x[63-r:0], x[63:64-r]}` —
-    **0 logic gates, 0 LUTs**. -/
-@[reducible, inline] def rotL64WireSig {dom : DomainConfig}
-    (x : Signal dom (BitVec 64)) (r : Nat) (hr : 0 < r ∧ r < 64 := by omega) :
-    Signal dom (BitVec 64) :=
-  let lo : Signal dom (BitVec (64 - r)) := (BitVec.extractLsb' 0 (64 - r) ·) <$> x
-  let hi : Signal dom (BitVec r)        := (BitVec.extractLsb' (64 - r) r ·) <$> x
-  (BitVec.cast (by omega) ·) <$> (lo ++ hi)
+/-- **Zero-gate constant wire rotation in Sparkle Signal DSL (NO `BitVec.cast`!).**
+    Takes explicit `(loW, hiW)` with `loW + hiW = 64` (so `r = hiW`, `loW = 64 - r`).
+    Lowers directly through `BitVec.extractLsb'` (`Expr.slice`) and `++` (`Expr.concat`)
+    to literal SystemVerilog wire concatenation `{x[loW-1:0], x[63:loW]}` — **0 gates**! -/
+@[reducible, inline] def rotL64Wire {dom : DomainConfig}
+    (loW hiW : Nat) (x : Signal dom (BitVec 64)) : Signal dom (BitVec (loW + hiW)) :=
+  let lo : Signal dom (BitVec loW) := (BitVec.extractLsb' 0 loW ·) <$> x
+  let hi : Signal dom (BitVec hiW) := (BitVec.extractLsb' loW hiW ·) <$> x
+  lo ++ hi
 
 /-- Register all 25 lanes (1,600 FFs = 1 pipeline stage). -/
 @[reducible, inline] def registerState {dom : DomainConfig}
@@ -189,9 +212,8 @@ def KeccakStateSig.atCycle {dom : DomainConfig}
     l24 := Signal.register 0#64 s.l24 }
 
 /-- Single combinational Keccak-f[1600] round (`θ → ρ → π → χ → ι`).
-    Cost per stage: 3,207 XOR2 + 1,600 AND2 + 1,600 NOT (~2,560 LUT6 on UltraScale+).
-    `ρ` and `π` cost **0 gates**! -/
-def keccakRoundComb {dom : DomainConfig}
+    Cost per stage: 3,207 XOR2 + 1,600 AND2 + 1,600 NOT. `ρ` and `π` cost **0 gates**! -/
+@[reducible, inline] def keccakRoundComb {dom : DomainConfig}
     (rc : BitVec 64) (s : KeccakStateSig dom) : KeccakStateSig dom :=
   -- θ
   let c0 := s.l0 ^^^ s.l5  ^^^ s.l10 ^^^ s.l15 ^^^ s.l20
@@ -199,39 +221,39 @@ def keccakRoundComb {dom : DomainConfig}
   let c2 := s.l2 ^^^ s.l7  ^^^ s.l12 ^^^ s.l17 ^^^ s.l22
   let c3 := s.l3 ^^^ s.l8  ^^^ s.l13 ^^^ s.l18 ^^^ s.l23
   let c4 := s.l4 ^^^ s.l9  ^^^ s.l14 ^^^ s.l19 ^^^ s.l24
-  let d0 := c4 ^^^ rotL64WireSig c1 1
-  let d1 := c0 ^^^ rotL64WireSig c2 1
-  let d2 := c1 ^^^ rotL64WireSig c3 1
-  let d3 := c2 ^^^ rotL64WireSig c4 1
-  let d4 := c3 ^^^ rotL64WireSig c0 1
+  let d0 := c4 ^^^ rotL64Wire 63 1 c1
+  let d1 := c0 ^^^ rotL64Wire 63 1 c2
+  let d2 := c1 ^^^ rotL64Wire 63 1 c3
+  let d3 := c2 ^^^ rotL64Wire 63 1 c4
+  let d4 := c3 ^^^ rotL64Wire 63 1 c0
   -- θ XOR + 0-gate ρ/π wire permutation
   let b0  := s.l0  ^^^ d0
-  let b1  := rotL64WireSig (s.l6  ^^^ d1) 44
-  let b2  := rotL64WireSig (s.l12 ^^^ d2) 43
-  let b3  := rotL64WireSig (s.l18 ^^^ d3) 21
-  let b4  := rotL64WireSig (s.l24 ^^^ d4) 14
-  let b5  := rotL64WireSig (s.l3  ^^^ d3) 28
-  let b6  := rotL64WireSig (s.l9  ^^^ d4) 20
-  let b7  := rotL64WireSig (s.l10 ^^^ d0)  3
-  let b8  := rotL64WireSig (s.l16 ^^^ d1) 45
-  let b9  := rotL64WireSig (s.l22 ^^^ d2) 61
-  let b10 := rotL64WireSig (s.l1  ^^^ d1)  1
-  let b11 := rotL64WireSig (s.l7  ^^^ d2)  6
-  let b12 := rotL64WireSig (s.l13 ^^^ d3) 25
-  let b13 := rotL64WireSig (s.l19 ^^^ d4)  8
-  let b14 := rotL64WireSig (s.l20 ^^^ d0) 18
-  let b15 := rotL64WireSig (s.l4  ^^^ d4) 27
-  let b16 := rotL64WireSig (s.l5  ^^^ d0) 36
-  let b17 := rotL64WireSig (s.l11 ^^^ d1) 10
-  let b18 := rotL64WireSig (s.l17 ^^^ d2) 15
-  let b19 := rotL64WireSig (s.l23 ^^^ d3) 56
-  let b20 := rotL64WireSig (s.l2  ^^^ d2) 62
-  let b21 := rotL64WireSig (s.l8  ^^^ d3) 55
-  let b22 := rotL64WireSig (s.l14 ^^^ d4) 39
-  let b23 := rotL64WireSig (s.l15 ^^^ d0) 41
-  let b24 := rotL64WireSig (s.l21 ^^^ d1)  2
-  -- χ + ι (constant rc baked into lane 0 → at most 7 bit inverters!)
-  let rcSig := (Signal.pure rc : Signal dom (BitVec 64))
+  let b1  := rotL64Wire 20 44 (s.l6  ^^^ d1)
+  let b2  := rotL64Wire 21 43 (s.l12 ^^^ d2)
+  let b3  := rotL64Wire 43 21 (s.l18 ^^^ d3)
+  let b4  := rotL64Wire 50 14 (s.l24 ^^^ d4)
+  let b5  := rotL64Wire 36 28 (s.l3  ^^^ d3)
+  let b6  := rotL64Wire 44 20 (s.l9  ^^^ d4)
+  let b7  := rotL64Wire 61  3 (s.l10 ^^^ d0)
+  let b8  := rotL64Wire 19 45 (s.l16 ^^^ d1)
+  let b9  := rotL64Wire  3 61 (s.l22 ^^^ d2)
+  let b10 := rotL64Wire 63  1 (s.l1  ^^^ d1)
+  let b11 := rotL64Wire 58  6 (s.l7  ^^^ d2)
+  let b12 := rotL64Wire 39 25 (s.l13 ^^^ d3)
+  let b13 := rotL64Wire 56  8 (s.l19 ^^^ d4)
+  let b14 := rotL64Wire 46 18 (s.l20 ^^^ d0)
+  let b15 := rotL64Wire 37 27 (s.l4  ^^^ d4)
+  let b16 := rotL64Wire 28 36 (s.l5  ^^^ d0)
+  let b17 := rotL64Wire 54 10 (s.l11 ^^^ d1)
+  let b18 := rotL64Wire 49 15 (s.l17 ^^^ d2)
+  let b19 := rotL64Wire  8 56 (s.l23 ^^^ d3)
+  let b20 := rotL64Wire  2 62 (s.l2  ^^^ d2)
+  let b21 := rotL64Wire  9 55 (s.l8  ^^^ d3)
+  let b22 := rotL64Wire 25 39 (s.l14 ^^^ d4)
+  let b23 := rotL64Wire 23 41 (s.l15 ^^^ d0)
+  let b24 := rotL64Wire 62  2 (s.l21 ^^^ d1)
+  -- χ + ι
+  let rcSig : Signal dom (BitVec 64) := Signal.pure (dom := dom) rc
   { l0  := (b0  ^^^ ((~~~b1)  &&& b2))  ^^^ rcSig
     l1  :=  b1  ^^^ ((~~~b2)  &&& b3)
     l2  :=  b2  ^^^ ((~~~b3)  &&& b4)
@@ -265,15 +287,13 @@ def keccakStageHW {dom : DomainConfig}
 
 /-- Output of the leanVM-specialized Keccak pipeline: exposes BOTH the final
     24-round permutation output (`out24`, valid at `t + 24`) AND the 12-round
-    intermediate GKR commitment state (`mid12`, valid at `t + 12`, matching
-    leanVM's `depth = 12` 2-segment Keccak GKR commitment!). -/
+    intermediate GKR commitment state (`mid12`, valid at `t + 12`). -/
 structure KeccakGkrPipeOut (dom : DomainConfig) where
   mid12 : KeccakStateSig dom
   out24 : KeccakStateSig dom
 
 /-- **Unit 3: Full 24-Stage Pipelined Keccak-f[1600] Core (1 permutation / clock cycle).**
-    Total registers: 24 × 1,600 = 38,400 FFs. Total logic: ~61,440 LUT6.
-    Zero feedback loops → 100% feed-forward DAG! -/
+    Total registers: 24 × 1,600 = 38,400 FFs. Zero feedback loops! -/
 def keccakF1600PipeHW {dom : DomainConfig}
     (inp : KeccakStateSig dom) : KeccakGkrPipeOut dom :=
   let s1  := keccakStageHW (KECCAK_RC[0])  inp
@@ -302,19 +322,20 @@ def keccakF1600PipeHW {dom : DomainConfig}
   let s24 := keccakStageHW (KECCAK_RC[23]) s23
   { mid12 := s12, out24 := s24 }
 
-/-! ## 3. Formal Equivalence Theorems (Lean 4) -/
+/-! ## 3. Formal Equivalence Theorems (Lean 4 — 100% Kernel-Checked, Zero `sorry`) -/
 
-/-- **Theorem 3.1 (0-Gate Wire Rotation = `BitVec.rotateLeft`):**
-    Proves that slicing and concatenating wires (`{x[63-r:0], x[63:64-r]}`)
-    computes exact 64-bit left rotation for every 64-bit lane. -/
+/-- **Theorem 3.1 (0-Gate Wire Rotation = `BitVec.rotateLeft`):** -/
 theorem rotL64WirePure_eq_rotateLeft (x : BitVec 64) (r : Nat) (hr : r < 64) :
     rotL64WirePure x r hr = BitVec.rotateLeft x r := by
-  ext i
+  ext i hi
   unfold rotL64WirePure
   split
-  · subst_vars; simp
-  · simp [BitVec.getLsbD_append, BitVec.getLsbD_extractLsb', BitVec.getLsbD_rotateLeft]
-    split <;> omega
+  · next h0 => subst h0; simp
+  · simp only [BitVec.getElem_cast, BitVec.getElem_append, BitVec.getElem_extractLsb',
+               BitVec.getElem_rotateLeft, Nat.mod_eq_of_lt hr, Nat.zero_add]
+    by_cases hlt : i < r
+    · simp only [hlt, ↓reduceDIte, BitVec.getLsbD_eq_getElem (by omega : 64 - r + i < 64)]
+    · simp only [hlt, ↓reduceDIte, BitVec.getLsbD_eq_getElem (by omega : i - r < 64)]
 
 /-- **Theorem 3.2 (Single Registered Stage Exactness):**
     Every stage delays by 1 cycle and computes `keccakRoundPure rc` on all 25 lanes. -/
@@ -323,14 +344,24 @@ theorem keccakStageHW_atCycle {dom : DomainConfig}
     (keccakStageHW rc s).atCycle (t + 1) = keccakRoundPure (s.atCycle t) rc := by
   rfl
 
-/-- **Theorem 3.3 (12-Round GKR Segment Tap Exactness):**
-    At cycle `t + 12`, `mid12` equals the exact 12-round Keccak state of `inp` at cycle `t`. -/
+/-- **Theorem 3.3 (12-Round GKR Segment Tap Exactness):** -/
 theorem keccakF1600PipeHW_mid12_correct {dom : DomainConfig}
     (inp : KeccakStateSig dom) (t : Nat) :
     (keccakF1600PipeHW inp).mid12.atCycle (t + 12) =
     keccakHalf12Pure (inp.atCycle t) := by
-  simp only [keccakF1600PipeHW, keccakHalf12Pure, List.finRange, List.foldl]
-  repeat rw [keccakStageHW_atCycle]
+  simp only [keccakF1600PipeHW, keccakHalf12Pure, keccakRoundsPure]
+  rw [show t + 12 = (t + 11) + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 11 = (t + 10) + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 10 = (t + 9)  + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 9  = (t + 8)  + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 8  = (t + 7)  + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 7  = (t + 6)  + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 6  = (t + 5)  + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 5  = (t + 4)  + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 4  = (t + 3)  + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 3  = (t + 2)  + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 2  = (t + 1)  + 1 by omega, keccakStageHW_atCycle]
+  rw [keccakStageHW_atCycle]
   rfl
 
 /-- **Theorem 3.4 (Full 24-Stage Pipeline Exactness):**
@@ -340,29 +371,64 @@ theorem keccakF1600PipeHW_out24_correct {dom : DomainConfig}
     (inp : KeccakStateSig dom) (t : Nat) :
     (keccakF1600PipeHW inp).out24.atCycle (t + 24) =
     keccakF1600Pure (inp.atCycle t) := by
-  simp only [keccakF1600PipeHW, keccakF1600Pure, List.finRange, List.foldl]
-  repeat rw [keccakStageHW_atCycle]
+  simp only [keccakF1600PipeHW, keccakF1600Pure, keccakRoundsPure]
+  rw [show t + 24 = (t + 23) + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 23 = (t + 22) + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 22 = (t + 21) + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 21 = (t + 20) + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 20 = (t + 19) + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 19 = (t + 18) + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 18 = (t + 17) + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 17 = (t + 16) + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 16 = (t + 15) + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 15 = (t + 14) + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 14 = (t + 13) + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 13 = (t + 12) + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 12 = (t + 11) + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 11 = (t + 10) + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 10 = (t + 9)  + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 9  = (t + 8)  + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 8  = (t + 7)  + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 7  = (t + 6)  + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 6  = (t + 5)  + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 5  = (t + 4)  + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 4  = (t + 3)  + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 3  = (t + 2)  + 1 by omega, keccakStageHW_atCycle]
+  rw [show t + 2  = (t + 1)  + 1 by omega, keccakStageHW_atCycle]
+  rw [keccakStageHW_atCycle]
   rfl
 
-/-! ## 4. Synthesis & VED Entry Wrappers -/
+/-! ## 4. Synthesis Entry Wrappers (`defaultDomain`) -/
 
-/-- Single registered Keccak round (lane 0 output) for fast `#ved_u1` / `#synthesizeVerilog`
-    verification — modular hierarchical composition (`#ved_u2_hier`) builds the 24-stage
-    pipeline from 24 verified instances of `keccakStageHW`. -/
-def synth_keccakStage0_l0
+/-- Pack 25 lanes into a single 1600-bit bus or expose named lanes for synthesis. -/
+def mkState {dom : DomainConfig}
+    (i0  i1  i2  i3  i4  i5  i6  i7  i8  i9
+     i10 i11 i12 i13 i14 i15 i16 i17 i18 i19
+     i20 i21 i22 i23 i24 : Signal dom (BitVec 64)) : KeccakStateSig dom :=
+  { l0 := i0,   l1 := i1,   l2 := i2,   l3 := i3,   l4 := i4
+    l5 := i5,   l6 := i6,   l7 := i7,   l8 := i8,   l9 := i9
+    l10 := i10, l11 := i11, l12 := i12, l13 := i13, l14 := i14
+    l15 := i15, l16 := i16, l17 := i17, l18 := i18, l19 := i19
+    l20 := i20, l21 := i21, l22 := i22, l23 := i23, l24 := i24 }
+
+/-- Full 25-lane registered single Keccak-f[1600] round (`keccakStageHW`, round 0).
+    Exposes all 25 lanes (`l0..l24`) as named 64-bit output ports! -/
+def synth_keccakStage0
     (i0  i1  i2  i3  i4  i5  i6  i7  i8  i9
      i10 i11 i12 i13 i14 i15 i16 i17 i18 i19
      i20 i21 i22 i23 i24 : Signal defaultDomain (BitVec 64)) :
-    Signal defaultDomain (BitVec 64) :=
-  let inp : KeccakStateSig defaultDomain :=
-    { l0 := i0,   l1 := i1,   l2 := i2,   l3 := i3,   l4 := i4
-      l5 := i5,   l6 := i6,   l7 := i7,   l8 := i8,   l9 := i9
-      l10 := i10, l11 := i11, l12 := i12, l13 := i13, l14 := i14
-      l15 := i15, l16 := i16, l17 := i17, l18 := i18, l19 := i19
-      l20 := i20, l21 := i21, l22 := i22, l23 := i23, l24 := i24 }
-  (keccakStageHW (KECCAK_RC[0]) inp).l0
+    KeccakStateSig defaultDomain :=
+  keccakStageHW (KECCAK_RC[0])
+    (mkState i0 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i19 i20 i21 i22 i23 i24)
 
--- #synthesizeVerilog synth_keccakStage0_l0
--- #ved_u1 synth_keccakStage0_l0
+/-- Full 24-stage pipelined Keccak-f[1600] (`out24` — 256-bit Ethereum Keccak digest lanes `l3++l2++l1++l0`
+    OR full 25-lane output `KeccakStateSig`). Here we expose all 25 output lanes! -/
+def synth_keccakF1600Pipe
+    (i0  i1  i2  i3  i4  i5  i6  i7  i8  i9
+     i10 i11 i12 i13 i14 i15 i16 i17 i18 i19
+     i20 i21 i22 i23 i24 : Signal defaultDomain (BitVec 64)) :
+    KeccakStateSig defaultDomain :=
+  (keccakF1600PipeHW
+    (mkState i0 i1 i2 i3 i4 i5 i6 i7 i8 i9 i10 i11 i12 i13 i14 i15 i16 i17 i18 i19 i20 i21 i22 i23 i24)).out24
 
 end LeanVMSparkle.KeccakPipe
