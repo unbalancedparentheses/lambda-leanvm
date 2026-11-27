@@ -295,16 +295,32 @@ impl PolyEval256 {
 // =============================================================================
 
 /// Bit-sliced Keccak-f[1600] states before `chi` for the 12 GKR layers.
-/// - For `b < 18` (`<= 80 MiB`): stores all 12 layers directly (`windowed = false`).
-/// - For `b >= 18` (`11,200` sigs): stores a 6-layer sliding window inside ONE contiguous
-///   `Vec<E256>` arena (`5.03 GiB` = `6 × 838 MiB`, ZERO `ckpt_r4` buffer, ONLY 1 refill at `d = 6`!),
-///   which is then handed directly to `WARP-8` as its already-faulted `4.00 GiB` `w_tables` arena!
+/// - For `b < 18` (`<= 80 MiB`): stores all 12 layers directly (`ckpt_k = 1`, zero recompute).
+/// - For `b >= 18` (`11,200` sigs): **Checkpointed `BlockWitness`** (`ckpt_k = 4` default,
+///   configurable via `KWARP_CKPT_K` in `{1, 2, 3, 4, 6}`): stores ONLY `12 / K` checkpoints
+///   (`3 × 800 MiB = 2.34 GiB` at `K = 4` vs `5.03 GiB` in M10 -> `-2.69 GiB` Peak RAM and
+///   ZERO `d = 6` refill!), advancing `0..K-1` rounds on the fly inside each core's L2 cache via
+///   AVX-512 and freeing each `800 MiB` checkpoint immediately as GKR sweeps past it!
 pub struct BlockWitness {
     pub n_blocks: usize,
-    pub layers: Vec<Vec<u64>>,
-    pub windowed: bool,
-    layer_words: usize,
-    arena: Option<Vec<E256>>,
+    pub ckpt_k: usize,
+    ckpts: Vec<Vec<u64>>,
+}
+
+/// Reusable per-thread L2-resident scratch (`200 KiB`) for advancing a checkpoint block `0..K-1`
+/// Keccak rounds on the fly in AVX-512 (`bitsliced_chi_iota_512` + `bitsliced_linear_512`).
+pub struct AdvanceScratch {
+    state: Vec<[u64; 8]>,
+    u_buf: Vec<[u64; 8]>,
+}
+
+impl AdvanceScratch {
+    pub fn new() -> Self {
+        Self {
+            state: vec![[0u64; 8]; BITS],
+            u_buf: vec![[0u64; 8]; BITS],
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -556,7 +572,7 @@ impl<T> SendMutPtr<T> {
 }
 
 /// Allocate an uninitialized `Vec<T>` of length `len` (zero upfront memset; avoids Linux THP
-/// compaction lock contention across 32 first-touch threads!).
+/// compaction lock contention on burst first-touch buffers like `codeword_cols` & `w_tables`).
 /// Caller MUST initialize every element before reading.
 pub(crate) unsafe fn alloc_huge_uninit<T>(len: usize) -> Vec<T> {
     let mut v: Vec<T> = Vec::with_capacity(len);
@@ -566,10 +582,44 @@ pub(crate) unsafe fn alloc_huge_uninit<T>(len: usize) -> Vec<T> {
     v
 }
 
-/// Allocate an uninitialized `Vec<u64>` of length `len` with THP hugepage hint.
+/// Allocate an uninitialized `Vec<T>` backed by Linux 2 MiB `MADV_HUGEPAGE` (512× fewer dTLB
+/// misses & instant `munmap`) for long-lived, multi-pass GKR buffers (`BlockWitness` & `ScratchE256`).
+pub(crate) unsafe fn alloc_thp_uninit<T>(len: usize) -> Vec<T> {
+    let mut v: Vec<T> = Vec::with_capacity(len);
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::OnceLock;
+        static USE_THP: OnceLock<bool> = OnceLock::new();
+        let use_thp = *USE_THP.get_or_init(|| std::env::var_os("KWARP_NO_THP").is_none());
+        let bytes = len.saturating_mul(core::mem::size_of::<T>());
+        if use_thp && bytes >= (2 << 20) {
+            unsafe extern "C" {
+                fn madvise(
+                    addr: *mut core::ffi::c_void,
+                    length: usize,
+                    advice: core::ffi::c_int,
+                ) -> core::ffi::c_int;
+            }
+            const MADV_HUGEPAGE: core::ffi::c_int = 14;
+            let ptr = v.as_mut_ptr() as usize;
+            let page = 4096usize;
+            let start = ptr & !(page - 1);
+            let end = (ptr + bytes + page - 1) & !(page - 1);
+            unsafe {
+                madvise(start as *mut core::ffi::c_void, end - start, MADV_HUGEPAGE);
+            }
+        }
+    }
+    unsafe {
+        v.set_len(len);
+    }
+    v
+}
+
+/// Allocate an uninitialized `Vec<u64>` of length `len` with selective Linux THP hugepage hint.
 /// Caller MUST initialize every element before reading.
 unsafe fn alloc_uninit_u64(len: usize) -> Vec<u64> {
-    unsafe { alloc_huge_uninit::<u64>(len) }
+    unsafe { alloc_thp_uninit::<u64>(len) }
 }
 
 #[inline(always)]
@@ -603,97 +653,36 @@ pub(crate) unsafe fn stream_copy_u64(dst: *mut u64, src: *const u64, len: usize)
 }
 
 impl BlockWitness {
-    /// Build bit-sliced 512-instance Keccak-f[1600] states directly from `WitnessView`!
-    /// Uses a 4-layer streaming window + 1 `r=4` checkpoint for `b >= 18` (`-5.88 GiB` RAM!),
-    /// or all 12 layers directly for small `b < 18`.
+    /// Build bit-sliced 512-instance Checkpointed `BlockWitness` directly from `WitnessView`!
+    /// Uses `ckpt_k = 4` (`3` checkpoints = `2.34 GiB` at `b = 21`, override via `KWARP_CKPT_K`)
+    /// for `b >= 18`, or `ckpt_k = 1` (all 12 layers) for small `b < 18`.
     pub(crate) fn build(view: WitnessView<'_>, b: usize) -> Self {
+        let ckpt_k = if b >= 18 {
+            std::env::var("KWARP_CKPT_K")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&k| matches!(k, 1 | 2 | 3 | 4 | 6))
+                .unwrap_or(4)
+        } else {
+            1
+        };
+        Self::build_with_k(view, b, ckpt_k)
+    }
+
+    pub(crate) fn build_with_k(view: WitnessView<'_>, b: usize, ckpt_k: usize) -> Self {
         assert!(b >= 9, "BlockWitness requires b >= 9 (at least 512 permutations)");
+        assert!(12 % ckpt_k == 0 && ckpt_k >= 1);
         let n_blocks = 1usize << (b - 9);
         let layer_words = 2 * n_blocks * BLOCK_LEN;
-        let windowed = b >= 18;
+        let n_ckpts = 12 / ckpt_k;
 
-        if !windowed {
-            let mut layers: Vec<Vec<u64>> = (0..12)
-                .map(|_| unsafe { alloc_uninit_u64(layer_words) })
-                .collect();
-            let ptrs: [SendMutPtr<u64>; 12] =
-                core::array::from_fn(|d| SendMutPtr(layers[d].as_mut_ptr()));
-
-            (0..(2 * n_blocks)).into_par_iter().for_each_init(
-                || {
-                    (
-                        vec![[0u64; 8]; BITS],
-                        vec![[0u64; 8]; BITS],
-                        vec![[0u64; 64]; 25],
-                    )
-                },
-                |(state, u, block64), task| {
-                    let seg = task / n_blocks;
-                    let g = task % n_blocks;
-                    let slot_base = if seg == 0 { 0 } else { SLOT_MID_BASE };
-                    let rc_base = if seg == 0 { 0 } else { 12 };
-                    let perm_base = g * BLOCK;
-
-                    for w in 0..8 {
-                        let p0 = perm_base + 64 * w;
-                        for i in 0..64 {
-                            let row = view.row(p0 + i);
-                            for lane in 0..25 {
-                                block64[lane][i] = row[slot_base + lane].0;
-                            }
-                        }
-                        for lane in 0..25 {
-                            transpose64(&mut block64[lane]);
-                            let base_j = lane << 6;
-                            for z in 0..64 {
-                                state[base_j + z][w] = block64[lane][z];
-                            }
-                        }
-                    }
-
-                    let dst_off = (seg * n_blocks + g) * BLOCK_LEN;
-                    for r in 0..12 {
-                        let st_arr: &[[u64; 8]; BITS] = state.as_slice().try_into().unwrap();
-                        let u_arr: &mut [[u64; 8]; BITS] = u.as_mut_slice().try_into().unwrap();
-                        bitsliced_linear_512(st_arr, u_arr);
-                        let d = 11 - r;
-                        unsafe {
-                            stream_copy_u64(
-                                ptrs[d].as_ptr().add(dst_off),
-                                u.as_ptr().cast::<u64>(),
-                                BLOCK_LEN,
-                            );
-                        }
-                        if r < 11 {
-                            let u_arr: &[[u64; 8]; BITS] = u.as_slice().try_into().unwrap();
-                            let st_arr: &mut [[u64; 8]; BITS] =
-                                state.as_mut_slice().try_into().unwrap();
-                            bitsliced_chi_iota_512(u_arr, st_arr, RC[rc_base + r]);
-                        }
-                    }
-                },
-            );
-            #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
-            unsafe {
-                core::arch::x86_64::_mm_sfence();
-            }
-            return Self {
-                n_blocks,
-                layers,
-                windowed: false,
-                layer_words,
-                arena: None,
-            };
-        }
-
-        // Windowed mode (`b >= 18`): allocate ONE contiguous 6-layer `Vec<E256>` arena
-        // (`5.03 GiB` = `6 × 838 MiB` at `b=21`, ZERO `ckpt_r4`, ONLY 1 refill at `d = 6`!),
-        // then hand that exact already-faulted arena directly to `WARP-8` (`4.00 GiB` `w_tables`)!
-        debug_assert_eq!(layer_words % 4, 0);
-        let mut arena: Vec<E256> = unsafe { alloc_huge_uninit(6 * (layer_words / 4)) };
-        let base_ptr = arena.as_mut_ptr().cast::<u64>();
-        let win_ptrs: [SendMutPtr<u64>; 6] =
-            core::array::from_fn(|k| SendMutPtr(unsafe { base_ptr.add(k * layer_words) }));
+        let mut ckpts: Vec<Vec<u64>> = (0..n_ckpts)
+            .map(|_| unsafe { alloc_uninit_u64(layer_words) })
+            .collect();
+        let ptrs: Vec<SendMutPtr<u64>> = ckpts
+            .iter_mut()
+            .map(|buf| SendMutPtr(buf.as_mut_ptr()))
+            .collect();
 
         (0..(2 * n_blocks)).into_par_iter().for_each_init(
             || {
@@ -728,21 +717,22 @@ impl BlockWitness {
                 }
 
                 let dst_off = (seg * n_blocks + g) * BLOCK_LEN;
-                for r in 0..12 {
+                let max_r = (n_ckpts - 1) * ckpt_k;
+                for r in 0..=max_r {
                     let st_arr: &[[u64; 8]; BITS] = state.as_slice().try_into().unwrap();
                     let u_arr: &mut [[u64; 8]; BITS] = u.as_mut_slice().try_into().unwrap();
                     bitsliced_linear_512(st_arr, u_arr);
-                    if r >= 6 {
-                        let d = 11 - r; // 0..6 -> slot = d
+                    if r % ckpt_k == 0 {
+                        let idx = r / ckpt_k;
                         unsafe {
                             stream_copy_u64(
-                                win_ptrs[d].as_ptr().add(dst_off),
+                                ptrs[idx].as_ptr().add(dst_off),
                                 u.as_ptr().cast::<u64>(),
                                 BLOCK_LEN,
                             );
                         }
                     }
-                    if r < 11 {
+                    if r < max_r {
                         let u_arr: &[[u64; 8]; BITS] = u.as_slice().try_into().unwrap();
                         let st_arr: &mut [[u64; 8]; BITS] =
                             state.as_mut_slice().try_into().unwrap();
@@ -757,106 +747,69 @@ impl BlockWitness {
         }
         Self {
             n_blocks,
-            layers: Vec::new(),
-            windowed: true,
-            layer_words,
-            arena: Some(arena),
+            ckpt_k,
+            ckpts,
         }
     }
 
-    /// Refill the 6-layer window in-place ONCE at `d = 6` (`r = 0..6`, ZERO new allocations / ZERO page faults!).
-    pub(crate) fn prepare_layer(&mut self, view: WitnessView<'_>, d: usize) {
-        if !self.windowed || d != 6 {
-            return;
-        }
-        let n_blocks = self.n_blocks;
-        let layer_words = self.layer_words;
-        let base_ptr = self.arena.as_mut().expect("arena present").as_mut_ptr().cast::<u64>();
-        let win_ptrs: [SendMutPtr<u64>; 6] =
-            core::array::from_fn(|k| SendMutPtr(unsafe { base_ptr.add(k * layer_words) }));
-        (0..(2 * n_blocks)).into_par_iter().for_each_init(
-            || {
-                (
-                    vec![[0u64; 8]; BITS],
-                    vec![[0u64; 8]; BITS],
-                    vec![[0u64; 64]; 25],
-                )
-            },
-            |(state, u, block64), task| {
-                let seg = task / n_blocks;
-                let g = task % n_blocks;
-                let slot_base = if seg == 0 { 0 } else { SLOT_MID_BASE };
-                let rc_base = if seg == 0 { 0 } else { 12 };
-                let perm_base = g * BLOCK;
-                for w in 0..8 {
-                    let p0 = perm_base + 64 * w;
-                    for i in 0..64 {
-                        let row = view.row(p0 + i);
-                        for lane in 0..25 {
-                            block64[lane][i] = row[slot_base + lane].0;
-                        }
-                    }
-                    for lane in 0..25 {
-                        transpose64(&mut block64[lane]);
-                        let base_j = lane << 6;
-                        for z in 0..64 {
-                            state[base_j + z][w] = block64[lane][z];
-                        }
-                    }
-                }
-                let dst_off = (seg * n_blocks + g) * BLOCK_LEN;
-                for r in 0..6 {
-                    let st_arr: &[[u64; 8]; BITS] = state.as_slice().try_into().unwrap();
-                    let u_arr: &mut [[u64; 8]; BITS] = u.as_mut_slice().try_into().unwrap();
-                    bitsliced_linear_512(st_arr, u_arr);
-                    let slot = 5 - r; // d = 11 - r in 6..12 -> slot = d % 6 = 5 - r
-                    unsafe {
-                        stream_copy_u64(
-                            win_ptrs[slot].as_ptr().add(dst_off),
-                            u.as_ptr().cast::<u64>(),
-                            BLOCK_LEN,
-                        );
-                    }
-                    if r < 5 {
-                        let u_arr: &[[u64; 8]; BITS] = u.as_slice().try_into().unwrap();
-                        let st_arr: &mut [[u64; 8]; BITS] =
-                            state.as_mut_slice().try_into().unwrap();
-                        bitsliced_chi_iota_512(u_arr, st_arr, RC[rc_base + r]);
-                    }
-                }
-            },
-        );
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
-        unsafe {
-            core::arch::x86_64::_mm_sfence();
-        }
-    }
+    /// No-op for Checkpointed `BlockWitness` (ZERO refills ever!).
+    pub(crate) fn prepare_layer(&mut self, _view: WitnessView<'_>, _d: usize) {}
 
+    /// Materialize pre-`chi` bit-sliced block `(layer, seg, g)` into `scratch` (zero-copy when
+    /// `r = 11 - layer` is a stored checkpoint; otherwise advances `1..K-1` Keccak rounds inside L2!).
     #[inline(always)]
-    pub fn block(&self, layer: usize, seg: usize, g: usize) -> &[u64] {
+    pub fn block_into<'a>(
+        &'a self,
+        layer: usize,
+        seg: usize,
+        g: usize,
+        scratch: &'a mut AdvanceScratch,
+    ) -> &'a [u64] {
+        let r = 11 - layer;
+        let ckpt_idx = r / self.ckpt_k;
+        let ckpt_r = ckpt_idx * self.ckpt_k;
         let off = (seg * self.n_blocks + g) * BLOCK_LEN;
-        if self.windowed {
-            let slot = layer % 6;
-            let ptr = self.arena.as_ref().unwrap().as_ptr().cast::<u64>();
-            unsafe { core::slice::from_raw_parts(ptr.add(slot * self.layer_words + off), BLOCK_LEN) }
-        } else {
-            &self.layers[layer][off..off + BLOCK_LEN]
+        let base = &self.ckpts[ckpt_idx][off..off + BLOCK_LEN];
+        if r == ckpt_r {
+            return base;
         }
+        let rc_base = if seg == 0 { 0 } else { 12 };
+        let base_arr: &[[u64; 8]; BITS] =
+            unsafe { &*(base.as_ptr().cast::<[[u64; 8]; BITS]>()) };
+        let st_arr: &mut [[u64; 8]; BITS] = scratch.state.as_mut_slice().try_into().unwrap();
+        let u_arr: &mut [[u64; 8]; BITS] = scratch.u_buf.as_mut_slice().try_into().unwrap();
+        bitsliced_chi_iota_512(base_arr, st_arr, RC[rc_base + ckpt_r]);
+        bitsliced_linear_512(st_arr, u_arr);
+        for cur_r in (ckpt_r + 1)..r {
+            bitsliced_chi_iota_512(u_arr, st_arr, RC[rc_base + cur_r]);
+            bitsliced_linear_512(st_arr, u_arr);
+        }
+        unsafe { core::slice::from_raw_parts(scratch.u_buf.as_ptr().cast::<u64>(), BLOCK_LEN) }
     }
 
-    /// Take ownership of layer `d`'s buffer once layer `d` is finished (only when `windowed == false`;
-    /// when `windowed == true`, the entire contiguous `Vec<E256>` arena is preserved for `WARP-8`!).
+    /// Direct zero-copy slice (only valid when `ckpt_k == 1`, used by unit tests).
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub fn block(&self, layer: usize, seg: usize, g: usize) -> &[u64] {
+        debug_assert_eq!(self.ckpt_k, 1);
+        let r = 11 - layer;
+        let off = (seg * self.n_blocks + g) * BLOCK_LEN;
+        &self.ckpts[r][off..off + BLOCK_LEN]
+    }
+
+    /// Immediately release checkpoint `(11 - layer) / ckpt_k` (`800 MiB`) once GKR sweeps past it!
     pub fn take_layer(&mut self, layer: usize) -> Vec<u64> {
-        if self.windowed {
-            Vec::new()
+        let r = 11 - layer;
+        if r % self.ckpt_k == 0 {
+            core::mem::take(&mut self.ckpts[r / self.ckpt_k])
         } else {
-            core::mem::take(&mut self.layers[layer])
+            Vec::new()
         }
     }
 
-    /// Hand over the already-faulted contiguous `Vec<E256>` arena (`5.03 GiB` at `b=21`) for reuse!
+    /// Checkpointed `BlockWitness` frees each checkpoint incrementally (`<= 2.34 GiB` peak).
     pub fn into_arena(self) -> Option<Vec<E256>> {
-        self.arena
+        None
     }
 }
 
@@ -1372,8 +1325,8 @@ pub fn pack_products_segment_portable(
     let embed16 = |m: u16| emb_lo[(m & 0xff) as usize] ^ emb_hi[(m >> 8) as usize];
     (0..bw.n_blocks)
         .into_par_iter()
-        .map(|g| {
-            let blk = bw.block(layer, seg, g);
+        .map_init(AdvanceScratch::new, |adv, g| {
+            let blk = bw.block_into(layer, seg, g, adv);
             let eqg = eq_blocks[g];
             let mut local = [[E256::ZERO; PRODUCT_BITS]; PACKS];
             for r in 0..5 {
@@ -1447,9 +1400,9 @@ pub fn pack_products_segment(
         let sums: Vec<E256> = (0..bw.n_blocks)
             .into_par_iter()
             .fold(
-                || (kernel.scratch(), vec![E256::ZERO; P1_PAYLOAD_BITS]),
-                |(mut scratch, mut acc), g| {
-                    kernel.block_sums(&mut scratch, bw.block(layer, seg, g));
+                || (kernel.scratch(), AdvanceScratch::new(), vec![E256::ZERO; P1_PAYLOAD_BITS]),
+                |(mut scratch, mut adv, mut acc), g| {
+                    kernel.block_sums(&mut scratch, bw.block_into(layer, seg, g, &mut adv));
                     let eq4 = E256x4::splat(eq_blocks[g]);
                     let mut i = 0;
                     while i + 4 <= P1_PAYLOAD_BITS {
@@ -1458,10 +1411,10 @@ pub fn pack_products_segment(
                         cur.mul_acc(eq4, v).write_slice(&mut acc[i..]);
                         i += 4;
                     }
-                    (scratch, acc)
+                    (scratch, adv, acc)
                 },
             )
-            .map(|(_, acc)| acc)
+            .map(|(_, _, acc)| acc)
             .reduce(
                 || vec![E256::ZERO; P1_PAYLOAD_BITS],
                 |mut a, b| {
@@ -1965,8 +1918,8 @@ pub fn skip_mixed_segment_portable(
     let eval16 = |m: u16| lut_lo[(m & 0xff) as usize] + lut_hi[(m >> 8) as usize];
     (0..bw.n_blocks)
         .into_par_iter()
-        .map(|g| {
-            let blk = bw.block(layer, seg, g);
+        .map_init(AdvanceScratch::new, |adv, g| {
+            let blk = bw.block_into(layer, seg, g, adv);
             let mut local = [E256::ZERO; MIXED];
             for half in 0..2 {
                 let eq_h = eq_groups[2 * g + half];
@@ -2064,9 +2017,15 @@ pub fn skip_mixed_segment(
         let v = (0..bw.n_blocks)
             .into_par_iter()
             .fold(
-                || (skip_gfni_256::SkipScratch256::new(), vec![E256::ZERO; MIXED]),
-                |(mut sc, mut acc), g| {
-                    sc.run(&sw, bw.block(layer, seg, g));
+                || {
+                    (
+                        skip_gfni_256::SkipScratch256::new(),
+                        AdvanceScratch::new(),
+                        vec![E256::ZERO; MIXED],
+                    )
+                },
+                |(mut sc, mut adv, mut acc), g| {
+                    sc.run(&sw, bw.block_into(layer, seg, g, &mut adv));
                     for half in 0..2 {
                         let eq_h = eq_groups[2 * g + half];
                         let eq4 = E256x4::splat(eq_h);
@@ -2089,10 +2048,10 @@ pub fn skip_mixed_segment(
                             i += 1;
                         }
                     }
-                    (sc, acc)
+                    (sc, adv, acc)
                 },
             )
-            .map(|(_, acc)| acc)
+            .map(|(_, _, acc)| acc)
             .reduce(
                 || vec![E256::ZERO; MIXED],
                 |mut a, b| {
@@ -2661,8 +2620,8 @@ impl ScratchE256 {
     pub fn new(n_blocks: usize) -> Self {
         let rows_a = 2 * 2 * n_blocks; // 2 segments * 2 groups/block
         let rows_b = (rows_a / 2).max(4);
-        let buf_a = unsafe { alloc_huge_uninit::<E256x4>(rows_a * ROW_CHUNKS) };
-        let buf_b = unsafe { alloc_huge_uninit::<E256x4>(rows_b * ROW_CHUNKS) };
+        let buf_a = unsafe { alloc_thp_uninit::<E256x4>(rows_a * ROW_CHUNKS) };
+        let buf_b = unsafe { alloc_thp_uninit::<E256x4>(rows_b * ROW_CHUNKS) };
         Self { buf_a, buf_b }
     }
 }
@@ -2874,14 +2833,17 @@ pub fn prove_layer_hc2(
         let sums8 = (0..(2 * n_quads_seg))
             .into_par_iter()
             .fold(
-                || (vec![E256x4::ZERO; 4 * ROW_CHUNKS], [E256::ZERO; 8]),
-                |(mut local4, mut acc), task| {
+                || (vec![E256x4::ZERO; 4 * ROW_CHUNKS], AdvanceScratch::new(), [E256::ZERO; 8]),
+                |(mut local4, mut adv, mut acc), task| {
                     let seg = task / n_quads_seg;
                     let q_idx = task % n_quads_seg;
                     let blk0 = 2 * q_idx;
-                    row_maps.build_two_rows(bw.block(d, seg, blk0), &mut local4[..2 * ROW_CHUNKS]);
                     row_maps.build_two_rows(
-                        bw.block(d, seg, blk0 + 1),
+                        bw.block_into(d, seg, blk0, &mut adv),
+                        &mut local4[..2 * ROW_CHUNKS],
+                    );
+                    row_maps.build_two_rows(
+                        bw.block_into(d, seg, blk0 + 1, &mut adv),
                         &mut local4[2 * ROW_CHUNKS..],
                     );
                     let rnd = get_round(seg);
@@ -2907,10 +2869,10 @@ pub fn prove_layer_hc2(
                         let src_u64 = local4.as_ptr().cast::<u64>();
                         stream_copy_u64(dst_u64, src_u64, 4 * ROW_CHUNKS * 16);
                     }
-                    (local4, acc)
+                    (local4, adv, acc)
                 },
             )
-            .map(|(_, acc)| acc)
+            .map(|(_, _, acc)| acc)
             .reduce(
                 || [E256::ZERO; 8],
                 |mut a, b| {
@@ -2932,9 +2894,10 @@ pub fn prove_layer_hc2(
         // `rows_per_seg == 2` (`b == 9`, `n_blocks == 1`)!
         let mut h0 = E256::ZERO;
         let mut h_inf = E256::ZERO;
+        let mut adv = AdvanceScratch::new();
         for seg in 0..2 {
             let dst = &mut scratch.buf_a[seg * 2 * ROW_CHUNKS..(seg + 1) * 2 * ROW_CHUNKS];
-            row_maps.build_two_rows(bw.block(d, seg, 0), dst);
+            row_maps.build_two_rows(bw.block_into(d, seg, 0, &mut adv), dst);
             let rnd = get_round(seg);
             rnd.scale_row_in_place(&mut dst[..ROW_CHUNKS]);
             rnd.scale_row_in_place(&mut dst[ROW_CHUNKS..]);
@@ -3387,6 +3350,23 @@ mod tests {
         let slices = [wit.as_slice()];
         let view = WitnessView::multi(&slices, b_log);
         let bw = BlockWitness::build(view, b_log);
+
+        // Verify Checkpointed `BlockWitness` (`K = 3, 4, 6`) matches `K = 1` BIT-EXACT across ALL 12 layers!
+        for &ckpt_k in &[3usize, 4, 6] {
+            let bw_k = BlockWitness::build_with_k(view, b_log, ckpt_k);
+            let mut adv = AdvanceScratch::new();
+            for d in 0..12 {
+                for seg in 0..2 {
+                    for g in 0..bw.n_blocks {
+                        assert_eq!(
+                            bw_k.block_into(d, seg, g, &mut adv),
+                            bw.block(d, seg, g),
+                            "Checkpointed BlockWitness K={ckpt_k} mismatch at d={d} seg={seg} g={g}"
+                        );
+                    }
+                }
+            }
+        }
 
         let pos_w: Vec<E256> = (0..BITS).map(|_| rand_e256(&mut seed)).collect();
         let eq_blocks: Vec<E256> = (0..bw.n_blocks).map(|_| rand_e256(&mut seed)).collect();

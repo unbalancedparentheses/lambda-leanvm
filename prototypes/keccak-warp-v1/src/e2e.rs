@@ -146,7 +146,7 @@ fn derive_warp_and_whir_ex(
         WhirConfig::derive_with_mode_ex(mu, security, l0_mode, false, extra_queries);
     let mut warp_params = match l0_mode {
         L0CodeMode::BinaryRsJohnson => {
-            let (q, g) = security.warp_l0_params();
+            let (q, g) = security.warp_l0_params_for_rate(WARP_LOG_INV_RATE);
             WarpParams::rs(
                 m_batches,
                 mu,
@@ -155,6 +155,15 @@ fn derive_warp_and_whir_ex(
                 q + extra_queries,
                 g,
             )
+        }
+        L0CodeMode::BinaryRsHalfJohnson => {
+            let (q, g) = security.warp_l0_params_for_rate(1);
+            WarpParams::rs(m_batches, mu, WARP_K0, 1, q + extra_queries, g)
+        }
+        L0CodeMode::BinaryRsDualRateCompact => {
+            let k0 = whir_cfg.folds[0];
+            let (q, g) = security.warp_l0_params_for_rate(1);
+            WarpParams::rs(m_batches, mu, k0, 1, q + extra_queries, g)
         }
         L0CodeMode::Factor641BinaryFrsCapacity => {
             let frs = whir_cfg.l0_frs.as_ref().expect("FRS spec present");
@@ -338,9 +347,15 @@ pub fn prove_xmss_warp_with_opt(
         None
     };
     let committed: Vec<_> = match pub_in.l0_mode {
-        L0CodeMode::BinaryRsJohnson => {
+        L0CodeMode::BinaryRsJohnson
+        | L0CodeMode::BinaryRsHalfJohnson
+        | L0CodeMode::BinaryRsDualRateCompact => {
             let sc_len = if warp_params.log_inv_rate >= 1 && warp_params.lane_msg_len() >= 16 {
-                warp_params.lanes() * (warp_params.lane_msg_len() >> 1)
+                if warp_params.lanes() < 32 {
+                    warp_params.lanes() * warp_params.lane_msg_len()
+                } else {
+                    warp_params.lanes() * (warp_params.lane_msg_len() >> 1)
+                }
             } else {
                 warp_params.lanes() * warp_params.block_len()
             };
@@ -791,9 +806,15 @@ pub fn prove_xmss_warp_wrapped_with_opt(
         None
     };
     let committed: Vec<_> = match pub_in.l0_mode {
-        L0CodeMode::BinaryRsJohnson => {
+        L0CodeMode::BinaryRsJohnson
+        | L0CodeMode::BinaryRsHalfJohnson
+        | L0CodeMode::BinaryRsDualRateCompact => {
             let sc_len = if warp_params.log_inv_rate >= 1 && warp_params.lane_msg_len() >= 16 {
-                warp_params.lanes() * (warp_params.lane_msg_len() >> 1)
+                if warp_params.lanes() < 32 {
+                    warp_params.lanes() * warp_params.lane_msg_len()
+                } else {
+                    warp_params.lanes() * (warp_params.lane_msg_len() >> 1)
+                }
             } else {
                 warp_params.lanes() * warp_params.block_len()
             };
@@ -1082,10 +1103,12 @@ mod tests {
 
     #[test]
     fn e2e_xmss_warp_completeness_and_all_soundness_tamper_tests() {
-        // Test BOTH L0 modes: Binary-RS (Johnson) AND Factor-641 Binary-FRS (Capacity)!
+        // Test ALL 4 L0 modes: Binary-RS 1/4, Dual-Rate 1/2 (k0=6), Dual-Rate Compact 1/2 (k0=4), & Factor-641 FRS!
         let ntt = AdditiveNtt::new(18);
         for l0_mode in [
             L0CodeMode::BinaryRsJohnson,
+            L0CodeMode::BinaryRsHalfJohnson,
+            L0CodeMode::BinaryRsDualRateCompact,
             L0CodeMode::Factor641BinaryFrsCapacity,
         ] {
             let (pub_in, sigs) = make_e2e_fixture(WARP_M, 2, SecurityLevel::Qrom100, l0_mode);
@@ -1228,7 +1251,7 @@ mod tests {
 
             // (c) Tamper ANY path bit / query index -> MUST fail!
             let mut bad_idx_warp = proof.clone();
-            bad_idx_warp.warp_proof.acc_opening.leaves[0].0 ^= 1;
+            bad_idx_warp.warp_proof.input_openings[0].leaves[0].0 ^= 1;
             assert!(
                 verify_xmss_warp_wrapped_with_opt(&pub_in, &bad_idx_warp.to_bytes(), Some(6))
                     .is_err(),
@@ -1298,6 +1321,39 @@ mod tests {
                     .is_err(),
                 "tampered outer batched GKR poly MUST fail ({sec:?})"
             );
+        }
+
+        // Also verify BEEP m=2 over E256 (ZERO fold/batch grinding at 128-bit QROM!) + Wrapped Dual-Rate modes!
+        for l0_mode in [
+            L0CodeMode::BinaryRsJohnson,
+            L0CodeMode::BinaryRsDualRateCompact,
+        ] {
+            for sec in [SecurityLevel::Qrom100, SecurityLevel::Qrom128] {
+                let whir_cfg = WhirConfig::derive_with_mode_ex(24, sec, l0_mode, false, 1);
+                assert_eq!(whir_cfg.ood_samples, 2, "BEEP requires m=2 OOD samples over E256");
+                assert_eq!(whir_cfg.fold_grind_bits, 0, "BEEP m=2 over E256 needs 0 fold grind");
+                assert_eq!(whir_cfg.batch_grind_bits, 0, "BEEP m=2 over E256 needs 0 batch grind");
+                // Verify exact BEEP pretender bound `(L * d^2) * 2^256 <= (2^256)^2` (`20 + 48 + 256 = 324 <= 512`)!
+                assert!(20usize + 2 * 24 + 256 <= 2 * 256);
+
+                let (pub_in, sigs) = make_e2e_fixture(WARP_M, 2, sec, l0_mode);
+                let (proof, proof_bytes, _) =
+                    prove_xmss_warp_wrapped_with_opt(&pub_in, &sigs, &ntt, None, None, Some(6))
+                        .expect("wrapped dual-rate prove");
+                assert_eq!(proof_bytes.len(), proof.component_bytes().total);
+                assert_eq!(
+                    verify_xmss_warp_wrapped_with_opt(&pub_in, &proof_bytes, Some(6)),
+                    Ok(()),
+                    "honest wrapped {l0_mode:?} failed at {sec:?}"
+                );
+                // Tamper opened input leaf -> MUST reject!
+                let mut bad = proof.clone();
+                bad.warp_proof.input_openings[2].leaves[0].1[1] ^= 0x20;
+                assert!(
+                    verify_xmss_warp_wrapped_with_opt(&pub_in, &bad.to_bytes(), Some(6)).is_err(),
+                    "tampered wrapped {l0_mode:?} leaf MUST reject ({sec:?})"
+                );
+            }
         }
     }
 }

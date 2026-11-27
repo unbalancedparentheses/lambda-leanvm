@@ -530,7 +530,13 @@ pub fn prove_merkle_wrap(
         _ => owned_pfa.as_ref().unwrap(),
     };
     let commit_params = WarpParams::frs(1, frs_spec, whir_cfg.queries[0], whir_cfg.query_grind_bits);
-    let committed = commit_witness_frs(&commit_params, pfa, witness_k);
+    let committed = if commit_params.lanes() == 2 {
+        let mut grid2: Vec<[K; 2]> =
+            unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(pfa.n) };
+        crate::warp::commit_witness_frs_2lanes_with_scratch(&commit_params, pfa, witness_k, &mut grid2)
+    } else {
+        commit_witness_frs(&commit_params, pfa, witness_k)
+    };
     let root_wrap = committed.claim.root;
 
     tr.absorb_u64(b_wrap as u64);

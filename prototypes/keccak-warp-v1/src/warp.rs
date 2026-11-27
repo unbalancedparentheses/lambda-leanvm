@@ -219,11 +219,18 @@ impl WarpProof {
         w.write_digest(&self.acc_claim.root);
         w.write_e256(self.acc_claim.value);
         w.write_u64(self.query_grind_nonce);
-        // Write `acc_opening` WITH indices, and all `M` `input_openings` WITHOUT redundant indices!
-        w.write_pruned_opening_ex(&self.acc_opening, true, include_siblings);
+        // Write `input_openings[0]` WITH shared indices and `1..M` WITHOUT redundant indices;
+        // OMIT redundant `acc_opening.leaves` completely (verifier deterministically derives
+        // `acc_leaf = sum_j beta^j * input_leaf[j]` and checks `acc_root`!), keeping only `acc` siblings if unwrapped!
         w.write_u32(self.input_openings.len() as u32);
-        for inp in &self.input_openings {
-            w.write_pruned_opening_ex(inp, false, include_siblings);
+        for (idx, inp) in self.input_openings.iter().enumerate() {
+            w.write_pruned_opening_ex(inp, idx == 0, include_siblings);
+        }
+        if include_siblings {
+            w.write_u32(self.acc_opening.siblings.len() as u32);
+            for s in &self.acc_opening.siblings {
+                w.write_digest(s);
+            }
         }
     }
 
@@ -254,20 +261,21 @@ impl WarpProof {
         let acc_root = r.read_digest()?;
         let acc_value = r.read_e256()?;
         let query_grind_nonce = r.read_u64()?;
-        let acc_opening = r.read_pruned_opening_ex(
-            None,
-            params.num_queries,
-            params.acc_leaf_bytes(),
-            65536,
-            include_siblings,
-        )?;
-        let shared_indices: Vec<usize> = acc_opening.leaves.iter().map(|(idx, _)| *idx).collect();
         let num_in = r.read_u32()? as usize;
-        if num_in != params.m_instances {
+        if num_in != params.m_instances || num_in == 0 {
             return Err(CodecError::InvalidLength);
         }
         let mut input_openings = Vec::with_capacity(num_in);
-        for _ in 0..num_in {
+        let first = r.read_pruned_opening_ex(
+            None,
+            params.num_queries,
+            params.input_leaf_bytes(),
+            65536,
+            include_siblings,
+        )?;
+        let shared_indices: Vec<usize> = first.leaves.iter().map(|(idx, _)| *idx).collect();
+        input_openings.push(first);
+        for _ in 1..num_in {
             input_openings.push(r.read_pruned_opening_ex(
                 Some(&shared_indices),
                 params.num_queries,
@@ -276,6 +284,23 @@ impl WarpProof {
                 include_siblings,
             )?);
         }
+        let acc_siblings = if include_siblings {
+            let ns = r.read_u32()? as usize;
+            if ns > 65536 {
+                return Err(CodecError::InvalidLength);
+            }
+            let mut sibs = Vec::with_capacity(ns);
+            for _ in 0..ns {
+                sibs.push(r.read_digest()?);
+            }
+            sibs
+        } else {
+            Vec::new()
+        };
+        let acc_opening = PrunedOpening {
+            leaves: Vec::new(), // deterministically reconstructed by verifier from `input_openings` + `beta`!
+            siblings: acc_siblings,
+        };
         Ok(Self {
             sumcheck_rounds,
             folded_evals,
@@ -310,6 +335,81 @@ pub fn commit_witness_only_with_scratch(
         unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(block_len * lanes) };
     let mut leaf_digests: Vec<Digest384> =
         unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(block_len) };
+
+    // When `lanes < 32` (`k0 = 4`, `16` lanes in `DualRateCompact`), stream ONE full coset at a time
+    // with `2 * lanes = 32` parallel half-coset tasks so ALL 32 cores stay saturated!
+    if params.log_inv_rate >= 1
+        && msg_len >= 16
+        && lanes < 32
+        && encoded_scratch.len() >= lanes * msg_len
+    {
+        let num_cosets = 1usize << params.log_inv_rate;
+        let enc_coset = &mut encoded_scratch[..lanes * msg_len];
+        let mut dt_ntt_ns = 0u128;
+        let mut dt_hash_ns = 0u128;
+        let mut total_perms = 0u64;
+        for c in 0..num_cosets {
+            let t0 = std::time::Instant::now();
+            ntt.encode_rs_k_coset_par(&witness, lanes, msg_len, params.log_inv_rate, c, enc_coset);
+            dt_ntt_ns += t0.elapsed().as_nanos();
+
+            let t1 = std::time::Instant::now();
+            let col_offset = c * msg_len;
+            let cw_sub = &mut codeword_cols[col_offset * lanes..(col_offset + msg_len) * lanes];
+            let dig_sub = &mut leaf_digests[col_offset..col_offset + msg_len];
+            let enc: &[K] = enc_coset;
+            let p_c: u64 = cw_sub
+                .par_chunks_mut(8 * lanes)
+                .zip(dig_sub.par_chunks_mut(8))
+                .enumerate()
+                .map(|(bid, (cw_grp, dig_grp))| {
+                    let col_base = bid * 8;
+                    for lane in 0..lanes {
+                        let off = lane * msg_len + col_base;
+                        let src = &enc[off..off + 8];
+                        cw_grp[lane] = src[0];
+                        cw_grp[lanes + lane] = src[1];
+                        cw_grp[2 * lanes + lane] = src[2];
+                        cw_grp[3 * lanes + lane] = src[3];
+                        cw_grp[4 * lanes + lane] = src[4];
+                        cw_grp[5 * lanes + lane] = src[5];
+                        cw_grp[6 * lanes + lane] = src[6];
+                        cw_grp[7 * lanes + lane] = src[7];
+                    }
+                    let raw = k_slice_as_le_bytes(cw_grp);
+                    let refs: [&[u8]; 8] =
+                        core::array::from_fn(|k| &raw[k * leaf_stride..(k + 1) * leaf_stride]);
+                    let (digs, perms) = hash_leaf_384_x8_raw(&refs);
+                    dig_grp.copy_from_slice(&digs);
+                    perms
+                })
+                .sum();
+            total_perms += p_c;
+            dt_hash_ns += t1.elapsed().as_nanos();
+        }
+        add_keccak_count(total_perms);
+        let t_tree = std::time::Instant::now();
+        let tree = MerkleTree::build_from_leaf_digests(&leaf_digests);
+        if std::env::var_os("KWARP_PROF").is_some() && block_len >= 65536 {
+            eprintln!(
+                "      [PROF COMMIT-C] ntt={:.1}ms hash={:.1}ms tree={:.1}ms",
+                dt_ntt_ns as f64 * 1e-6,
+                dt_hash_ns as f64 * 1e-6,
+                t_tree.elapsed().as_secs_f64() * 1e3
+            );
+        }
+        return CommittedInput {
+            claim: InputClaim {
+                root: tree.root(),
+                point: Vec::new(),
+                value: E256::ZERO,
+            },
+            witness,
+            codeword_cols,
+            leaf_bytes: Vec::new(),
+            tree,
+        };
+    }
 
     // Stream half-cosets (`num_hc = 2 << log_inv_rate = 8`, each `64 MiB` L3-resident at `mu = 24`!)
     if params.log_inv_rate >= 1 && msg_len >= 16 && encoded_scratch.len() >= lanes * (msg_len >> 1) {
@@ -1679,6 +1779,54 @@ fn warp_accumulate_prove_from_weights_opt_r0(
     (proof, acc_bundle)
 }
 
+/// Deterministically derive `acc_opening` leaves from `input_openings` + `beta_pows`:
+/// `acc_leaf[col][lane] = sum_{j=0}^{M-1} beta_pows[j] * input_leaf[j][col][lane]`.
+/// Eliminates redundant `acc_opening.leaves` from wire serialization (`-88 to -722 KiB`!).
+fn derive_acc_opening_from_inputs(
+    input_openings: &[PrunedOpening],
+    beta_pows: &[E256],
+    leaf_elems: usize,
+    siblings: &[Digest384],
+) -> Result<PrunedOpening, &'static str> {
+    let m = input_openings.len();
+    if m == 0 || m != beta_pows.len() {
+        return Err("WARP derived acc shape mismatch");
+    }
+    let num_unique = input_openings[0].leaves.len();
+    let expected_in_bytes = leaf_elems * 8;
+    for inp in input_openings {
+        if inp.leaves.len() != num_unique {
+            return Err("WARP input opening leaf count mismatch");
+        }
+    }
+    let mut leaves = Vec::with_capacity(num_unique);
+    for q_idx in 0..num_unique {
+        let col_id = input_openings[0].leaves[q_idx].0;
+        for j in 0..m {
+            let (in_col_id, in_bytes) = &input_openings[j].leaves[q_idx];
+            if *in_col_id != col_id || in_bytes.len() != expected_in_bytes {
+                return Err("WARP opened column index/length mismatch");
+            }
+        }
+        let mut acc_bytes = vec![0u8; leaf_elems * 32];
+        for lane in 0..leaf_elems {
+            let mut acc = E256::ZERO;
+            for j in 0..m {
+                let in_bytes = &input_openings[j].leaves[q_idx].1;
+                let k_val =
+                    K::from_le_bytes(in_bytes[lane * 8..(lane + 1) * 8].try_into().unwrap());
+                acc += beta_pows[j] * k_val;
+            }
+            acc_bytes[lane * 32..(lane + 1) * 32].copy_from_slice(&acc.to_le_bytes());
+        }
+        leaves.push((col_id, acc_bytes));
+    }
+    Ok(PrunedOpening {
+        leaves,
+        siblings: siblings.to_vec(),
+    })
+}
+
 /// Standalone verifier for Batched-GKR WARP M-to-1 accumulation (supports Merkle-Only "WARP-then-Wrap"!).
 pub fn warp_accumulate_verify_batched_ex(
     params: &WarpParams,
@@ -1762,6 +1910,18 @@ pub fn warp_accumulate_verify_batched_ex(
     }
     let query_indices = tr.challenge_indices_mod(block_len, params.num_queries);
 
+    let derived_acc_storage: Option<PrunedOpening> = if proof.acc_opening.leaves.is_empty() {
+        Some(derive_acc_opening_from_inputs(
+            &proof.input_openings,
+            &beta_pows,
+            leaf_elems,
+            &proof.acc_opening.siblings,
+        )?)
+    } else {
+        None
+    };
+    let acc_opening_ref: &PrunedOpening = derived_acc_storage.as_ref().unwrap_or(&proof.acc_opening);
+
     if let Some(out_trees) = collect_merkle.as_deref_mut() {
         for (root, opening) in input_roots.iter().zip(&proof.input_openings) {
             let Some(pub_tree) = MerkleTree::collect_pruned_public_padded(
@@ -1780,7 +1940,7 @@ pub fn warp_accumulate_verify_batched_ex(
             block_len,
             &query_indices,
             params.acc_leaf_bytes(),
-            &proof.acc_opening,
+            acc_opening_ref,
         ) else {
             return Err("WARP invalid accumulated leaf opening");
         };
@@ -1802,30 +1962,32 @@ pub fn warp_accumulate_verify_batched_ex(
             block_len,
             &query_indices,
             params.acc_leaf_bytes(),
-            &proof.acc_opening,
+            acc_opening_ref,
         ) {
             return Err("WARP invalid accumulated Merkle opening");
         }
     }
 
-    let num_unique = proof.acc_opening.leaves.len();
-    for q_idx in 0..num_unique {
-        let (acc_col_id, acc_bytes) = &proof.acc_opening.leaves[q_idx];
-        for lane in 0..leaf_elems {
-            let mut expected = E256::ZERO;
-            for j in 0..m {
-                let (in_col_id, in_bytes) = &proof.input_openings[j].leaves[q_idx];
-                if in_col_id != acc_col_id {
-                    return Err("WARP opened column index mismatch");
+    if derived_acc_storage.is_none() {
+        let num_unique = proof.acc_opening.leaves.len();
+        for q_idx in 0..num_unique {
+            let (acc_col_id, acc_bytes) = &proof.acc_opening.leaves[q_idx];
+            for lane in 0..leaf_elems {
+                let mut expected = E256::ZERO;
+                for j in 0..m {
+                    let (in_col_id, in_bytes) = &proof.input_openings[j].leaves[q_idx];
+                    if in_col_id != acc_col_id {
+                        return Err("WARP opened column index mismatch");
+                    }
+                    let k_val =
+                        K::from_le_bytes(in_bytes[lane * 8..(lane + 1) * 8].try_into().unwrap());
+                    expected += beta_pows[j] * k_val;
                 }
-                let k_val =
-                    K::from_le_bytes(in_bytes[lane * 8..(lane + 1) * 8].try_into().unwrap());
-                expected += beta_pows[j] * k_val;
-            }
-            let got =
-                E256::from_le_bytes(acc_bytes[lane * 32..(lane + 1) * 32].try_into().unwrap());
-            if got != expected {
-                return Err("WARP linear codeword consistency failed");
+                let got =
+                    E256::from_le_bytes(acc_bytes[lane * 32..(lane + 1) * 32].try_into().unwrap());
+                if got != expected {
+                    return Err("WARP linear codeword consistency failed");
+                }
             }
         }
     }
@@ -1942,6 +2104,18 @@ pub fn warp_accumulate_verify_weighted_ex(
     }
     let query_indices = tr.challenge_indices_mod(block_len, params.num_queries);
 
+    let derived_acc_storage: Option<PrunedOpening> = if proof.acc_opening.leaves.is_empty() {
+        Some(derive_acc_opening_from_inputs(
+            &proof.input_openings,
+            &beta_pows,
+            leaf_elems,
+            &proof.acc_opening.siblings,
+        )?)
+    } else {
+        None
+    };
+    let acc_opening_ref: &PrunedOpening = derived_acc_storage.as_ref().unwrap_or(&proof.acc_opening);
+
     if let Some(out_trees) = collect_merkle.as_deref_mut() {
         for (root, opening) in input_roots.iter().zip(&proof.input_openings) {
             let Some(pub_tree) = MerkleTree::collect_pruned_public_padded(
@@ -1960,7 +2134,7 @@ pub fn warp_accumulate_verify_weighted_ex(
             block_len,
             &query_indices,
             params.acc_leaf_bytes(),
-            &proof.acc_opening,
+            acc_opening_ref,
         ) else {
             return Err("WARP invalid accumulated leaf opening");
         };
@@ -1982,30 +2156,32 @@ pub fn warp_accumulate_verify_weighted_ex(
             block_len,
             &query_indices,
             params.acc_leaf_bytes(),
-            &proof.acc_opening,
+            acc_opening_ref,
         ) {
             return Err("WARP invalid accumulated Merkle opening");
         }
     }
 
-    let num_unique = proof.acc_opening.leaves.len();
-    for q_idx in 0..num_unique {
-        let (acc_col_id, acc_bytes) = &proof.acc_opening.leaves[q_idx];
-        for lane in 0..leaf_elems {
-            let mut expected = E256::ZERO;
-            for j in 0..m {
-                let (in_col_id, in_bytes) = &proof.input_openings[j].leaves[q_idx];
-                if in_col_id != acc_col_id {
-                    return Err("WARP opened column index mismatch");
+    if derived_acc_storage.is_none() {
+        let num_unique = proof.acc_opening.leaves.len();
+        for q_idx in 0..num_unique {
+            let (acc_col_id, acc_bytes) = &proof.acc_opening.leaves[q_idx];
+            for lane in 0..leaf_elems {
+                let mut expected = E256::ZERO;
+                for j in 0..m {
+                    let (in_col_id, in_bytes) = &proof.input_openings[j].leaves[q_idx];
+                    if in_col_id != acc_col_id {
+                        return Err("WARP opened column index mismatch");
+                    }
+                    let k_val =
+                        K::from_le_bytes(in_bytes[lane * 8..(lane + 1) * 8].try_into().unwrap());
+                    expected += beta_pows[j] * k_val;
                 }
-                let k_val =
-                    K::from_le_bytes(in_bytes[lane * 8..(lane + 1) * 8].try_into().unwrap());
-                expected += beta_pows[j] * k_val;
-            }
-            let got =
-                E256::from_le_bytes(acc_bytes[lane * 32..(lane + 1) * 32].try_into().unwrap());
-            if got != expected {
-                return Err("WARP linear codeword consistency failed");
+                let got =
+                    E256::from_le_bytes(acc_bytes[lane * 32..(lane + 1) * 32].try_into().unwrap());
+                if got != expected {
+                    return Err("WARP linear codeword consistency failed");
+                }
             }
         }
     }

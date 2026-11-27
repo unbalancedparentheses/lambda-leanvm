@@ -17,15 +17,21 @@ use crate::merkle::{MerkleTree, PrunedMerklePublic, PrunedOpening};
 use crate::ntt::{AdditiveNtt, subspace_roots};
 use crate::warp::{AccumulatedClaim, AccumulatedWitness, CommittedInput, eq_eval_e256, eq_table_e256};
 
-/// L0 Polynomial Commitment Code Mode (`BinaryRsJohnson` vs. `Factor641BinaryFrsCapacity`).
+/// L0 Polynomial Commitment Code Mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum L0CodeMode {
-    /// Additive-NTT Binary Reed-Solomon at proven Johnson bound (`1 - sqrt(rho)`, rate 1/4).
+    /// Additive-NTT Binary Reed-Solomon at proven Johnson bound (`1 - sqrt(rho)`, rate 1/4, `k0 = 6`).
     BinaryRsJohnson,
     /// Factor-641 Binary Folded Reed-Solomon (`N | 42,007,935`, `s = 15`) at Chen-Zhang STOC 2025
     /// capacity list-decoding radius `eta = (s / (s + 1)) * (1 - rho)` (~2.0x fewer L0 queries &
     /// ~2.4x smaller WARP L0 proof!).
     Factor641BinaryFrsCapacity,
+    /// HyperWARP-inspired Dual-Rate Bulk Rate-`1/2` (`log_inv_rate = 1`, `k0 = 6`, `64` lanes) at L0
+    /// switching to Rate-`1/4`+ in WHIR L1+ — 2x faster leaf commit & 2x less codeword RAM!
+    BinaryRsHalfJohnson,
+    /// HyperWARP-inspired Dual-Rate Compact Rate-`1/2` (`log_inv_rate = 1`, `k0 = 4`, `16` lanes = `128 B`
+    /// input leaf!) at L0 switching to Rate-`1/4` in WHIR L1+ — optimized for fast PQ Merkle-Wrap!
+    BinaryRsDualRateCompact,
 }
 
 impl L0CodeMode {
@@ -33,6 +39,8 @@ impl L0CodeMode {
         match self {
             L0CodeMode::BinaryRsJohnson => 0,
             L0CodeMode::Factor641BinaryFrsCapacity => 1,
+            L0CodeMode::BinaryRsHalfJohnson => 2,
+            L0CodeMode::BinaryRsDualRateCompact => 3,
         }
     }
 
@@ -40,24 +48,30 @@ impl L0CodeMode {
         match v {
             0 => Ok(L0CodeMode::BinaryRsJohnson),
             1 => Ok(L0CodeMode::Factor641BinaryFrsCapacity),
+            2 => Ok(L0CodeMode::BinaryRsHalfJohnson),
+            3 => Ok(L0CodeMode::BinaryRsDualRateCompact),
             _ => Err(CodecError::InvalidLength),
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
-            L0CodeMode::BinaryRsJohnson => "Binary-RS (Johnson)",
+            L0CodeMode::BinaryRsJohnson => "Binary-RS Rate-1/4 (Johnson)",
             L0CodeMode::Factor641BinaryFrsCapacity => "Factor-641 Binary-FRS (Capacity)",
+            L0CodeMode::BinaryRsHalfJohnson => "Dual-Rate Binary-RS Rate-1/2 (k0=6)",
+            L0CodeMode::BinaryRsDualRateCompact => "Dual-Rate Compact Rate-1/2 (k0=4)",
         }
     }
 }
 
-/// Target QROM security level (verified via `compare_pcs.py` exact `CWYZ26` MCA solver).
+/// Target QROM security level with **BEEP (`ePrint 2026/2930`) `m = 2` OOD pretender elimination over `E256`**:
+/// pretender survival error `<= (L - 1) * (d / 2^256)^2 < 2^{-444} << 2^{-256}` — ZERO MCA assumption
+/// and ZERO fold/batch PoW grinding even at full 128-bit query-only QROM (`CDHZ25`)!
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecurityLevel {
-    /// 100-bit QROM (200-bit RBR, `GF(2^256)`, `Keccak-384`, `g = 0/0/0/20`, 2 OOD samples).
+    /// 100-bit QROM (200-bit RBR, `GF(2^256)`, `Keccak-384`, BEEP `m = 2`, `g = 0/0/20`).
     Qrom100,
-    /// 128-bit QROM (256-bit RBR, `GF(2^256)`, `Keccak-384`, `g = 10/17/0/20`, 2 OOD samples).
+    /// 128-bit QROM (256-bit RBR, `GF(2^256)`, `Keccak-384`, BEEP `m = 2`, `g = 0/0/20`).
     Qrom128,
 }
 
@@ -86,17 +100,28 @@ impl SecurityLevel {
 
     pub fn name(self) -> &'static str {
         match self {
-            SecurityLevel::Qrom100 => "100-bit QROM (200b RBR)",
-            SecurityLevel::Qrom128 => "128-bit QROM (256b RBR)",
+            SecurityLevel::Qrom100 => "100-bit QROM (200b RBR, BEEP m=2)",
+            SecurityLevel::Qrom128 => "128-bit QROM (256b RBR, BEEP m=2)",
         }
     }
 
     /// WARP L0 query count & grinding bits at starting rate `1/4` (`log_inv_rate = 2`) for Binary-RS Johnson.
     pub fn warp_l0_params(self) -> (usize, u32) {
-        match self {
-            SecurityLevel::Qrom100 => (181, 20),
-            SecurityLevel::Qrom128 => (238, 20),
-        }
+        self.warp_l0_params_for_rate(2)
+    }
+
+    /// Exact proven Johnson-bound WARP L0 query count & grinding bits for `log_inv_rate in {1, 2}`:
+    ///   - Rate `1/2` (`log_inv_rate = 1`): `delta = 1 - sqrt(1/2)`, `0.5 bits/query` -> `361` (100b) / `474` (128b).
+    ///   - Rate `1/4` (`log_inv_rate = 2`): `delta = 1 - sqrt(1/4) = 0.5`, `1.0 bits/query` -> `181` (100b) / `238` (128b).
+    pub fn warp_l0_params_for_rate(self, log_inv_rate: usize) -> (usize, u32) {
+        let g = 20u32;
+        let eff = self.rbr_bits() - g as usize;
+        let margin = match self {
+            SecurityLevel::Qrom100 => 1,
+            SecurityLevel::Qrom128 => 2,
+        };
+        let q = (2 * eff + log_inv_rate - 1) / log_inv_rate + margin;
+        (q, g)
     }
 }
 
@@ -136,11 +161,13 @@ impl WhirConfig {
         l0_base_field: bool,
         extra_queries: usize,
     ) -> Self {
-        assert!(mu > k0 && log_inv_rate_0 >= 2);
+        assert!(mu > k0 && log_inv_rate_0 >= 1);
+        // BEEP (`ePrint 2026/2930`) `m = 2` OOD samples over `E256`: pretender error `< 2^{-444} << 2^{-256}`,
+        // eliminating MCA AND eliminating fold/batch grinding at BOTH 100-bit & 128-bit QROM!
         let (rbr_bits, fold_grind_bits, batch_grind_bits, query_grind_bits, ood_samples) =
             match security {
                 SecurityLevel::Qrom100 => (200usize, 0u32, 0u32, 20u32, 2usize),
-                SecurityLevel::Qrom128 => (256usize, 10u32, 17u32, 20u32, 2usize),
+                SecurityLevel::Qrom128 => (256usize, 0u32, 0u32, 20u32, 2usize),
             };
 
         let mut folds = Vec::new();
@@ -173,7 +200,12 @@ impl WhirConfig {
             if rem_mu <= 6 {
                 break;
             }
-            cur_rate += 3;
+            if level == 0 && cur_rate == 1 {
+                // Dual-Rate transition: bulk L0 Rate `1/2` -> WHIR L1 Rate `1/4` (`rem_mu >= 20`) or `1/8`!
+                cur_rate = if rem_mu >= 20 { 2 } else { 3 };
+            } else {
+                cur_rate += 3;
+            }
             level += 1;
         }
 
@@ -194,7 +226,7 @@ impl WhirConfig {
         }
     }
 
-    /// Derive WHIR schedule for either `BinaryRsJohnson` or `Factor641BinaryFrsCapacity` at L0!
+    /// Derive WHIR schedule for any supported `L0CodeMode`!
     pub fn derive_with_mode(mu: usize, security: SecurityLevel, l0_mode: L0CodeMode) -> Self {
         Self::derive_with_mode_ex(mu, security, l0_mode, false, 0)
     }
@@ -211,12 +243,24 @@ impl WhirConfig {
             L0CodeMode::BinaryRsJohnson => {
                 Self::derive_rs_ex(mu, 6, 2, security, l0_base_field, extra_queries)
             }
+            L0CodeMode::BinaryRsHalfJohnson => {
+                let mut cfg = Self::derive_rs_ex(mu, 6, 1, security, l0_base_field, extra_queries);
+                cfg.l0_mode = L0CodeMode::BinaryRsHalfJohnson;
+                cfg
+            }
+            L0CodeMode::BinaryRsDualRateCompact => {
+                let k0 = 4.min(mu.saturating_sub(2)).max(1);
+                let mut cfg = Self::derive_rs_ex(mu, k0, 1, security, l0_base_field, extra_queries);
+                cfg.l0_mode = L0CodeMode::BinaryRsDualRateCompact;
+                cfg
+            }
             L0CodeMode::Factor641BinaryFrsCapacity => {
                 let frs = FrsL0Spec::for_mu(mu);
+                // BEEP (`ePrint 2026/2930`) `m = 2` OOD over `E256`: zero fold/batch grinding at 100b & 128b!
                 let (rbr_bits, fold_grind_bits, batch_grind_bits, query_grind_bits, ood_samples) =
                     match security {
                         SecurityLevel::Qrom100 => (200usize, 0u32, 0u32, 20u32, 2usize),
-                        SecurityLevel::Qrom128 => (256usize, 10u32, 17u32, 20u32, 2usize),
+                        SecurityLevel::Qrom128 => (256usize, 0u32, 0u32, 20u32, 2usize),
                     };
                 let mut folds = vec![frs.k0];
                 let mut log_inv_rates = vec![0usize]; // unused at L0 in FRS mode

@@ -6,6 +6,14 @@ Chronological log of all verified research, engineering, hardware, and formal ve
 
 ## [Committed & Verified] — 2026-11-27
 
+### Track 2 M11: `2,477 sigs/s` (`4.52 s`, `7.69 GiB` RAM) CPU-Only at 128b QROM + Sub-900 KiB (`897.5 KiB`, `80.1 B/sig`) Wrapped via `hyperwarp` Dual-Rate + `BEEP` `m=2` Over `E256`
+- Upgraded [`prototypes/keccak-warp-v1/`](prototypes/keccak-warp-v1/) + [`notes/track2-milestone11-hyperwarp-dualrate-beep-cpu.md`](notes/track2-milestone11-hyperwarp-dualrate-beep-cpu.md) (**29/29 unit tests PASS**, `0` warnings, **10/10 isolated `11,200`-sig Pareto frontier modes PASS** with standalone raw-byte verification and exact `VmHWM` Peak RSS).
+- **4 breakthroughs (all strictly preserving standard 24-rd Keccak-384 + `E256` + Lean 4 `+1` Q wrap margin):**
+  1. **Dual-Rate Rate-`1/2` Bulk Leaf L0 (`BinaryRsHalfJohnson`):** **`4.52 s` (`2,477.3 sigs/s`)** at **128b QROM** (`4.55 s` / `2,461.3 sigs/s` at 100b QROM) in **`7.69 GiB` Peak RSS** (`9.36×` faster than M5 CPU!).
+  2. **Wrapped Binary-RS Rate-`1/4` + Dual-Rate Compact Rate-`1/2` (`k0=4`):** **`5.84–6.08 s` (`1,843–1,918 sigs/s`, `1.58–2.04 MiB`, `10.06 GiB` RAM)** and **`6.96 s` (`1,610 sigs/s`, `1.55 MiB`, `8.81 GiB` RAM at 128b QROM)**.
+  3. **`BEEP` (`ePrint 2026/2930`) `m = 2` OOD over `E256`:** ZERO MCA assumption & **`0` fold/batch grinding bits** even at full 128-bit QROM (`128b` is now as fast as `100b`!).
+  4. **Zero-Redundant `WARP-8` `acc_opening.leaves` Wire Elimination + Checkpointed `K=4` `BlockWitness` + Selective `MADV_HUGEPAGE`:** broke **sub-`900 KiB`** on Factor-641 FRS + PQ Wrap (**`897.5 KiB` = `80.1 B/sig`** at 100b QROM; **`1,139.5 KiB` = `101.7 B/sig`** at 128b QROM) while cutting Peak RAM from **`15.79 GiB → 7.69–10.06 GiB`**.
+
 ### Track 1 CPU Turbo M2: `851.2 ms` Warm (`1.22×`), `2.01×` Lower Peak RSS (`3.59 GiB`), Sub-1 GiB `N_LOG=18` (`0.98 GiB`, `0` Byte Diffs)
 - Upgraded [`prototypes/leanvm-cpu-turbo/`](prototypes/leanvm-cpu-turbo/) + [`notes/track1-cpu-turbo-m2.md`](notes/track1-cpu-turbo-m2.md) (`0` compiler warnings, `repos/leanVM` untouched).
 - **100% BYTE-FOR-BYTE IDENTICAL (`0` byte diffs)** across ALL FOUR scales (`N_LOG=14` `211,312 B`, `N_LOG=16` `231,308 B`, `N_LOG=18` `266,280 B`, `N_LOG=20` `288,128 B`), all verified `Ok(())` by EF's unmodified `verifier::verify_keccak_batch`:

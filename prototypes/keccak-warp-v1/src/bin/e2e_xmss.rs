@@ -361,11 +361,11 @@ fn main() {
         .stack_size(8 * 1024 * 1024)
         .build_global();
     println!(
-        "Keccak-WARP-v1 Milestone 10 End-to-End CPU Benchmark (Ryzen 9 9950X, Rayon threads = {})",
+        "Keccak-WARP-v1 Milestone 11 End-to-End CPU Benchmark (Ryzen 9 9950X, Rayon threads = {})",
         rayon::current_num_threads()
     );
     println!(
-        "Cyclic-5 QuadE256 + 22-pt L1d SkipBlock + Windowed BW + Streaming WARP-8 + L3 RS + 2-Lane K8 FRS (ZERO projections!)"
+        "Dual-Rate 1/2 + BEEP m=2 E256 + Checkpointed K=4 THP BW + Zero-Redundant WARP Acc Leaves (ZERO projections!)"
     );
     bench_e256_simd();
 
@@ -389,13 +389,58 @@ fn main() {
         t_ntt.elapsed().as_secs_f64() * 1e3
     );
 
+    if let Ok(mode) = std::env::var("KWARP_MODE") {
+        // Isolated single-case runner for exact per-mode Peak RSS (`VmHWM`) & clean Pareto timings!
+        match mode.as_str() {
+            "rs_half_100" => run_unwrapped_case(1400, SecurityLevel::Qrom100, L0CodeMode::BinaryRsHalfJohnson, &ntt, None, &pool),
+            "rs_half_128" => run_unwrapped_case(1400, SecurityLevel::Qrom128, L0CodeMode::BinaryRsHalfJohnson, &ntt, None, &pool),
+            "rs_q_100" => run_unwrapped_case(1400, SecurityLevel::Qrom100, L0CodeMode::BinaryRsJohnson, &ntt, None, &pool),
+            "rs_q_128" => run_unwrapped_case(1400, SecurityLevel::Qrom128, L0CodeMode::BinaryRsJohnson, &ntt, None, &pool),
+            "rs_q_wrap_100" => run_wrapped_case(1400, SecurityLevel::Qrom100, L0CodeMode::BinaryRsJohnson, &ntt, None, Some(&pfa_2m), &pool),
+            "rs_q_wrap_128" => run_wrapped_case(1400, SecurityLevel::Qrom128, L0CodeMode::BinaryRsJohnson, &ntt, None, Some(&pfa_2m), &pool),
+            "dual_wrap_100" => run_wrapped_case(1400, SecurityLevel::Qrom100, L0CodeMode::BinaryRsDualRateCompact, &ntt, None, Some(&pfa_42m), &pool),
+            "dual_wrap_128" => run_wrapped_case(1400, SecurityLevel::Qrom128, L0CodeMode::BinaryRsDualRateCompact, &ntt, None, Some(&pfa_42m), &pool),
+            "frs_wrap_100" => run_wrapped_case(1400, SecurityLevel::Qrom100, L0CodeMode::Factor641BinaryFrsCapacity, &ntt, Some(&pfa_42m), Some(&pfa_2m), &pool),
+            "frs_wrap_128" => run_wrapped_case(1400, SecurityLevel::Qrom128, L0CodeMode::Factor641BinaryFrsCapacity, &ntt, Some(&pfa_42m), Some(&pfa_2m), &pool),
+            _ => panic!("unknown KWARP_MODE={mode}"),
+        }
+        println!("Peak RSS (VmHWM): {:.2} GiB", peak_rss_gib());
+        return;
+    }
+
     if std::env::var_os("KWARP_QUICK").is_some() {
+        run_unwrapped_case(
+            1400,
+            SecurityLevel::Qrom100,
+            L0CodeMode::BinaryRsHalfJohnson,
+            &ntt,
+            None,
+            &pool,
+        );
         run_unwrapped_case(
             1400,
             SecurityLevel::Qrom100,
             L0CodeMode::BinaryRsJohnson,
             &ntt,
             None,
+            &pool,
+        );
+        run_wrapped_case(
+            1400,
+            SecurityLevel::Qrom100,
+            L0CodeMode::BinaryRsDualRateCompact,
+            &ntt,
+            None,
+            Some(&pfa_42m),
+            &pool,
+        );
+        run_wrapped_case(
+            1400,
+            SecurityLevel::Qrom100,
+            L0CodeMode::BinaryRsJohnson,
+            &ntt,
+            None,
+            Some(&pfa_2m),
             &pool,
         );
         run_wrapped_case(

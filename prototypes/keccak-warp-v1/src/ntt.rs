@@ -191,6 +191,42 @@ impl AdditiveNtt {
         self.forward_k_coset_sub(out_half, log_msg - 1, hc);
     }
 
+    /// Encode ONE full coset `c` (`0..(1 << log_inv_rate)`) across `lanes` rows of `K` in parallel:
+    /// runs `butterfly_k_copy` once per lane, then all `2 * lanes` half-coset `forward_k_coset_sub`
+    /// tasks in parallel (saturates ALL 32 threads even when `lanes = 16` in `DualRateCompact`!).
+    pub fn encode_rs_k_coset_par(
+        &self,
+        witness: &[K],
+        lanes: usize,
+        msg_len: usize,
+        log_inv_rate: usize,
+        c: usize,
+        out_coset: &mut [K],
+    ) {
+        use rayon::prelude::*;
+        assert!(log_inv_rate >= 1 && msg_len.is_power_of_two() && msg_len >= 2);
+        assert_eq!(out_coset.len(), lanes * msg_len);
+        let half = msg_len >> 1;
+        let log_msg = msg_len.trailing_zeros() as usize;
+        let top_tw = self.coset_evals[log_msg - 1][c];
+        out_coset
+            .par_chunks_mut(msg_len)
+            .enumerate()
+            .for_each(|(lane, dst)| {
+                let row = &witness[lane * msg_len..(lane + 1) * msg_len];
+                let (msg_lo, msg_hi) = row.split_at(half);
+                let (dst_lo, dst_hi) = dst.split_at_mut(half);
+                butterfly_k_copy(msg_lo, msg_hi, dst_lo, dst_hi, top_tw);
+            });
+        out_coset
+            .par_chunks_mut(half)
+            .enumerate()
+            .for_each(|(idx, dst_half)| {
+                let half_bit = idx & 1;
+                self.forward_k_coset_sub(dst_half, log_msg - 1, (c << 1) | half_bit);
+            });
+    }
+
     /// Encode a message of length `2^log_msg` at rate `2^-log_inv_rate` directly into pre-allocated `out`
     /// (`out.len() == msg.len() << log_inv_rate`), fusing coset replication + top butterfly level and
     /// finishing each coset completely inside Zen-5's 1 MiB L2 cache (5x less DRAM traffic!).
