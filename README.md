@@ -35,6 +35,5 @@ zk-research/
 │   ├── leanvm-cuda-bmma/             # Track 1 M5: Native NVIDIA CUDA 1-bit BMMA Tensor-Core backend
 │   ├── keccak-warp-v1/               # Track 2: E2E Keccak-WARP-v1 binary (`e2e_xmss`) & Factor-641 FRS
 │   └── leanvm-sparkle/               # Track 3: Lean 4 Sparkle HDL, AXI4-Stream/HBM2 U280 shell & Vivado TCL
-├── papers/                           # Local PDFs (gitignored)
 └── repos/                            # Cloned reference repos (gitignored)
 ```

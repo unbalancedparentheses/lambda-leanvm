@@ -25,8 +25,8 @@ Chronological log of all verified research, engineering, hardware, and formal ve
 - **Track 4 M5 (Phase 2)** ([`WarpLean/CapacityMCA.lean`](formal/warp-lean/WarpLean/CapacityMCA.lean), [`notes/track4-milestone5-capacity-mca.md`](notes/track4-milestone5-capacity-mca.md)):
   - **144 `leanchecker`-verified theorems** (`0 sorry`, `0 warnings`, `0 native_decide`, standard axioms only; 4 headline optimality theorems use zero axioms).
   - Zero-big-$O$ finite-$s$ FRS witness checker (`s=51, ρ=1/5` → globally optimal `r*=11`, $\eta = 847/1230$, tight QROM queries `t_100=107`, `t_128=141`) + shared-RO `CDHZ25` **WARP-then-Wrap** union-bound composition (`+1` query margin: `108` / `142`).
-- **Publications & `lambda-hdl` Prep:**
-  - Created [`docs/publications/ethresear-pqai-keccak-proving.md`](docs/publications/ethresear-pqai-keccak-proving.md), [`docs/publications/keccak-warp-paper-draft.md`](docs/publications/keccak-warp-paper-draft.md), [`design/lambda-hdl-migration-checklist.md`](design/lambda-hdl-migration-checklist.md), and [`CHANGELOG.md`](CHANGELOG.md).
+- **Publications:**
+  - Created [`docs/publications/ethresear-pqai-keccak-proving.md`](docs/publications/ethresear-pqai-keccak-proving.md), [`docs/publications/keccak-warp-paper-draft.md`](docs/publications/keccak-warp-paper-draft.md), and [`CHANGELOG.md`](CHANGELOG.md).
 
 ### `e212401` — Track 2 M5: Single-Binary E2E `Keccak-WARP-v1` Prover & Verifier
 - Added [`prototypes/keccak-warp-v1/src/{codec,keccak_gkr,whir_decider,e2e}.rs`](prototypes/keccak-warp-v1/src/e2e.rs) & [`bin/e2e_xmss.rs`](prototypes/keccak-warp-v1/src/bin/e2e_xmss.rs) + [`notes/track2-milestone5-e2e-binary.md`](notes/track2-milestone5-e2e-binary.md).
