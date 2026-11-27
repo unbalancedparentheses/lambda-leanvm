@@ -1,6 +1,6 @@
 /-
-  EmitVerilog — Synthesize all Track 3 leanVM Accelerator Units to SystemVerilog
-  under `build/verilog/` via Sparkle's `#writeVerilogDesign`.
+  EmitVerilog — Synthesize all Track 3 leanVM Accelerator Units (Units 1–4 +
+  Top-Level Streaming Prover Tile) to SystemVerilog under `build/verilog/`.
 
   Run with:
     lake env lean LeanVMSparkle/EmitVerilog.lean
@@ -11,6 +11,8 @@ import LeanVMSparkle
 open LeanVMSparkle.FieldTower
 open LeanVMSparkle.AffineGFNI
 open LeanVMSparkle.KeccakPipe
+open LeanVMSparkle.AdditiveNTT
+open LeanVMSparkle.ProverTile
 
 set_option maxHeartbeats 8000000
 set_option maxRecDepth 100000
@@ -30,3 +32,11 @@ set_option maxRecDepth 100000
 -- Unit 3: Keccak-f[1600] 1-round registered stage AND full 24-stage pipeline (0-gate wire rho/pi)
 #writeVerilogDesign synth_keccakStage0 "build/verilog/keccak_stage0.sv"
 #writeVerilogDesign synth_keccakF1600Pipe "build/verilog/keccak_f1600_pipe.sv"
+
+-- Unit 4: LCH Binary Additive NTT Butterfly over K & E-FMA / E-MAC Accumulator
+#writeVerilogDesign synth_nttButterflyPipe "build/verilog/ntt_butterfly_pipe.sv"
+#writeVerilogDesign synth_fmaEPipe "build/verilog/fma_e_pipe.sv"
+#writeVerilogDesign synth_macEPipe "build/verilog/mac_e_pipe.sv"
+
+-- Top-Level Streaming leanVM Keccak GKR + PCS Prover Tile (Units 1 + 2 + 3 + 4!)
+#writeVerilogDesign synth_leanVMProverTile "build/verilog/leanvm_prover_tile.sv"
