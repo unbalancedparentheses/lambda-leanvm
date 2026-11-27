@@ -6,6 +6,13 @@ Chronological log of all verified research, engineering, hardware, and formal ve
 
 ## [Committed & Verified] — 2026-11-27
 
+### Track 4 M7: `180` `leanchecker`-Verified Lean 4 Theorems (`BEEP` `m=2` Over `E256` + Dual-Rate Rate-`1/2` QROM + Native Raw-Byte Verifier `warp_verify_raw`)
+- Added [`WarpLean/BeepDualRate.lean`](formal/warp-lean/WarpLean/BeepDualRate.lean), [`WarpLean/RawByteVerifier.lean`](formal/warp-lean/WarpLean/RawByteVerifier.lean), [`WarpLean/RawVerifyMain.lean`](formal/warp-lean/WarpLean/RawVerifyMain.lean), and [`notes/track4-milestone7-beep-e256-and-raw-verifier.md`](notes/track4-milestone7-beep-e256-and-raw-verifier.md).
+- **`180` `leanchecker`-verified theorems** across 15 zero-Mathlib modules (`0 sorry`, `0 warnings`, `0 native_decide`, standard axioms only):
+  - **BEEP (`ePrint 2026/2930`) over `E256`:** proved `(2^20 · (2^24)^2) · 2^256 · 2^188 ≤ (2^256)^2` (**188 bits of headroom** beyond 256b RBR, `0` fold/batch grinding, **ZERO MCA assumption** at full 128-bit QROM!).
+  - **Dual-Rate Rate-`1/2` WARP + PQ Merkle-Wrap QROM:** tight integer proof `7072^2 > 50,000,000` (`δ_{1/2} > 183/625`), tight L0 query bounds `t_100 = 361` (`+1`b wrap: `363`), `t_128 = 473` (`+1`b wrap: `475`), and shared-RO Keccak-384 composition.
+  - **Native Raw-Byte Lean 4 Verifier (`lake exe warp_verify_raw`):** pure Lean 4 canonical little-endian `ByteArray` codec with kernel-proved round-trips + `verifyRawWireBytes_sound` + **`27/27` live `--self-test` checks PASS** (1-bit wire flips across all header/payload fields & trailing-byte rejection) + **`10/10` `warp_crosscheck` PASS**.
+
 ### Track 2 M11: `2,477 sigs/s` (`4.52 s`, `7.69 GiB` RAM) CPU-Only at 128b QROM + Sub-900 KiB (`897.5 KiB`, `80.1 B/sig`) Wrapped via `hyperwarp` Dual-Rate + `BEEP` `m=2` Over `E256`
 - Upgraded [`prototypes/keccak-warp-v1/`](prototypes/keccak-warp-v1/) + [`notes/track2-milestone11-hyperwarp-dualrate-beep-cpu.md`](notes/track2-milestone11-hyperwarp-dualrate-beep-cpu.md) (**29/29 unit tests PASS**, `0` warnings, **10/10 isolated `11,200`-sig Pareto frontier modes PASS** with standalone raw-byte verification and exact `VmHWM` Peak RSS).
 - **4 breakthroughs (all strictly preserving standard 24-rd Keccak-384 + `E256` + Lean 4 `+1` Q wrap margin):**

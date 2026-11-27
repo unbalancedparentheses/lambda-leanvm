@@ -8,3 +8,7 @@ name = "WarpLean"
 [[lean_exe]]
 name = "warp_crosscheck"
 root = "WarpLean.CrossCheckMain"
+
+[[lean_exe]]
+name = "warp_verify_raw"
+root = "WarpLean.RawVerifyMain"

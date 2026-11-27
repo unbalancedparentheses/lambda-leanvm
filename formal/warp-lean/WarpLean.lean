@@ -11,3 +11,5 @@ import WarpLean.Factor641FRS
 import WarpLean.CrossCheck
 import WarpLean.CapacityMCA
 import WarpLean.BatchedGKR
+import WarpLean.BeepDualRate
+import WarpLean.RawByteVerifier

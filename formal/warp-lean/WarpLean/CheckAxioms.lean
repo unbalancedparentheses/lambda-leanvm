@@ -186,3 +186,35 @@ and ZERO `sorryAx`, ZERO custom axioms, ZERO `Lean.ofReduceBool`.
 #print axioms WarpLean.batched_gkr_total_rbr_bound
 #print axioms WarpLean.batched_gkr_multilayer_rbr
 #print axioms WarpLean.KeccakWarpBatchedGKR.keccak_warp_m8_batched_gkr_100b_128b
+
+-- 14. BeepDualRate (Milestone 7)
+#print axioms WarpLean.BeepDualRate.countTuples_or_le
+#print axioms WarpLean.BeepDualRate.countTuples_any_le
+#print axioms WarpLean.BeepDualRate.beep_pretender_bound
+#print axioms WarpLean.BeepDualRate.beep_poly_pretender_bound
+#print axioms WarpLean.BeepDualRate.beep_list_decoding_union
+#print axioms WarpLean.BeepDualRate.beep_rs_list_decoding_union
+#print axioms WarpLean.BeepDualRate.beep_e256_m2_128b_qrom_zero_grind
+#print axioms WarpLean.BeepDualRate.beep_e256_m2_pretender_error_256b
+#print axioms WarpLean.BeepDualRate.rate_half_johnson_bound
+#print axioms WarpLean.BeepDualRate.dual_rate_half_100b_qrom
+#print axioms WarpLean.BeepDualRate.dual_rate_half_128b_qrom
+#print axioms WarpLean.BeepDualRate.dual_rate_half_spot_scale_100b
+#print axioms WarpLean.BeepDualRate.dual_rate_half_spot_scale_128b
+#print axioms WarpLean.BeepDualRate.dual_rate_warp_then_wrap_100b_shared_ro
+#print axioms WarpLean.BeepDualRate.dual_rate_warp_then_wrap_128b_shared_ro
+
+-- 15. RawByteVerifier (Milestone 7)
+#print axioms WarpLean.RawByteVerifier.decU8_encU8
+#print axioms WarpLean.RawByteVerifier.decBool_encBool
+#print axioms WarpLean.RawByteVerifier.decU32LE_encU32LE
+#print axioms WarpLean.RawByteVerifier.decU64LE_encU64LE
+#print axioms WarpLean.RawByteVerifier.decRawE256_encRawE256
+#print axioms WarpLean.RawByteVerifier.decList_encList
+#print axioms WarpLean.RawByteVerifier.header_encode_decode_roundtrip
+#print axioms WarpLean.RawByteVerifier.step_encode_decode_roundtrip
+#print axioms WarpLean.RawByteVerifier.trailing_byte_rejected
+#print axioms WarpLean.RawByteVerifier.verifyRawWireBytes_sound
+#print axioms WarpLean.RawByteVerifier.raw_wire_valid_passes
+#print axioms WarpLean.RawByteVerifier.raw_wire_trailing_byte_fails
+#print axioms WarpLean.RawByteVerifier.raw_wire_corrupt_magic_fails
