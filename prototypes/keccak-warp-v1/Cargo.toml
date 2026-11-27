@@ -1,0 +1,10 @@
+[package]
+name = "keccak-warp-v1"
+version = "0.1.0"
+edition = "2024"
+description = "Track 2 Milestone 3: Binary-field WARP M-to-1 accumulator (GF(2^64)/GF(2^256), Keccak-384) & Factor-641 Binary FRS Good-Thomas PFA encoder"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
