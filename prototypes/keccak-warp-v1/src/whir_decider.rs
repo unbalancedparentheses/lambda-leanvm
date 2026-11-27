@@ -7,9 +7,12 @@
 use rayon::prelude::*;
 
 use crate::codec::{ByteReader, ByteWriter, CodecError};
-use crate::field::{E256, K, powers_e256};
-use crate::frs::FrsL0Spec;
-use crate::keccak384::{Digest384, Transcript};
+use crate::field::{E256, E256x4, K, powers_e256};
+use crate::frs::{FrsL0Spec, K4};
+use crate::keccak384::{
+    DIGEST_BYTES, Digest384, Transcript, add_keccak_count, hash_leaf_384_raw,
+    hash_leaf_384_x8_raw,
+};
 use crate::keccak_gkr::Deg2Msg;
 use crate::merkle::{MerkleTree, PrunedMerklePublic, PrunedOpening};
 use crate::ntt::{AdditiveNtt, subspace_roots};
@@ -326,28 +329,74 @@ fn novel_basis_k(what: &[K], count: usize) -> Vec<K> {
 }
 
 fn novel_basis_e256(what: &[E256], count: usize) -> Vec<E256> {
-    let mut basis = vec![E256::ONE];
+    if count <= 1 {
+        return vec![E256::ONE; count];
+    }
+    let mut basis = vec![E256::ZERO; count];
+    basis[0] = E256::ONE;
+    let mut cur = 1usize;
     for &w in what {
-        if basis.len() >= count {
+        if cur >= count {
             break;
         }
-        let doubled: Vec<E256> = basis.iter().map(|&b| b * w).collect();
-        basis.extend(doubled);
+        let add = (count - cur).min(cur);
+        let (lo, hi) = basis.split_at_mut(cur);
+        let src = &lo[..add];
+        let dst = &mut hi[..add];
+        if add >= 4096 {
+            let w4 = E256x4::splat(w);
+            dst.par_chunks_mut(4096)
+                .zip(src.par_chunks(4096))
+                .for_each(|(d, s)| {
+                    let mut i = 0;
+                    while i + 4 <= d.len() {
+                        E256x4::from_slice(&s[i..])
+                            .mul(w4)
+                            .write_slice(&mut d[i..]);
+                        i += 4;
+                    }
+                    while i < d.len() {
+                        d[i] = s[i] * w;
+                        i += 1;
+                    }
+                });
+        } else {
+            for i in 0..add {
+                dst[i] = src[i] * w;
+            }
+        }
+        cur += add;
     }
-    basis.truncate(count);
     basis
+}
+
+fn dot_e256_par(a: &[E256], b: &[E256]) -> E256 {
+    debug_assert_eq!(a.len(), b.len());
+    if a.len() >= 4096 {
+        a.par_chunks(4096)
+            .zip(b.par_chunks(4096))
+            .map(|(ac, bc)| {
+                let mut acc = E256x4::ZERO;
+                let mut i = 0;
+                while i + 4 <= ac.len() {
+                    acc = acc.mul_acc(E256x4::from_slice(&ac[i..]), E256x4::from_slice(&bc[i..]));
+                    i += 4;
+                }
+                let mut s = acc.hsum();
+                while i < ac.len() {
+                    s += ac[i] * bc[i];
+                    i += 1;
+                }
+                s
+            })
+            .reduce(|| E256::ZERO, |u, v| u + v)
+    } else {
+        a.iter().zip(b).fold(E256::ZERO, |acc, (&x, &y)| acc + x * y)
+    }
 }
 
 fn novel_eval_k(coeffs: &[E256], what: &[K]) -> E256 {
     let basis = novel_basis_k(what, coeffs.len());
-    coeffs
-        .iter()
-        .zip(&basis)
-        .fold(E256::ZERO, |acc, (&p, &b)| acc + p * b)
-}
-
-fn novel_eval_e256(coeffs: &[E256], what: &[E256]) -> E256 {
-    let basis = novel_basis_e256(what, coeffs.len());
     coeffs
         .iter()
         .zip(&basis)
@@ -741,7 +790,7 @@ pub fn prove_whir_decider_k(
         value,
         cur_lanes,
         &committed_k.tree,
-        &committed_k.leaf_bytes,
+        committed_k.leaf_bytes_slice(),
         tr,
     )
 }
@@ -769,15 +818,33 @@ fn prove_whir_decider_core(
     }
     tr.absorb_e256(value0);
 
-    // Build Level 0 initial weight matrix:
+    // Build Level 0 initial weight matrix via 4-way AVX-512 `E256x4`:
     // `weights[m][j] = eq(point0[0..k0], m) * eq(point0[k0..mu], j)`.
     let eq_lane0 = eq_table_e256(&point0[..k0]);
     let eq_msg0 = eq_table_e256(&point0[k0..]);
     let mut cur_weights: Vec<Vec<E256>> = (0..lanes0)
-        .into_par_iter()
         .map(|m| {
             let em = eq_lane0[m];
-            eq_msg0.iter().map(|&ej| em * ej).collect()
+            let em4 = E256x4::splat(em);
+            let mut out = vec![E256::ZERO; eq_msg0.len()];
+            if eq_msg0.len() >= 4096 {
+                out.par_chunks_mut(4096)
+                    .zip(eq_msg0.par_chunks(4096))
+                    .for_each(|(dst, src)| {
+                        let mut i = 0;
+                        while i + 4 <= dst.len() {
+                            E256x4::from_slice(&src[i..])
+                                .mul(em4)
+                                .write_slice(&mut dst[i..]);
+                            i += 4;
+                        }
+                    });
+            } else {
+                for (dst, &ej) in out.iter_mut().zip(&eq_msg0) {
+                    *dst = em * ej;
+                }
+            }
+            out
         })
         .collect();
     let mut cur_claim = value0;
@@ -810,10 +877,14 @@ fn prove_whir_decider_core(
 
         for _ in 0..k {
             let half = cur_lanes.len() / 2;
-            // Compute `(u0, w, c0, c1)` across all `half` lane pairs in parallel!
-            let (u0, w, c0, c1) = (0..half)
-                .into_par_iter()
-                .map(|m| {
+            // Compute `(u0, w, c0, c1)` using 4-way AVX-512 `E256x4`, parallelizing along `j`
+            // when `half < 16 && msg_len >= 4096` (fixes 1-thread bottleneck for FRS `k0=1` & last fold rounds!).
+            let (u0, w, c0, c1) = if half < 16 && msg_len >= 4096 {
+                let mut tu0 = E256::ZERO;
+                let mut tw = E256::ZERO;
+                let mut tc0 = E256::ZERO;
+                let mut tc1 = E256::ZERO;
+                for m in 0..half {
                     let f = &cur_lanes[2 * m];
                     let g = &cur_lanes[2 * m + 1];
                     let w0 = &cur_weights[2 * m];
@@ -823,25 +894,89 @@ fn prove_whir_decider_core(
                     } else {
                         times_x_novel(f, &subspace.roots)
                     };
-
-                    let mut lu0 = E256::ZERO;
-                    let mut lw = E256::ZERO;
-                    let mut lc0 = E256::ZERO;
-                    let mut lc1 = E256::ZERO;
-                    for j in 0..msg_len {
-                        let w0j = w0[j];
-                        let w1j = w1[j];
-                        lu0 += w0j * g[j];
-                        lw += (w0j + w1j) * f[j];
-                        lc0 += w0j * xf[j];
-                        lc1 += w1j * xf[j];
-                    }
-                    (lu0, lw, lc0, lc1)
-                })
-                .reduce(
-                    || (E256::ZERO, E256::ZERO, E256::ZERO, E256::ZERO),
-                    |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3),
-                );
+                    let (lu0, lw, lc0, lc1) = w0
+                        .par_chunks(4096)
+                        .zip(w1.par_chunks(4096))
+                        .zip(f[..msg_len].par_chunks(4096).zip(g[..msg_len].par_chunks(4096)))
+                        .zip(xf[..msg_len].par_chunks(4096))
+                        .map(|(((w0c, w1c), (fc, gc)), xfc)| {
+                            let mut a_u0 = E256x4::ZERO;
+                            let mut a_w = E256x4::ZERO;
+                            let mut a_c0 = E256x4::ZERO;
+                            let mut a_c1 = E256x4::ZERO;
+                            let mut i = 0;
+                            while i + 4 <= w0c.len() {
+                                let v0 = E256x4::from_slice(&w0c[i..]);
+                                let v1 = E256x4::from_slice(&w1c[i..]);
+                                let vf = E256x4::from_slice(&fc[i..]);
+                                let vg = E256x4::from_slice(&gc[i..]);
+                                let vxf = E256x4::from_slice(&xfc[i..]);
+                                a_u0 = a_u0.mul_acc(v0, vg);
+                                a_w = a_w.mul_acc(v0.add(v1), vf);
+                                a_c0 = a_c0.mul_acc(v0, vxf);
+                                a_c1 = a_c1.mul_acc(v1, vxf);
+                                i += 4;
+                            }
+                            (a_u0.hsum(), a_w.hsum(), a_c0.hsum(), a_c1.hsum())
+                        })
+                        .reduce(
+                            || (E256::ZERO, E256::ZERO, E256::ZERO, E256::ZERO),
+                            |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3),
+                        );
+                    tu0 += lu0;
+                    tw += lw;
+                    tc0 += lc0;
+                    tc1 += lc1;
+                }
+                (tu0, tw, tc0, tc1)
+            } else {
+                (0..half)
+                    .into_par_iter()
+                    .map(|m| {
+                        let f = &cur_lanes[2 * m];
+                        let g = &cur_lanes[2 * m + 1];
+                        let w0 = &cur_weights[2 * m];
+                        let w1 = &cur_weights[2 * m + 1];
+                        let xf = if is_l0_frs {
+                            times_x_mono(f)
+                        } else {
+                            times_x_novel(f, &subspace.roots)
+                        };
+                        let mut a_u0 = E256x4::ZERO;
+                        let mut a_w = E256x4::ZERO;
+                        let mut a_c0 = E256x4::ZERO;
+                        let mut a_c1 = E256x4::ZERO;
+                        let mut j = 0;
+                        while j + 4 <= msg_len {
+                            let v0 = E256x4::from_slice(&w0[j..]);
+                            let v1 = E256x4::from_slice(&w1[j..]);
+                            let vf = E256x4::from_slice(&f[j..]);
+                            let vg = E256x4::from_slice(&g[j..]);
+                            let vxf = E256x4::from_slice(&xf[j..]);
+                            a_u0 = a_u0.mul_acc(v0, vg);
+                            a_w = a_w.mul_acc(v0.add(v1), vf);
+                            a_c0 = a_c0.mul_acc(v0, vxf);
+                            a_c1 = a_c1.mul_acc(v1, vxf);
+                            j += 4;
+                        }
+                        let (mut lu0, mut lw, mut lc0, mut lc1) =
+                            (a_u0.hsum(), a_w.hsum(), a_c0.hsum(), a_c1.hsum());
+                        while j < msg_len {
+                            let w0j = w0[j];
+                            let w1j = w1[j];
+                            lu0 += w0j * g[j];
+                            lw += (w0j + w1j) * f[j];
+                            lc0 += w0j * xf[j];
+                            lc1 += w1j * xf[j];
+                            j += 1;
+                        }
+                        (lu0, lw, lc0, lc1)
+                    })
+                    .reduce(
+                        || (E256::ZERO, E256::ZERO, E256::ZERO, E256::ZERO),
+                        |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3),
+                    )
+            };
 
             tr.absorb_e256(u0);
             tr.absorb_e256(w);
@@ -860,35 +995,118 @@ fn prove_whir_decider_core(
             });
             rounds.push((alpha, beta));
 
+            let alpha4 = E256x4::splat(alpha);
+            let beta4 = E256x4::splat(beta);
             let one_p_a = E256::ONE + alpha;
-            let next_lanes: Vec<Vec<E256>> = (0..half)
-                .into_par_iter()
-                .map(|m| {
-                    let f = &cur_lanes[2 * m];
-                    let g = &cur_lanes[2 * m + 1];
-                    let xf = if is_l0_frs {
-                        times_x_mono(f)
-                    } else {
-                        times_x_novel(f, &subspace.roots)
-                    };
-                    let mut p = vec![E256::ZERO; xf.len()];
-                    for j in 0..f.len() {
-                        p[j] = g[j] + alpha * f[j] + beta * xf[j];
-                    }
-                    p[f.len()] = beta * xf[f.len()];
-                    p
-                })
-                .collect();
-            let next_weights: Vec<Vec<E256>> = (0..half)
-                .into_par_iter()
-                .map(|m| {
-                    let w0 = &cur_weights[2 * m];
-                    let w1 = &cur_weights[2 * m + 1];
-                    (0..msg_len)
-                        .map(|j| one_p_a * w0[j] + alpha * w1[j])
-                        .collect()
-                })
-                .collect();
+            let next_lanes: Vec<Vec<E256>> = if half < 16 && msg_len >= 4096 {
+                (0..half)
+                    .map(|m| {
+                        let f = &cur_lanes[2 * m];
+                        let g = &cur_lanes[2 * m + 1];
+                        let xf = if is_l0_frs {
+                            times_x_mono(f)
+                        } else {
+                            times_x_novel(f, &subspace.roots)
+                        };
+                        let flen = f.len();
+                        let mut p = vec![E256::ZERO; xf.len()];
+                        p[..flen]
+                            .par_chunks_mut(4096)
+                            .zip(f.par_chunks(4096))
+                            .zip(g.par_chunks(4096).zip(xf[..flen].par_chunks(4096)))
+                            .for_each(|((dst, fc), (gc, xfc))| {
+                                let mut i = 0;
+                                while i + 4 <= dst.len() {
+                                    let vg = E256x4::from_slice(&gc[i..]);
+                                    let vf = E256x4::from_slice(&fc[i..]);
+                                    let vxf = E256x4::from_slice(&xfc[i..]);
+                                    vg.mul_acc(alpha4, vf)
+                                        .mul_acc(beta4, vxf)
+                                        .write_slice(&mut dst[i..]);
+                                    i += 4;
+                                }
+                                while i < dst.len() {
+                                    dst[i] = gc[i] + alpha * fc[i] + beta * xfc[i];
+                                    i += 1;
+                                }
+                            });
+                        p[flen] = beta * xf[flen];
+                        p
+                    })
+                    .collect()
+            } else {
+                (0..half)
+                    .into_par_iter()
+                    .map(|m| {
+                        let f = &cur_lanes[2 * m];
+                        let g = &cur_lanes[2 * m + 1];
+                        let xf = if is_l0_frs {
+                            times_x_mono(f)
+                        } else {
+                            times_x_novel(f, &subspace.roots)
+                        };
+                        let mut p = vec![E256::ZERO; xf.len()];
+                        let mut j = 0;
+                        while j + 4 <= f.len() {
+                            let vg = E256x4::from_slice(&g[j..]);
+                            let vf = E256x4::from_slice(&f[j..]);
+                            let vxf = E256x4::from_slice(&xf[j..]);
+                            vg.mul_acc(alpha4, vf)
+                                .mul_acc(beta4, vxf)
+                                .write_slice(&mut p[j..]);
+                            j += 4;
+                        }
+                        while j < f.len() {
+                            p[j] = g[j] + alpha * f[j] + beta * xf[j];
+                            j += 1;
+                        }
+                        p[f.len()] = beta * xf[f.len()];
+                        p
+                    })
+                    .collect()
+            };
+            let next_weights: Vec<Vec<E256>> = if half < 16 && msg_len >= 4096 {
+                (0..half)
+                    .map(|m| {
+                        let w0 = &cur_weights[2 * m];
+                        let w1 = &cur_weights[2 * m + 1];
+                        let mut out = vec![E256::ZERO; msg_len];
+                        out.par_chunks_mut(4096)
+                            .zip(w0.par_chunks(4096).zip(w1.par_chunks(4096)))
+                            .for_each(|(dst, (v0c, v1c))| {
+                                let mut i = 0;
+                                while i + 4 <= dst.len() {
+                                    let v0 = E256x4::from_slice(&v0c[i..]);
+                                    let v1 = E256x4::from_slice(&v1c[i..]);
+                                    v0.mul_acc(v0.add(v1), alpha4).write_slice(&mut dst[i..]);
+                                    i += 4;
+                                }
+                            });
+                        out
+                    })
+                    .collect()
+            } else {
+                (0..half)
+                    .into_par_iter()
+                    .map(|m| {
+                        let w0 = &cur_weights[2 * m];
+                        let w1 = &cur_weights[2 * m + 1];
+                        let mut out = vec![E256::ZERO; msg_len];
+                        let mut j = 0;
+                        while j + 4 <= msg_len {
+                            let v0 = E256x4::from_slice(&w0[j..]);
+                            let v1 = E256x4::from_slice(&w1[j..]);
+                            v0.mul_acc(v0.add(v1), alpha4).write_slice(&mut out[j..]);
+                            j += 4;
+                        }
+                        while j < msg_len {
+                            out[j] = one_p_a * w0[j] + alpha * w1[j];
+                            j += 1;
+                        }
+                        out
+                    })
+                    .collect()
+            };
             cur_lanes = next_lanes;
             cur_weights = next_weights;
         }
@@ -980,16 +1198,46 @@ fn prove_whir_decider_core(
             .map(|row| ntt.encode_rs_e256(row, next_rate))
             .collect();
         let mut next_leaf_bytes = vec![0u8; next_block_len * next_stride];
-        next_leaf_bytes
-            .par_chunks_mut(next_stride)
-            .enumerate()
-            .for_each(|(col, dst)| {
-                for m in 0..lanes_next_cnt {
-                    dst[m * 32..(m + 1) * 32]
-                        .copy_from_slice(&encoded_rows[m][col].to_le_bytes());
-                }
-            });
-        let next_tree = MerkleTree::build(&next_leaf_bytes, next_stride);
+        let mut next_leaf_digests = vec![[0u8; DIGEST_BYTES]; next_block_len];
+        let full8 = next_block_len / 8;
+        if full8 > 0 {
+            let perms: u64 = next_leaf_bytes[..full8 * 8 * next_stride]
+                .par_chunks_mut(8 * next_stride)
+                .zip(next_leaf_digests[..full8 * 8].par_chunks_mut(8))
+                .enumerate()
+                .map(|(bid, (byte_grp, dig_grp))| {
+                    let col_base = bid * 8;
+                    for k in 0..8 {
+                        let col = col_base + k;
+                        let dst = &mut byte_grp[k * next_stride..(k + 1) * next_stride];
+                        for m in 0..lanes_next_cnt {
+                            dst[m * 32..(m + 1) * 32]
+                                .copy_from_slice(&encoded_rows[m][col].to_le_bytes());
+                        }
+                    }
+                    let refs: [&[u8]; 8] = core::array::from_fn(|k| {
+                        &byte_grp[k * next_stride..(k + 1) * next_stride]
+                    });
+                    let (digs, p) = hash_leaf_384_x8_raw(&refs);
+                    dig_grp.copy_from_slice(&digs);
+                    p
+                })
+                .sum();
+            add_keccak_count(perms);
+        }
+        let mut tail_perms = 0u64;
+        for col in (full8 * 8)..next_block_len {
+            let dst = &mut next_leaf_bytes[col * next_stride..(col + 1) * next_stride];
+            for m in 0..lanes_next_cnt {
+                dst[m * 32..(m + 1) * 32].copy_from_slice(&encoded_rows[m][col].to_le_bytes());
+            }
+            let (d, p) = hash_leaf_384_raw(dst);
+            next_leaf_digests[col] = d;
+            tail_perms += p;
+        }
+        add_keccak_count(tail_perms);
+        drop(encoded_rows);
+        let next_tree = MerkleTree::build_from_leaf_digests(&next_leaf_digests);
         let next_root = next_tree.root();
 
         tr.absorb_digest(&next_root);
@@ -997,18 +1245,19 @@ fn prove_whir_decider_core(
             tr.absorb_e256(h);
         }
 
-        // Sample OOD points & compute OOD answers
+        // Sample OOD points & compute OOD answers (compute each `novel_basis_e256` ONCE with AVX-512!)
         let mut ood_points = Vec::with_capacity(cfg.ood_samples);
         let mut ood_vals = Vec::with_capacity(cfg.ood_samples);
-        let mut ood_whats = Vec::with_capacity(cfg.ood_samples);
+        let mut ood_bases = Vec::with_capacity(cfg.ood_samples);
         for _ in 0..cfg.ood_samples {
             let z = tr.challenge_e256();
             let what_z = subspace.at_e256(z);
-            let val = novel_eval_e256(low, &what_z);
+            let basis_z = novel_basis_e256(&what_z, msg_len);
+            let val = dot_e256_par(low, &basis_z);
             tr.absorb_e256(val);
             ood_points.push(z);
             ood_vals.push(val);
-            ood_whats.push(what_z);
+            ood_bases.push(basis_z);
         }
 
         // Grind query PoW, draw queries, grind batch PoW, draw lambda
@@ -1022,12 +1271,29 @@ fn prove_whir_decider_core(
         let mut lam_pow = lambda;
         for o in 0..cfg.ood_samples {
             cur_claim += lam_pow * ood_vals[o];
-            let basis_z = novel_basis_e256(&ood_whats[o], msg_len);
-            for c in 0..msg_len {
-                w_low[c] += lam_pow * basis_z[c];
+            let basis_z = &ood_bases[o];
+            if msg_len >= 4096 {
+                let lp4 = E256x4::splat(lam_pow);
+                w_low
+                    .par_chunks_mut(4096)
+                    .zip(basis_z.par_chunks(4096))
+                    .for_each(|(wc, bc)| {
+                        let mut i = 0;
+                        while i + 4 <= wc.len() {
+                            E256x4::from_slice(&wc[i..])
+                                .mul_acc(lp4, E256x4::from_slice(&bc[i..]))
+                                .write_slice(&mut wc[i..]);
+                            i += 4;
+                        }
+                    });
+            } else {
+                for c in 0..msg_len {
+                    w_low[c] += lam_pow * basis_z[c];
+                }
             }
             lam_pow *= lambda;
         }
+        drop(ood_bases);
         let mut leaf_lookup = std::collections::HashMap::with_capacity(opening.leaves.len());
         for (idx, bytes) in &opening.leaves {
             leaf_lookup.insert(*idx, bytes.as_slice());
@@ -1072,26 +1338,89 @@ fn prove_whir_decider_core(
             cur_claim += lam_pow * batched_val;
 
             // Update `w_low[c] += lam_pow * (sum_r lam_r^r * (gamma^r)^c) * (sum_bi lam_b^bi * x_bases[bi]^c)`
-            // in-place in L1-friendly chunks of 2048 (ZERO extra RAM, 15x fewer K-muls!).
+            // in-place in L1-friendly chunks of 2048 using 4-way AVX-512 `E256x4::mul_k4` + `K4::mul_k4`!
             let scaled_b: Vec<E256> = lam_b_pows.iter().map(|&lb| lam_pow * lb).collect();
+            let nb = scaled_b.len();
+            let nb4 = nb / 4;
+            let scaled_b4: Vec<E256x4> = (0..nb4)
+                .map(|q| E256x4::from_slice(&scaled_b[q * 4..]))
+                .collect();
+            let x_bases4: Vec<K4> = (0..nb4)
+                .map(|q| K4::from_slice(&x_bases[q * 4..]))
+                .collect();
+            let nr4 = s / 4;
+            let lam_r4: Vec<E256x4> = (0..nr4)
+                .map(|q| E256x4::from_slice(&lam_r_pows[q * 4..]))
+                .collect();
+            let gamma_pows4: Vec<K4> = (0..nr4)
+                .map(|q| K4::from_slice(&gamma_pows[q * 4..]))
+                .collect();
             let chunk_sz = 2048usize;
             w_low
                 .par_chunks_mut(chunk_sz)
                 .enumerate()
                 .for_each(|(cid, chunk)| {
                     let c_start = (cid * chunk_sz) as u64;
-                    let mut cur_g: Vec<K> = gamma_pows.iter().map(|&gp| gp.pow(c_start)).collect();
-                    let mut cur_x: Vec<K> = x_bases.iter().map(|&xb| xb.pow(c_start)).collect();
+                    let mut cur_g4: Vec<K4> = (0..nr4)
+                        .map(|q| {
+                            K4([
+                                gamma_pows[q * 4].pow(c_start).0,
+                                gamma_pows[q * 4 + 1].pow(c_start).0,
+                                gamma_pows[q * 4 + 2].pow(c_start).0,
+                                gamma_pows[q * 4 + 3].pow(c_start).0,
+                            ])
+                        })
+                        .collect();
+                    let mut cur_g_rem: Vec<K> = (nr4 * 4..s)
+                        .map(|r| gamma_pows[r].pow(c_start))
+                        .collect();
+                    let mut cur_x4: Vec<K4> = (0..nb4)
+                        .map(|q| {
+                            K4([
+                                x_bases[q * 4].pow(c_start).0,
+                                x_bases[q * 4 + 1].pow(c_start).0,
+                                x_bases[q * 4 + 2].pow(c_start).0,
+                                x_bases[q * 4 + 3].pow(c_start).0,
+                            ])
+                        })
+                        .collect();
+                    let mut cur_x_rem: Vec<K> = (nb4 * 4..nb)
+                        .map(|bi| x_bases[bi].pow(c_start))
+                        .collect();
+
                     for dst in chunk.iter_mut() {
-                        let mut f_val = E256::ZERO;
-                        for r in 0..s {
-                            f_val += lam_r_pows[r] * cur_g[r];
-                            cur_g[r] *= gamma_pows[r];
+                        let mut f4 = E256x4::ZERO;
+                        for q in 0..nr4 {
+                            let cg = cur_g4[q];
+                            f4 = f4.add(lam_r4[q].mul_k4([
+                                K(cg.0[0]),
+                                K(cg.0[1]),
+                                K(cg.0[2]),
+                                K(cg.0[3]),
+                            ]));
+                            cur_g4[q] = cg.mul_k4(gamma_pows4[q]);
                         }
-                        let mut g_val = E256::ZERO;
-                        for bi in 0..scaled_b.len() {
-                            g_val += scaled_b[bi] * cur_x[bi];
-                            cur_x[bi] *= x_bases[bi];
+                        let mut f_val = f4.hsum();
+                        for (idx, r) in (nr4 * 4..s).enumerate() {
+                            f_val += lam_r_pows[r] * cur_g_rem[idx];
+                            cur_g_rem[idx] *= gamma_pows[r];
+                        }
+
+                        let mut g4 = E256x4::ZERO;
+                        for q in 0..nb4 {
+                            let cx = cur_x4[q];
+                            g4 = g4.add(scaled_b4[q].mul_k4([
+                                K(cx.0[0]),
+                                K(cx.0[1]),
+                                K(cx.0[2]),
+                                K(cx.0[3]),
+                            ]));
+                            cur_x4[q] = cx.mul_k4(x_bases4[q]);
+                        }
+                        let mut g_val = g4.hsum();
+                        for (idx, bi) in (nb4 * 4..nb).enumerate() {
+                            g_val += scaled_b[bi] * cur_x_rem[idx];
+                            cur_x_rem[idx] *= x_bases[bi];
                         }
                         *dst += f_val * g_val;
                     }
@@ -1113,34 +1442,53 @@ fn prove_whir_decider_core(
             }
             cur_claim += lam_pow * batched_val;
 
-            // Add `lam_pow * sum_q qw * novel_basis_k(what_q)` to `w_low` in parallel!
+            // Add `lam_pow * sum_q qw * novel_basis_k(what_q)` to `w_low` via L1-resident tensor split
+            // (`basis[(hi << lo_bits) | lo] = basis_hi[hi] * basis_lo[lo]`) + 4-way AVX-512 `E256x4::mul_k4`!
+            // Zero 256 MiB per-thread allocations!
             let q_whats: Vec<Vec<K>> = queries.iter().map(|&q| subspace.at_k(K(q as u64))).collect();
             let scaled_qw: Vec<E256> = query_weights.iter().map(|&qw| lam_pow * qw).collect();
-            let q_weight_delta: Vec<E256> = (0..queries.len())
-                .into_par_iter()
-                .fold(
-                    || vec![E256::ZERO; msg_len],
-                    |mut acc, qi| {
-                        let b_k = novel_basis_k(&q_whats[qi], msg_len);
-                        let sc = scaled_qw[qi];
-                        for c in 0..msg_len {
-                            acc[c] += sc * b_k[c];
+            let log_msg = msg_len.trailing_zeros() as usize;
+            let lo_bits = log_msg.min(11); // 2048 * 8B = 16 KiB per query
+            let lo_len = 1usize << lo_bits;
+            let hi_len = msg_len >> lo_bits;
+            let nq = queries.len();
+            let bases_lo: Vec<Vec<K>> = (0..nq)
+                .map(|qi| novel_basis_k(&q_whats[qi][..lo_bits], lo_len))
+                .collect();
+            let bases_hi: Vec<Vec<K>> = (0..nq)
+                .map(|qi| novel_basis_k(&q_whats[qi][lo_bits..log_msg], hi_len))
+                .collect();
+            w_low
+                .par_chunks_mut(lo_len)
+                .enumerate()
+                .for_each(|(hi, chunk)| {
+                    let scales: Vec<E256x4> = (0..nq)
+                        .map(|qi| E256x4::splat(scaled_qw[qi] * bases_hi[qi][hi]))
+                        .collect();
+                    let mut i = 0;
+                    while i + 4 <= chunk.len() {
+                        let mut acc = E256x4::from_slice(&chunk[i..]);
+                        for qi in 0..nq {
+                            let bl = &bases_lo[qi];
+                            acc = acc.add(scales[qi].mul_k4([
+                                bl[i],
+                                bl[i + 1],
+                                bl[i + 2],
+                                bl[i + 3],
+                            ]));
                         }
-                        acc
-                    },
-                )
-                .reduce(
-                    || vec![E256::ZERO; msg_len],
-                    |mut a, b| {
-                        for c in 0..msg_len {
-                            a[c] += b[c];
+                        acc.write_slice(&mut chunk[i..]);
+                        i += 4;
+                    }
+                    while i < chunk.len() {
+                        let mut acc = chunk[i];
+                        for qi in 0..nq {
+                            acc += (scaled_qw[qi] * bases_hi[qi][hi]) * bases_lo[qi][i];
                         }
-                        a
-                    },
-                );
-            for c in 0..msg_len {
-                w_low[c] += q_weight_delta[c];
-            }
+                        chunk[i] = acc;
+                        i += 1;
+                    }
+                });
         }
 
         // Reshape `w_low` into `next_weights[m][j] = w_low[(j << k_next) | m]`!

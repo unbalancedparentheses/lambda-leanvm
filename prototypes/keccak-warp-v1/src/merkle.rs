@@ -203,6 +203,50 @@ impl MerkleTree {
         Self { num_leaves, nodes }
     }
 
+    /// Build a Keccak-384 Merkle tree directly from pre-hashed leaf digests (computed in-cache
+    /// during fused encode/fold passes — eliminates cold DRAM re-read of multi-GiB leaf buffers!).
+    pub fn build_from_leaf_digests(leaf_digests: &[Digest384]) -> Self {
+        let num_real_leaves = leaf_digests.len();
+        assert!(num_real_leaves >= 1);
+        let num_leaves = num_real_leaves.next_power_of_two().max(2);
+        let mut nodes = vec![[0u8; DIGEST_BYTES]; 2 * num_leaves];
+        nodes[num_leaves..num_leaves + num_real_leaves].copy_from_slice(leaf_digests);
+
+        let mut level_size = num_leaves / 2;
+        while level_size >= 1 {
+            let (upper, lower) = nodes.split_at_mut(2 * level_size);
+            let dst = &mut upper[level_size..2 * level_size];
+            let src = &lower[..2 * level_size];
+            if level_size >= 64 {
+                dst.par_chunks_mut(8)
+                    .enumerate()
+                    .for_each(|(batch_idx, out_batch)| {
+                        let base = batch_idx * 8;
+                        let lefts: [Digest384; 8] = core::array::from_fn(|k| src[2 * (base + k)]);
+                        let rights: [Digest384; 8] =
+                            core::array::from_fn(|k| src[2 * (base + k) + 1]);
+                        out_batch.copy_from_slice(&compress_384_x8_raw(&lefts, &rights));
+                    });
+                add_keccak_count(level_size as u64);
+            } else if level_size >= 8 {
+                for (batch_idx, out_batch) in dst.chunks_mut(8).enumerate() {
+                    let base = batch_idx * 8;
+                    let lefts: [Digest384; 8] = core::array::from_fn(|k| src[2 * (base + k)]);
+                    let rights: [Digest384; 8] = core::array::from_fn(|k| src[2 * (base + k) + 1]);
+                    out_batch.copy_from_slice(&compress_384_x8_raw(&lefts, &rights));
+                }
+                add_keccak_count(level_size as u64);
+            } else {
+                for i in 0..level_size {
+                    dst[i] = compress_384_raw(&src[2 * i], &src[2 * i + 1]);
+                }
+                add_keccak_count(level_size as u64);
+            }
+            level_size /= 2;
+        }
+        Self { num_leaves, nodes }
+    }
+
     pub fn verify_pruned_padded(
         expected_root: &Digest384,
         num_real_leaves: usize,

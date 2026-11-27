@@ -66,6 +66,57 @@ impl K4 {
         ])
     }
 
+    /// Multiply 4 independent `K` elements by 4 distinct `K` elements in 1 AVX-512 `vpclmulqdq`!
+    #[inline(always)]
+    pub fn mul_k4(self, rhs: Self) -> Self {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        ))]
+        unsafe {
+            use core::arch::x86_64::{
+                _mm512_clmulepi64_epi128, _mm512_set_epi64, _mm512_shuffle_epi32,
+                _mm512_slli_epi64, _mm512_srli_epi64, _mm512_storeu_si512, _mm512_xor_si512,
+            };
+            let va = _mm512_set_epi64(
+                0, self.0[3] as i64, 0, self.0[2] as i64, 0, self.0[1] as i64, 0, self.0[0] as i64,
+            );
+            let vb = _mm512_set_epi64(
+                0, rhs.0[3] as i64, 0, rhs.0[2] as i64, 0, rhs.0[1] as i64, 0, rhs.0[0] as i64,
+            );
+            let prod = _mm512_clmulepi64_epi128::<0x00>(va, vb);
+            let hi = _mm512_shuffle_epi32::<0xEE>(prod);
+            let s63 = _mm512_srli_epi64::<63>(hi);
+            let s61 = _mm512_srli_epi64::<61>(hi);
+            let s60 = _mm512_srli_epi64::<60>(hi);
+            let v = _mm512_xor_si512(_mm512_xor_si512(hi, s63), _mm512_xor_si512(s61, s60));
+            let v1 = _mm512_slli_epi64::<1>(v);
+            let v3 = _mm512_slli_epi64::<3>(v);
+            let v4 = _mm512_slli_epi64::<4>(v);
+            let red = _mm512_xor_si512(
+                _mm512_xor_si512(prod, v),
+                _mm512_xor_si512(v1, _mm512_xor_si512(v3, v4)),
+            );
+            let mut tmp = [0u64; 8];
+            _mm512_storeu_si512(tmp.as_mut_ptr() as *mut _, red);
+            Self([tmp[0], tmp[2], tmp[4], tmp[6]])
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        )))]
+        {
+            Self([
+                (K(self.0[0]) * K(rhs.0[0])).0,
+                (K(self.0[1]) * K(rhs.0[1])).0,
+                (K(self.0[2]) * K(rhs.0[2])).0,
+                (K(self.0[3]) * K(rhs.0[3])).0,
+            ])
+        }
+    }
+
     /// Multiply 4 independent `K` elements by a broadcast scalar `c: K` using 1 AVX-512 `vpclmulqdq`!
     #[inline(always)]
     pub fn mul_scalar(self, c: K) -> Self {

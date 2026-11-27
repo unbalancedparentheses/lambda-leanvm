@@ -203,7 +203,7 @@ fn run_unwrapped_case(
         sz.header
     );
     println!(
-        "    - 8x Keccak GKR + Wiring : {:7.2} KiB ({} B)",
+        "    - Batched Single GKR+Wire: {:7.2} KiB ({} B)",
         (sz.circuits as f64) / 1024.0,
         sz.circuits
     );
@@ -321,7 +321,7 @@ fn run_wrapped_case(
         sz.header
     );
     println!(
-        "    - 8x Keccak GKR + Wiring : {:7.2} KiB ({} B)",
+        "    - Batched Single GKR+Wire: {:7.2} KiB ({} B)",
         (sz.circuits as f64) / 1024.0,
         sz.circuits
     );
@@ -344,11 +344,11 @@ fn run_wrapped_case(
 
 fn main() {
     println!(
-        "Keccak-WARP-v1 Milestone 7 End-to-End CPU Benchmark (Ryzen 9 9950X, Rayon threads = {})",
+        "Keccak-WARP-v1 Milestone 8 End-to-End CPU Benchmark (Ryzen 9 9950X, Rayon threads = {})",
         rayon::current_num_threads()
     );
     println!(
-        "Strictly standard 24-round Ethereum Keccak-f[1600] + E256 + Keccak-384 everywhere (ZERO projections!)"
+        "Batched Single-GKR + AVX-512 GFNI/VPCLMULQDQ + Zero-Copy Fused WARP-8 + PQ Merkle-Wrap (ZERO projections!)"
     );
     bench_e256_simd();
 

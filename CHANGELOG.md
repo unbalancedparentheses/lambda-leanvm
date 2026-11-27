@@ -8,6 +8,16 @@ Chronological log of all verified research, engineering, hardware, and formal ve
 
 ## [Committed & Verified] — 2026-11-27
 
+### Track 2 M8: Sub-1 MiB (`980.9 KiB`) 100b QROM & `700 sigs/s` (`16.00 s`) CPU Prover (`GFNI` + Batched Single-GKR + Fused `WARP-8`)
+- Upgraded [`prototypes/keccak-warp-v1/`](prototypes/keccak-warp-v1/) + [`notes/track2-milestone8-gfni-and-batched-gkr.md`](notes/track2-milestone8-gfni-and-batched-gkr.md).
+- **27/27 unit tests PASS** (`0` warnings) + **18/18** real E2E benchmark cases with full 20-bit PoW grinding and multi-batch tamper suite (batches 0, 3, 7 at 100b & 128b QROM).
+- **Smashed `11,200` `leanXMSS` sigs (`2.08M` standard 24-rd Keccaks) UNDER `1.0 MiB` (`Factor-641 Binary-FRS + Batched Single-GKR + PQ Merkle-Wrap`, Lean 4 `+1` Q margin):**
+  - **100-bit QROM:** **`980.94 KiB` (`0.958 MiB`, `89.7 B/sig`!)**, standalone verify **`23.89 ms`** (`20,697` perms = `2.1 µs/sig`), prover **`23.93 s`** (`468.1 sigs/s`).
+  - **128-bit QROM:** **`1,245.52 KiB` (`1.216 MiB`, `113.9 B/sig`!)**, standalone verify **`26.43 ms`** (`24,479` perms), prover **`25.45 s`** (`440.0 sigs/s`).
+  - Batched Single-GKR collapsed `8 × 57 KiB = 455.75 KiB → 60.62 KiB` (`-395.1 KiB`).
+- **Crushed CPU prover time to `16.00 s` (`699.9 sigs/s` CPU-only, `2.64×` vs M5 `42.3 s`):**
+  - 4-instruction AVX-512 `VBMI`+`GFNI` transpose + 5-mul `5c` bijection + 3-`vpclmulqdq` `E256x4` (`2.51 ns/mul`, `6.37×`) dropped Depth-12 Keccak GKR from `31.64 s` (M5) → **`8.26–8.89 s`** (`3.7×` faster), plus L1d-blocked `VPCLMULQDQ` NTT, zero-copy fused L1/L2 `WARP-8` Merkle, and `2.3×` faster AVX-512 WHIR.
+
 ### Final Integration & Clean Isolated RX 9060 XT Verification
 - Re-ran `keccak-warp-gpu` cleanly in isolation on AMD RX 9060 XT: **`12,372.4 ms` (`905.2 sigs/s`, `3.42×` vs M5 CPU, `2.14×` vs M7 CPU)** for `11,200` `leanXMSS` sigs (`Leaf NTT+MK 486.7 ms = 10.52×`, `WARP-8+MK 113.8 ms = 30.14×`), and `2,753.6 ms` (`508.4 sigs/s`) for `1,400` sigs.
 - Spliced all final M6/M7/GPU/M5 verified results into [`docs/publications/ethresear-pqai-keccak-proving.md`](docs/publications/ethresear-pqai-keccak-proving.md), [`docs/publications/keccak-warp-paper-draft.md`](docs/publications/keccak-warp-paper-draft.md), and [`README.md`](README.md) (zero remaining `[UPDATE_AFTER_M6]` placeholders).

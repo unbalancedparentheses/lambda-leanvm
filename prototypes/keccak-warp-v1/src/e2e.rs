@@ -9,19 +9,22 @@
 
 use std::time::{Duration, Instant};
 
+use rayon::prelude::*;
+
 use crate::codec::{ByteReader, ByteWriter, CodecError};
+use crate::field::K;
 use crate::frs::{BinaryFrsPfa, FrsL0Spec};
 use crate::keccak384::{Digest384, Transcript, keccak_count, reset_keccak_count};
 use crate::keccak_gkr::{
-    BatchCircuitProof, BatchWeightSpec, SLOTS_LOG, build_batch_witness_k, prove_batch_circuit,
-    verify_batch_circuit,
+    BatchCircuitProof, SLOTS_LOG, build_batch_witness_k, prove_batched_circuits,
+    verify_batched_circuits,
 };
 use crate::merkle::{MerkleTree, PrunedMerklePublic, PrunedMerkleWitness};
 use crate::merkle_wrap::{MerkleWrapProof, prove_merkle_wrap, verify_merkle_wrap};
 use crate::ntt::AdditiveNtt;
 use crate::warp::{
-    WarpParams, WarpProof, commit_witness_frs, commit_witness_only, warp_accumulate_prove_weighted,
-    warp_accumulate_verify_weighted, warp_accumulate_verify_weighted_ex,
+    WarpParams, WarpProof, commit_witness_frs, commit_witness_only, warp_accumulate_prove_batched,
+    warp_accumulate_verify_batched_ex,
 };
 use crate::whir_decider::{
     L0CodeMode, SecurityLevel, WhirConfig, WhirProof, prove_whir_decider, verify_whir_decider,
@@ -31,8 +34,8 @@ use crate::xmss_direct::{
     DirectXmssPublicKey, DirectXmssSignature, VERIFY_PERMS_PER_SIG, build_direct_xmss_batch,
 };
 
-pub const PROOF_MAGIC: [u8; 8] = *b"KWARP02\0";
-pub const WRAPPED_PROOF_MAGIC: [u8; 8] = *b"KWRP03W\0";
+pub const PROOF_MAGIC: [u8; 8] = *b"KWARP04\0";
+pub const WRAPPED_PROOF_MAGIC: [u8; 8] = *b"KWRP04W\0";
 pub const WARP_M: usize = 8;
 pub const WARP_K0: usize = 6;
 pub const WARP_LOG_INV_RATE: usize = 2; // Rate 1/4
@@ -103,7 +106,8 @@ impl XmssWarpPublicInputs {
     }
 }
 
-/// Complete serialized end-to-end proof for `8 * sigs_per_batch` `leanXMSS` signatures.
+/// Complete serialized end-to-end proof for `8 * sigs_per_batch` `leanXMSS` signatures
+/// using ONE sound Batched Single-GKR + Direct XMSS Wiring proof across all `M = 8` batches!
 #[derive(Clone, Debug)]
 pub struct XmssWarpProof {
     pub security: SecurityLevel,
@@ -112,7 +116,8 @@ pub struct XmssWarpProof {
     pub sigs_per_batch: usize,
     pub b: usize,
     pub batch_roots: Vec<Digest384>,
-    pub batch_circuits: Vec<BatchCircuitProof>,
+    /// ONE single `(b + log2(M))`-height Depth-12 Keccak GKR + Direct XMSS Wiring proof (`~60 KiB` vs `456 KiB`!).
+    pub batched_circuit: BatchCircuitProof,
     pub warp_proof: WarpProof,
     pub whir_proof: WhirProof,
 }
@@ -186,9 +191,7 @@ impl XmssWarpProof {
         for root in &self.batch_roots {
             w.write_digest(root);
         }
-        for bc in &self.batch_circuits {
-            bc.write(&mut w);
-        }
+        self.batched_circuit.write(&mut w);
         self.warp_proof.write(&mut w);
         self.whir_proof.write(&mut w, &whir_cfg);
         w.into_bytes()
@@ -202,9 +205,7 @@ impl XmssWarpProof {
         let header = 8 + 2 + 12 + self.batch_roots.len() * 48;
 
         let mut bw_circ = ByteWriter::new();
-        for bc in &self.batch_circuits {
-            bc.write(&mut bw_circ);
-        }
+        self.batched_circuit.write(&mut bw_circ);
         let circuits = bw_circ.into_bytes().len();
 
         let mut bw_warp = ByteWriter::new();
@@ -234,9 +235,10 @@ impl XmssWarpProof {
         let m_batches = r.read_u32()? as usize;
         let sigs_per_batch = r.read_u32()? as usize;
         let b = r.read_u32()? as usize;
-        if m_batches == 0 || m_batches > 64 || b < 4 || b > 24 {
+        if !m_batches.is_power_of_two() || m_batches == 0 || m_batches > 64 || b < 4 || b > 24 {
             return Err(CodecError::InvalidLength);
         }
+        let m_log = m_batches.trailing_zeros() as usize;
         let mu = b + SLOTS_LOG;
         let (warp_params, whir_cfg) = derive_warp_and_whir(m_batches, mu, security, l0_mode, None);
 
@@ -244,10 +246,7 @@ impl XmssWarpProof {
         for _ in 0..m_batches {
             batch_roots.push(r.read_digest()?);
         }
-        let mut batch_circuits = Vec::with_capacity(m_batches);
-        for _ in 0..m_batches {
-            batch_circuits.push(BatchCircuitProof::read(&mut r, b)?);
-        }
+        let batched_circuit = BatchCircuitProof::read(&mut r, b + m_log)?;
         let warp_proof = WarpProof::read(&mut r, &warp_params)?;
         let whir_proof = WhirProof::read(&mut r, &whir_cfg)?;
         r.finish()?;
@@ -259,7 +258,7 @@ impl XmssWarpProof {
             sigs_per_batch,
             b,
             batch_roots,
-            batch_circuits,
+            batched_circuit,
             warp_proof,
             whir_proof,
         })
@@ -315,15 +314,18 @@ pub fn prove_xmss_warp_with_opt(
         override_grind,
     );
 
-    // 1. Direct `leanXMSS` Batch Witness Generation (ZERO VM cycles!)
+    // 1. Direct `leanXMSS` Batch Witness Generation (parallel across all `M = 8` batches, ZERO VM cycles!)
     let t0 = Instant::now();
-    let mut witnesses_k = Vec::with_capacity(pub_in.m_batches);
-    for m in 0..pub_in.m_batches {
-        let trace = build_direct_xmss_batch(&pub_in.pks[m], &pub_in.msgs[m], &sigs[m])?;
-        let (wk, b_actual) = build_batch_witness_k(&trace);
-        debug_assert_eq!(b_actual, b);
-        witnesses_k.push(wk);
-    }
+    let witnesses_res: Result<Vec<Vec<K>>, &'static str> = (0..pub_in.m_batches)
+        .into_par_iter()
+        .map(|m| {
+            let trace = build_direct_xmss_batch(&pub_in.pks[m], &pub_in.msgs[m], &sigs[m])?;
+            let (wk, b_actual) = build_batch_witness_k(&trace);
+            debug_assert_eq!(b_actual, b);
+            Ok(wk)
+        })
+        .collect();
+    let witnesses_k = witnesses_res?;
     let witness_build = t0.elapsed();
 
     // 2. Commit all `M` batch polynomials `Q_m` via either Additive NTT (Binary-RS) OR Factor-641 Binary FRS!
@@ -352,42 +354,23 @@ pub fn prove_xmss_warp_with_opt(
     let leaf_commit = t1.elapsed();
 
     // Seed unified Fiat-Shamir Keccak-384 transcript with public inputs + ALL `M` batch Merkle roots!
-    let mut tr = Transcript::new(b"keccak-warp-v1/e2e-xmss/v1");
+    let mut tr = Transcript::new(b"keccak-warp-v1/e2e-xmss-batched/v1");
     pub_in.absorb_into(&mut tr);
     for root in &batch_roots {
         tr.absorb_digest(root);
     }
 
-    // 3. Depth-12 Standard 24-Round Keccak-f[1600] GKR + Direct XMSS Wiring + Ring-Switching
-    //    Run batches sequentially while each batch saturates all 32 Rayon threads internally
-    //    (8× smaller L3 working set & zero nested Rayon work-stealing stack growth!).
+    // 3. ONE Single Batched Depth-12 Standard 24-Round Keccak-f[1600] GKR + Direct XMSS Wiring!
     let t2 = Instant::now();
-    let tr_base = tr.clone();
-    let batch_results: Vec<(BatchCircuitProof, BatchWeightSpec)> = (0..pub_in.m_batches)
-        .map(|m| {
-            let mut tr_m = tr_base.clone();
-            tr_m.absorb_u64(m as u64);
-            prove_batch_circuit(
-                &committed[m].witness,
-                b,
-                &pub_in.pks[m],
-                &pub_in.msgs[m],
-                &mut tr_m,
-            )
-        })
-        .collect();
-    let mut batch_circuits = Vec::with_capacity(pub_in.m_batches);
-    let mut weight_specs: Vec<BatchWeightSpec> = Vec::with_capacity(pub_in.m_batches);
-    for (bc_proof, spec) in batch_results {
-        batch_circuits.push(bc_proof);
-        weight_specs.push(spec);
-    }
+    let w_refs: Vec<&[K]> = committed.iter().map(|c| c.witness.as_slice()).collect();
+    let (batched_circuit, batched_spec) =
+        prove_batched_circuits(&w_refs, b, &pub_in.pks, &pub_in.msgs, &mut tr);
     let keccak_gkr_and_wiring = t2.elapsed();
 
-    // 4. Binary-Field WARP M-to-1 Linear-Time Accumulation (ZERO NTTs!)
+    // 4. Binary-Field WARP M-to-1 Linear-Time Accumulation (AVX-512 `E256x4`, ZERO NTTs!)
     let t3 = Instant::now();
     let (warp_proof, acc_witness) =
-        warp_accumulate_prove_weighted(&warp_params, &committed, &weight_specs, &mut tr);
+        warp_accumulate_prove_batched(&warp_params, &committed, &batched_spec, &mut tr);
     let warp_accumulate = t3.elapsed();
 
     // 5. Terminal Multi-Level Affine-Combiner WHIR Opening Decider (directly from `acc_witness.tree`!)
@@ -402,7 +385,7 @@ pub fn prove_xmss_warp_with_opt(
         sigs_per_batch: pub_in.sigs_per_batch,
         b,
         batch_roots,
-        batch_circuits,
+        batched_circuit,
         warp_proof,
         whir_proof,
     };
@@ -482,36 +465,30 @@ pub fn verify_xmss_warp_with_opt(
     );
 
     // 1. Reconstruct unified Fiat-Shamir Keccak-384 transcript
-    let mut tr = Transcript::new(b"keccak-warp-v1/e2e-xmss/v1");
+    let mut tr = Transcript::new(b"keccak-warp-v1/e2e-xmss-batched/v1");
     pub_in.absorb_into(&mut tr);
     for root in &proof.batch_roots {
         tr.absorb_digest(root);
     }
 
-    // 2. Verify all `M` batch circuits (Depth-12 Keccak-f[1600] GKR + Direct XMSS Wiring + Ring-Switch)
-    let tr_base = tr.clone();
-    let mut weight_specs = Vec::with_capacity(pub_in.m_batches);
-    for m in 0..pub_in.m_batches {
-        let mut tr_m = tr_base.clone();
-        tr_m.absorb_u64(m as u64);
-        let spec = verify_batch_circuit(
-            &proof.batch_circuits[m],
-            b,
-            &pub_in.pks[m],
-            &pub_in.msgs[m],
-            &mut tr_m,
-        )
-        .map_err(VerifyError::Circuit)?;
-        weight_specs.push(spec);
-    }
+    // 2. Verify ONE single Batched Depth-12 Keccak-f[1600] GKR + Direct XMSS Wiring across all `M` batches!
+    let batched_spec = verify_batched_circuits(
+        &proof.batched_circuit,
+        b,
+        &pub_in.pks,
+        &pub_in.msgs,
+        &mut tr,
+    )
+    .map_err(VerifyError::Circuit)?;
 
     // 3. Verify Binary-Field WARP M-to-1 Linear-Time Accumulation
-    let acc_claim = warp_accumulate_verify_weighted(
+    let acc_claim = warp_accumulate_verify_batched_ex(
         &warp_params,
         &proof.batch_roots,
-        &weight_specs,
+        &batched_spec,
         &proof.warp_proof,
         &mut tr,
+        None,
     )
     .map_err(VerifyError::Warp)?;
 
@@ -547,7 +524,8 @@ pub struct XmssWarpWrappedProof {
     pub sigs_per_batch: usize,
     pub b: usize,
     pub batch_roots: Vec<Digest384>,
-    pub batch_circuits: Vec<BatchCircuitProof>,
+    /// ONE single Batched `(b + log2(M))`-height Depth-12 Keccak GKR + Direct XMSS Wiring proof (`~60 KiB`!).
+    pub batched_circuit: BatchCircuitProof,
     /// Outer `WARP-8` proof (serialized with `include_siblings = false`!).
     pub warp_proof: WarpProof,
     /// Outer `WHIR` proof (serialized with `include_siblings = false`!).
@@ -596,9 +574,7 @@ impl XmssWarpWrappedProof {
         for root in &self.batch_roots {
             w.write_digest(root);
         }
-        for bc in &self.batch_circuits {
-            bc.write(&mut w);
-        }
+        self.batched_circuit.write(&mut w);
         self.warp_proof.write_ex(&mut w, false);
         self.whir_proof.write_ex(&mut w, &whir_cfg, false);
         self.merkle_wrap.write(&mut w, self.security);
@@ -613,9 +589,7 @@ impl XmssWarpWrappedProof {
         let header = 8 + 2 + 12 + self.batch_roots.len() * 48;
 
         let mut bw_circ = ByteWriter::new();
-        for bc in &self.batch_circuits {
-            bc.write(&mut bw_circ);
-        }
+        self.batched_circuit.write(&mut bw_circ);
         let circuits = bw_circ.into_bytes().len();
 
         let mut bw_warp = ByteWriter::new();
@@ -650,9 +624,10 @@ impl XmssWarpWrappedProof {
         let m_batches = r.read_u32()? as usize;
         let sigs_per_batch = r.read_u32()? as usize;
         let b = r.read_u32()? as usize;
-        if m_batches == 0 || m_batches > 64 || b < 4 || b > 24 {
+        if !m_batches.is_power_of_two() || m_batches == 0 || m_batches > 64 || b < 4 || b > 24 {
             return Err(CodecError::InvalidLength);
         }
+        let m_log = m_batches.trailing_zeros() as usize;
         let mu = b + SLOTS_LOG;
         let (warp_params, whir_cfg) =
             derive_warp_and_whir_ex(m_batches, mu, security, l0_mode, 1, None);
@@ -661,10 +636,7 @@ impl XmssWarpWrappedProof {
         for _ in 0..m_batches {
             batch_roots.push(r.read_digest()?);
         }
-        let mut batch_circuits = Vec::with_capacity(m_batches);
-        for _ in 0..m_batches {
-            batch_circuits.push(BatchCircuitProof::read(&mut r, b)?);
-        }
+        let batched_circuit = BatchCircuitProof::read(&mut r, b + m_log)?;
         let warp_proof = WarpProof::read_ex(&mut r, &warp_params, false)?;
         let whir_proof = WhirProof::read_ex(&mut r, &whir_cfg, false)?;
         let merkle_wrap = MerkleWrapProof::read(&mut r, security)?;
@@ -677,7 +649,7 @@ impl XmssWarpWrappedProof {
             sigs_per_batch,
             b,
             batch_roots,
-            batch_circuits,
+            batched_circuit,
             warp_proof,
             whir_proof,
             merkle_wrap,
@@ -767,15 +739,18 @@ pub fn prove_xmss_warp_wrapped_with_opt(
         override_grind,
     );
 
-    // 1. Direct `leanXMSS` Batch Witness Generation
+    // 1. Direct `leanXMSS` Batch Witness Generation (parallel across all `M = 8` batches!)
     let t0 = Instant::now();
-    let mut witnesses_k = Vec::with_capacity(pub_in.m_batches);
-    for m in 0..pub_in.m_batches {
-        let trace = build_direct_xmss_batch(&pub_in.pks[m], &pub_in.msgs[m], &sigs[m])?;
-        let (wk, b_actual) = build_batch_witness_k(&trace);
-        debug_assert_eq!(b_actual, b);
-        witnesses_k.push(wk);
-    }
+    let witnesses_res: Result<Vec<Vec<K>>, &'static str> = (0..pub_in.m_batches)
+        .into_par_iter()
+        .map(|m| {
+            let trace = build_direct_xmss_batch(&pub_in.pks[m], &pub_in.msgs[m], &sigs[m])?;
+            let (wk, b_actual) = build_batch_witness_k(&trace);
+            debug_assert_eq!(b_actual, b);
+            Ok(wk)
+        })
+        .collect();
+    let witnesses_k = witnesses_res?;
     let witness_build = t0.elapsed();
 
     // 2. Commit all `M` batch polynomials `Q_m`
@@ -803,42 +778,24 @@ pub fn prove_xmss_warp_wrapped_with_opt(
     let batch_roots: Vec<Digest384> = committed.iter().map(|c| c.claim.root).collect();
     let leaf_commit = t1.elapsed();
 
-    // Seed unified Fiat-Shamir Keccak-384 transcript (domain-separated for wrapped mode!)
-    let mut tr = Transcript::new(b"keccak-warp-v1/e2e-xmss-wrapped/v1");
+    // Seed unified Fiat-Shamir Keccak-384 transcript (domain-separated for batched wrapped mode!)
+    let mut tr = Transcript::new(b"keccak-warp-v1/e2e-xmss-batched-wrapped/v1");
     pub_in.absorb_into(&mut tr);
     for root in &batch_roots {
         tr.absorb_digest(root);
     }
 
-    // 3. Depth-12 Standard 24-Round Keccak-f[1600] GKR + Direct XMSS Wiring + Ring-Switching
-    //    Run batches sequentially while each batch saturates all 32 Rayon threads internally!
+    // 3. ONE Single Batched Depth-12 Standard 24-Round Keccak-f[1600] GKR + Direct XMSS Wiring!
     let t2 = Instant::now();
-    let tr_base = tr.clone();
-    let batch_results: Vec<(BatchCircuitProof, BatchWeightSpec)> = (0..pub_in.m_batches)
-        .map(|m| {
-            let mut tr_m = tr_base.clone();
-            tr_m.absorb_u64(m as u64);
-            prove_batch_circuit(
-                &committed[m].witness,
-                b,
-                &pub_in.pks[m],
-                &pub_in.msgs[m],
-                &mut tr_m,
-            )
-        })
-        .collect();
-    let mut batch_circuits = Vec::with_capacity(pub_in.m_batches);
-    let mut weight_specs: Vec<BatchWeightSpec> = Vec::with_capacity(pub_in.m_batches);
-    for (bc_proof, spec) in batch_results {
-        batch_circuits.push(bc_proof);
-        weight_specs.push(spec);
-    }
+    let w_refs: Vec<&[K]> = committed.iter().map(|c| c.witness.as_slice()).collect();
+    let (batched_circuit, batched_spec) =
+        prove_batched_circuits(&w_refs, b, &pub_in.pks, &pub_in.msgs, &mut tr);
     let keccak_gkr_and_wiring = t2.elapsed();
 
     // 4. Outer Binary-Field WARP-8 Accumulation (+1 L0 query margin!)
     let t3 = Instant::now();
     let (mut warp_proof, acc_witness) =
-        warp_accumulate_prove_weighted(&warp_params, &committed, &weight_specs, &mut tr);
+        warp_accumulate_prove_batched(&warp_params, &committed, &batched_spec, &mut tr);
     let warp_accumulate = t3.elapsed();
 
     // 5. Outer Terminal WHIR Opening (+1 query margin at every level!)
@@ -885,7 +842,7 @@ pub fn prove_xmss_warp_wrapped_with_opt(
         sigs_per_batch: pub_in.sigs_per_batch,
         b,
         batch_roots,
-        batch_circuits,
+        batched_circuit,
         warp_proof,
         whir_proof,
         merkle_wrap: merkle_wrap_proof,
@@ -962,36 +919,29 @@ pub fn verify_xmss_warp_wrapped_with_opt(
         override_grind,
     );
 
-    let mut tr = Transcript::new(b"keccak-warp-v1/e2e-xmss-wrapped/v1");
+    let mut tr = Transcript::new(b"keccak-warp-v1/e2e-xmss-batched-wrapped/v1");
     pub_in.absorb_into(&mut tr);
     for root in &proof.batch_roots {
         tr.absorb_digest(root);
     }
 
-    // 1. Verify all `M` outer batch circuits (Depth-12 Keccak-f[1600] GKR + Direct XMSS Wiring)
-    let tr_base = tr.clone();
-    let mut weight_specs = Vec::with_capacity(pub_in.m_batches);
-    for m in 0..pub_in.m_batches {
-        let mut tr_m = tr_base.clone();
-        tr_m.absorb_u64(m as u64);
-        let spec = verify_batch_circuit(
-            &proof.batch_circuits[m],
-            b,
-            &pub_in.pks[m],
-            &pub_in.msgs[m],
-            &mut tr_m,
-        )
-        .map_err(VerifyError::Circuit)?;
-        weight_specs.push(spec);
-    }
+    // 1. Verify ONE single Batched Depth-12 Keccak-f[1600] GKR + Direct XMSS Wiring across all `M` batches!
+    let batched_spec = verify_batched_circuits(
+        &proof.batched_circuit,
+        b,
+        &pub_in.pks,
+        &pub_in.msgs,
+        &mut tr,
+    )
+    .map_err(VerifyError::Circuit)?;
 
     // 2. Verify outer WARP-8 algebraic checks + collect `M + 1` public Merkle leaf trees
     let mut collected_trees: Vec<PrunedMerklePublic> =
         Vec::with_capacity(pub_in.m_batches + 1 + whir_cfg.folds.len());
-    let acc_claim = warp_accumulate_verify_weighted_ex(
+    let acc_claim = warp_accumulate_verify_batched_ex(
         &warp_params,
         &proof.batch_roots,
-        &weight_specs,
+        &batched_spec,
         &proof.warp_proof,
         &mut tr,
         Some(&mut collected_trees),
@@ -1032,7 +982,6 @@ pub fn verify_xmss_warp_wrapped(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rayon::prelude::*;
     use crate::field::E256;
     use crate::xmss_direct::generate_valid_lean_xmss_sig;
 
@@ -1116,12 +1065,12 @@ mod tests {
                 "corrupted public key root MUST fail ({l0_mode:?})"
             );
 
-            // 3. Tamper GKR round poly -> MUST fail!
+            // 3. Tamper batched GKR round poly -> MUST fail!
             let mut bad_gkr = proof.clone();
-            bad_gkr.batch_circuits[2].gkr.layers[4].g_poly[7] += E256::ONE;
+            bad_gkr.batched_circuit.gkr.layers[4].g_poly[7] += E256::ONE;
             assert!(
                 verify_xmss_warp_with_opt(&pub_in, &bad_gkr.to_bytes(), Some(6)).is_err(),
-                "corrupted GKR round poly MUST fail ({l0_mode:?})"
+                "corrupted batched GKR round poly MUST fail ({l0_mode:?})"
             );
 
             // 4. Tamper WARP input leaf -> MUST fail!
@@ -1262,23 +1211,36 @@ mod tests {
                 "tampered wrap WHIR sibling MUST fail ({sec:?})"
             );
 
-            // (f) Tamper Winternitz chain output -> MUST fail!
-            let mut bad_sigs = sigs.clone();
-            bad_sigs[1][0].top.chain_vals[0][0] ^= 1;
-            let (_, bad_sig_bytes, _) =
-                prove_xmss_warp_wrapped_with_opt(&pub_in, &bad_sigs, &ntt, None, None, Some(6))
-                    .expect("bad sig proves");
-            assert!(
-                verify_xmss_warp_wrapped_with_opt(&pub_in, &bad_sig_bytes, Some(6)).is_err(),
-                "corrupted Winternitz chain output MUST fail ({sec:?})"
-            );
+            // (f) Tamper Winternitz chain output in batch 0, batch 3, AND batch 7 -> ALL MUST fail!
+            for bad_m in [0usize, 3, 7] {
+                let mut bad_sigs = sigs.clone();
+                bad_sigs[bad_m][0].top.chain_vals[0][0] ^= 1;
+                let (_, bad_sig_bytes, _) =
+                    prove_xmss_warp_wrapped_with_opt(&pub_in, &bad_sigs, &ntt, None, None, Some(6))
+                        .expect("bad sig proves");
+                assert!(
+                    verify_xmss_warp_wrapped_with_opt(&pub_in, &bad_sig_bytes, Some(6)).is_err(),
+                    "corrupted batch {bad_m} Winternitz chain output MUST fail ({sec:?})"
+                );
+            }
 
-            // (g) Tamper public key root -> MUST fail!
-            let mut bad_pub = pub_in.clone();
-            bad_pub.pks[6][1].root[0] ^= 0x40;
+            // (g) Tamper public key root in batch 0, batch 3, AND batch 7 -> ALL MUST fail!
+            for bad_m in [0usize, 3, 7] {
+                let mut bad_pub = pub_in.clone();
+                bad_pub.pks[bad_m][1].root[0] ^= 0x40;
+                assert!(
+                    verify_xmss_warp_wrapped_with_opt(&bad_pub, &proof_bytes, Some(6)).is_err(),
+                    "corrupted batch {bad_m} pk root MUST fail ({sec:?})"
+                );
+            }
+
+            // (h) Tamper outer batched GKR poly -> MUST fail!
+            let mut bad_outer_gkr = proof.clone();
+            bad_outer_gkr.batched_circuit.gkr.layers[2].g_poly[5] += E256::ONE;
             assert!(
-                verify_xmss_warp_wrapped_with_opt(&bad_pub, &proof_bytes, Some(6)).is_err(),
-                "corrupted pk root MUST fail ({sec:?})"
+                verify_xmss_warp_wrapped_with_opt(&pub_in, &bad_outer_gkr.to_bytes(), Some(6))
+                    .is_err(),
+                "tampered outer batched GKR poly MUST fail ({sec:?})"
             );
         }
     }

@@ -4,10 +4,12 @@
 use rayon::prelude::*;
 
 use crate::codec::{ByteReader, ByteWriter, CodecError};
-use crate::field::{E256, K, powers_e256};
+use crate::field::{E256, E256x4, K, k_slice_as_le_bytes, powers_e256};
 use crate::frs::{BinaryFrsPfa, FrsL0Spec};
-use crate::keccak384::{DIGEST_BYTES, Digest384, Transcript};
-use crate::keccak_gkr::BatchWeightSpec;
+use crate::keccak384::{
+    DIGEST_BYTES, Digest384, Transcript, add_keccak_count, hash_leaf_384_raw, hash_leaf_384_x8_raw,
+};
+use crate::keccak_gkr::{BatchWeightSpec, BatchedWeightSpec};
 use crate::merkle::{MerkleTree, PrunedMerklePublic, PrunedOpening};
 use crate::ntt::AdditiveNtt;
 
@@ -98,6 +100,18 @@ pub struct CommittedInput {
     pub codeword_cols: Vec<K>,
     pub leaf_bytes: Vec<u8>,
     pub tree: MerkleTree,
+}
+
+impl CommittedInput {
+    /// Zero-copy little-endian leaf byte slice (avoids 4–5.4 GiB duplicate `leaf_bytes` buffers!).
+    #[inline(always)]
+    pub fn leaf_bytes_slice(&self) -> &[u8] {
+        if self.leaf_bytes.is_empty() {
+            k_slice_as_le_bytes(&self.codeword_cols)
+        } else {
+            &self.leaf_bytes
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -233,6 +247,8 @@ impl WarpProof {
 }
 
 /// Commit to a `K`-witness polynomial without evaluating a point claim (for weighted-claim WARP!).
+/// Zero-copy (`leaf_bytes` views `codeword_cols` directly) + fused in-cache 8-way AVX-512 Keccak-384
+/// leaf hashing (eliminates 4 GiB duplicate allocation & 4 GiB cold DRAM re-read!).
 pub fn commit_witness_only(
     params: &WarpParams,
     ntt: &AdditiveNtt,
@@ -253,20 +269,45 @@ pub fn commit_witness_only(
         .collect();
 
     let mut codeword_cols = vec![K::ZERO; block_len * lanes];
-    let mut leaf_bytes = vec![0u8; block_len * leaf_stride];
-    codeword_cols
-        .par_chunks_mut(lanes)
-        .zip(leaf_bytes.par_chunks_mut(leaf_stride))
-        .enumerate()
-        .for_each(|(col, (cw_col, byte_col))| {
-            for lane in 0..lanes {
-                let val = encoded_rows[lane][col];
-                cw_col[lane] = val;
-                byte_col[lane * 8..(lane + 1) * 8].copy_from_slice(&val.to_le_bytes());
-            }
-        });
+    let mut leaf_digests = vec![[0u8; DIGEST_BYTES]; block_len];
+    let full_batches = block_len / 8;
+    if full_batches > 0 {
+        let total_perms: u64 = codeword_cols[..full_batches * 8 * lanes]
+            .par_chunks_mut(8 * lanes)
+            .zip(leaf_digests[..full_batches * 8].par_chunks_mut(8))
+            .enumerate()
+            .map(|(bid, (cw_grp, dig_grp))| {
+                let col_base = bid * 8;
+                for k in 0..8 {
+                    let col = col_base + k;
+                    let dst = &mut cw_grp[k * lanes..(k + 1) * lanes];
+                    for lane in 0..lanes {
+                        dst[lane] = encoded_rows[lane][col];
+                    }
+                }
+                let raw = k_slice_as_le_bytes(cw_grp);
+                let refs: [&[u8]; 8] =
+                    core::array::from_fn(|k| &raw[k * leaf_stride..(k + 1) * leaf_stride]);
+                let (digs, perms) = hash_leaf_384_x8_raw(&refs);
+                dig_grp.copy_from_slice(&digs);
+                perms
+            })
+            .sum();
+        add_keccak_count(total_perms);
+    }
+    let mut tail_perms = 0u64;
+    for col in (full_batches * 8)..block_len {
+        let dst = &mut codeword_cols[col * lanes..(col + 1) * lanes];
+        for lane in 0..lanes {
+            dst[lane] = encoded_rows[lane][col];
+        }
+        let (d, p) = hash_leaf_384_raw(k_slice_as_le_bytes(dst));
+        leaf_digests[col] = d;
+        tail_perms += p;
+    }
+    add_keccak_count(tail_perms);
 
-    let tree = MerkleTree::build(&leaf_bytes, leaf_stride);
+    let tree = MerkleTree::build_from_leaf_digests(&leaf_digests);
     let claim = InputClaim {
         root: tree.root(),
         point: Vec::new(),
@@ -276,15 +317,14 @@ pub fn commit_witness_only(
         claim,
         witness,
         codeword_cols,
-        leaf_bytes,
+        leaf_bytes: Vec::new(),
         tree,
     }
 }
 
 /// Commit to a `K`-witness polynomial via Factor-641 Binary Folded-RS (`BinaryFrsPfa`)!
-/// Packs `s` consecutive subgroup evaluations `{gamma^{b*s + r}}_{r=0..s}` across all `2^{k0}` lanes
-/// into each Merkle leaf (`leaf_elems = s * lanes`) and builds a padded Keccak-384 Merkle tree.
-/// Reads directly from each lane's CRT grid in parallel (ZERO single-threaded `unscramble_canonical` copy!).
+/// Zero-copy parallel CRT-grid scatter + fused in-cache 8-way AVX-512 Keccak-384 leaf hashing
+/// (eliminates 5.4 GiB duplicate `leaf_bytes` + 5.4 GiB cold DRAM re-read!).
 pub fn commit_witness_frs(
     params: &WarpParams,
     pfa: &BinaryFrsPfa,
@@ -307,15 +347,15 @@ pub fn commit_witness_frs(
         })
         .collect();
 
-    // 2. Parallel direct CRT-grid -> folded-block scatter (ZERO extra 336 MiB allocation, 32 threads!)
+    // 2. Parallel CRT-grid -> folded-block scatter FUSED with 8-way AVX-512 Keccak-384 leaf hashing!
     let mut codeword_cols = vec![K::ZERO; num_blocks * leaf_elems];
-    let mut leaf_bytes = vec![0u8; num_blocks * leaf_stride];
-    let blk_chunk = 2048usize;
-    codeword_cols
+    let mut leaf_digests = vec![[0u8; DIGEST_BYTES]; num_blocks];
+    let blk_chunk = 2048usize; // multiple of 8!
+    let total_perms: u64 = codeword_cols
         .par_chunks_mut(blk_chunk * leaf_elems)
-        .zip(leaf_bytes.par_chunks_mut(blk_chunk * leaf_stride))
+        .zip(leaf_digests.par_chunks_mut(blk_chunk))
         .enumerate()
-        .for_each(|(cid, (cw_chunk, byte_chunk))| {
+        .map(|(cid, (cw_chunk, dig_chunk))| {
             let blk_start = cid * blk_chunk;
             let n_blks = cw_chunk.len() / leaf_elems;
             let r_facs = pfa.factors.len();
@@ -330,16 +370,41 @@ pub fn commit_witness_frs(
                 rem[i] = j_init % pfa.factors[i];
                 pos += rem[i] * strides[i];
             }
-            for b_off in 0..n_blks {
+            let mut perms = 0u64;
+            let full8 = n_blks / 8;
+            for g in 0..full8 {
+                let g_base = g * 8;
+                for k in 0..8 {
+                    let b_off = g_base + k;
+                    let cw_blk = &mut cw_chunk[b_off * leaf_elems..(b_off + 1) * leaf_elems];
+                    for r in 0..s {
+                        for lane in 0..lanes {
+                            cw_blk[r * lanes + lane] = grids[lane][pos];
+                        }
+                        for i in 0..r_facs {
+                            rem[i] += 1;
+                            pos += strides[i];
+                            if rem[i] == pfa.factors[i] {
+                                rem[i] = 0;
+                                pos -= pfa.factors[i] * strides[i];
+                            }
+                        }
+                    }
+                }
+                let raw = k_slice_as_le_bytes(
+                    &cw_chunk[g_base * leaf_elems..(g_base + 8) * leaf_elems],
+                );
+                let refs: [&[u8]; 8] =
+                    core::array::from_fn(|k| &raw[k * leaf_stride..(k + 1) * leaf_stride]);
+                let (digs, p) = hash_leaf_384_x8_raw(&refs);
+                dig_chunk[g_base..g_base + 8].copy_from_slice(&digs);
+                perms += p;
+            }
+            for b_off in (full8 * 8)..n_blks {
                 let cw_blk = &mut cw_chunk[b_off * leaf_elems..(b_off + 1) * leaf_elems];
-                let byte_blk = &mut byte_chunk[b_off * leaf_stride..(b_off + 1) * leaf_stride];
                 for r in 0..s {
                     for lane in 0..lanes {
-                        let elem_idx = r * lanes + lane;
-                        let val = grids[lane][pos];
-                        cw_blk[elem_idx] = val;
-                        byte_blk[elem_idx * 8..(elem_idx + 1) * 8]
-                            .copy_from_slice(&val.to_le_bytes());
+                        cw_blk[r * lanes + lane] = grids[lane][pos];
                     }
                     for i in 0..r_facs {
                         rem[i] += 1;
@@ -350,10 +415,16 @@ pub fn commit_witness_frs(
                         }
                     }
                 }
+                let (d, p) = hash_leaf_384_raw(k_slice_as_le_bytes(cw_blk));
+                dig_chunk[b_off] = d;
+                perms += p;
             }
-        });
+            perms
+        })
+        .sum();
+    add_keccak_count(total_perms);
 
-    let tree = MerkleTree::build_padded(&leaf_bytes, leaf_stride, num_blocks);
+    let tree = MerkleTree::build_from_leaf_digests(&leaf_digests);
     let claim = InputClaim {
         root: tree.root(),
         point: Vec::new(),
@@ -363,15 +434,14 @@ pub fn commit_witness_frs(
         claim,
         witness,
         codeword_cols,
-        leaf_bytes,
+        leaf_bytes: Vec::new(),
         tree,
     }
 }
 
 /// Generalized Weighted-Claim Binary-Field WARP M-to-1 Prover (`ePrint 2025/753`):
-/// Accumulates `M` committed `K`-witnesses with general MLE-friendly weights (`BatchWeightSpec`s:
-/// Ring-Switched Keccak-f[1600] GKR + Direct XMSS Wiring + Public Roots) directly into ONE
-/// `AccumulatedWitness` (`root_acc`, `r_acc`, `v_acc`) with **ZERO NTTs/PFAs** and **ZERO extra sumchecks**!
+/// Accumulates `M` committed `K`-witnesses with general MLE-friendly weights (`BatchWeightSpec`s)
+/// directly into ONE `AccumulatedWitness` (`root_acc`, `r_acc`, `v_acc`) with **ZERO NTTs/PFAs**!
 pub fn warp_accumulate_prove_weighted(
     params: &WarpParams,
     inputs: &[CommittedInput],
@@ -381,10 +451,6 @@ pub fn warp_accumulate_prove_weighted(
     let m = params.m_instances;
     assert_eq!(inputs.len(), m);
     assert_eq!(specs.len(), m);
-    let n_elem = 1usize << params.mu;
-    let leaf_elems = params.leaf_elems();
-    let block_len = params.block_len();
-    let acc_stride = params.acc_leaf_bytes();
 
     tr.absorb_u64(m as u64);
     tr.absorb_u64(params.mu as u64);
@@ -395,50 +461,106 @@ pub fn warp_accumulate_prove_weighted(
 
     let alpha = tr.challenge_e256();
     let alpha_pows = powers_e256(alpha, m);
+    let w_tables: Vec<Vec<E256>> = specs.iter().map(|sp| sp.materialize_weight()).collect();
+    warp_accumulate_prove_from_weights(params, inputs, w_tables, &alpha_pows, tr)
+}
 
-    // Materialize `M` weight tables one batch at a time (keeps 256 KiB M4RI-8 LUT hot in L2!)
-    let mut w_tables: Vec<Vec<E256>> = specs.iter().map(|sp| sp.materialize_weight()).collect();
+/// Batched-GKR Binary-Field WARP M-to-1 Prover (Milestone 8!):
+/// Accumulates `M = 8` committed `K`-witnesses sharing ONE single `BatchedWeightSpec`
+/// (`sum_m <W_m, Q_m> == spec.target`) using shared `eq` tables + 4-way AVX-512 `E256x4::mul_k4`
+/// sumcheck & codeword fold + fused L2 8-way AVX-512 Keccak-384 Merkle leaf hashing!
+pub fn warp_accumulate_prove_batched(
+    params: &WarpParams,
+    inputs: &[CommittedInput],
+    spec: &BatchedWeightSpec,
+    tr: &mut Transcript,
+) -> (WarpProof, AccumulatedWitness) {
+    let m = params.m_instances;
+    assert_eq!(inputs.len(), m);
+    assert_eq!(spec.m_batches, m);
 
-    let pt2 = E256::from(K::X);
+    tr.absorb_u64(m as u64);
+    tr.absorb_u64(params.mu as u64);
+    for inp in inputs {
+        tr.absorb_digest(&inp.claim.root);
+    }
+    tr.absorb_e256(spec.target);
+
+    let sh = spec.build_shared_tables();
+    let w_tables: Vec<Vec<E256>> = (0..m)
+        .map(|j| spec.materialize_batch_weight(j, &sh))
+        .collect();
+    let ones = vec![E256::ONE; m];
+    warp_accumulate_prove_from_weights(params, inputs, w_tables, &ones, tr)
+}
+
+/// Shared AVX-512 `E256x4`-vectorized WARP M-to-1 accumulation core (with fused L2 Merkle leaf hashing
+/// and ZERO dead `2.7 GiB` `acc_cw_cols` buffer!).
+fn warp_accumulate_prove_from_weights(
+    params: &WarpParams,
+    inputs: &[CommittedInput],
+    mut w_tables: Vec<Vec<E256>>,
+    alpha_pows: &[E256],
+    tr: &mut Transcript,
+) -> (WarpProof, AccumulatedWitness) {
+    let m = params.m_instances;
+    let n_elem = 1usize << params.mu;
+    let leaf_elems = params.leaf_elems();
+    let block_len = params.block_len();
+    let acc_stride = params.acc_leaf_bytes();
+
     let mut sumcheck_rounds = Vec::with_capacity(params.mu);
     let mut r_acc = Vec::with_capacity(params.mu);
     let mut half = n_elem / 2;
 
-    // Round 0 directly on base-field `K` witnesses
-    let (eval_0_r0, eval_2_r0) = (0..m)
-        .into_par_iter()
-        .map(|j| {
-            let aj = alpha_pows[j];
-            let wt = &w_tables[j];
-            let f = &inputs[j].witness;
-            let (s0, s2) = if half >= 2048 {
-                let (w_lo, w_hi) = wt.split_at(half);
-                let (f_lo, f_hi) = f.split_at(half);
-                w_lo.par_iter()
-                    .zip(w_hi.par_iter())
-                    .zip(f_lo.par_iter().zip(f_hi.par_iter()))
-                    .fold(
-                        || (E256::ZERO, E256::ZERO),
-                        |(a0, a2), ((&e0, &e1), (&f0, &f1))| {
-                            let e2 = e0 + (e0 + e1) * pt2;
-                            let f2 = f0 + (f0 + f1) * K::X;
-                            (a0 + e0 * f0, a2 + e2 * f2)
-                        },
-                    )
-                    .reduce(|| (E256::ZERO, E256::ZERO), |x, y| (x.0 + y.0, x.1 + y.1))
-            } else {
-                let (mut a0, mut a2) = (E256::ZERO, E256::ZERO);
-                for i in 0..half {
-                    let (e0, e1) = (wt[i], wt[i + half]);
-                    let (f0, f1) = (f[i], f[i + half]);
-                    a0 += e0 * f0;
-                    a2 += (e0 + (e0 + e1) * pt2) * (f0 + (f0 + f1) * K::X);
-                }
-                (a0, a2)
-            };
-            (aj * s0, aj * s2)
-        })
-        .reduce(|| (E256::ZERO, E256::ZERO), |x, y| (x.0 + y.0, x.1 + y.1));
+    // Round 0 directly on base-field `K` witnesses via 4-way AVX-512 `E256x4::mul_k4`!
+    // Iterate `j` sequentially while each batch saturates all 32 threads (zero L3 cache thrashing!).
+    let (mut eval_0_r0, mut eval_2_r0) = (E256::ZERO, E256::ZERO);
+    for j in 0..m {
+        let aj = alpha_pows[j];
+        let wt = &w_tables[j];
+        let f = &inputs[j].witness;
+        let (w_lo, w_hi) = wt.split_at(half);
+        let (f_lo, f_hi) = f.split_at(half);
+        let (s0, s2) = if half >= 2048 {
+            w_lo.par_chunks(4096)
+                .zip(w_hi.par_chunks(4096))
+                .zip(f_lo.par_chunks(4096).zip(f_hi.par_chunks(4096)))
+                .map(|((wl, wh), (fl, fh))| {
+                    let mut a0 = E256x4::ZERO;
+                    let mut a2 = E256x4::ZERO;
+                    let mut i = 0;
+                    while i + 4 <= wl.len() {
+                        let e0 = E256x4::from_slice(&wl[i..]);
+                        let e1 = E256x4::from_slice(&wh[i..]);
+                        let e2 = e0.add(e0.add(e1).times_x());
+                        let f0 = [fl[i], fl[i + 1], fl[i + 2], fl[i + 3]];
+                        let f2 = [
+                            fl[i] + (fl[i] + fh[i]) * K::X,
+                            fl[i + 1] + (fl[i + 1] + fh[i + 1]) * K::X,
+                            fl[i + 2] + (fl[i + 2] + fh[i + 2]) * K::X,
+                            fl[i + 3] + (fl[i + 3] + fh[i + 3]) * K::X,
+                        ];
+                        a0 = a0.add(e0.mul_k4(f0));
+                        a2 = a2.add(e2.mul_k4(f2));
+                        i += 4;
+                    }
+                    (a0.hsum(), a2.hsum())
+                })
+                .reduce(|| (E256::ZERO, E256::ZERO), |x, y| (x.0 + y.0, x.1 + y.1))
+        } else {
+            let (mut a0, mut a2) = (E256::ZERO, E256::ZERO);
+            for i in 0..half {
+                let (e0, e1) = (w_lo[i], w_hi[i]);
+                let (f0, f1) = (f_lo[i], f_hi[i]);
+                a0 += e0 * f0;
+                a2 += (e0 + (e0 + e1).times_x()) * (f0 + (f0 + f1) * K::X);
+            }
+            (a0, a2)
+        };
+        eval_0_r0 += aj * s0;
+        eval_2_r0 += aj * s2;
+    }
 
     let msg0 = SumcheckRoundMsg {
         eval_0: eval_0_r0,
@@ -450,74 +572,107 @@ pub fn warp_accumulate_prove_weighted(
     let chal0 = tr.challenge_e256();
     r_acc.push(chal0);
 
-    // Fold Round 0 in-place on `w_tables` (halving peak RAM immediately!) and create half-size `f_tables`
+    // Fold Round 0 STRICTLY IN-PLACE on `w_tables` (ZERO 2.15 GiB allocation/munmap!)
+    let chal0_4 = E256x4::splat(chal0);
     for wt in &mut w_tables {
-        let folded: Vec<E256> = if half >= 4096 {
-            let (lo, hi) = wt.split_at(half);
-            lo.par_iter()
-                .zip(hi.par_iter())
-                .map(|(&e0, &e1)| e0 + (e0 + e1) * chal0)
-                .collect()
+        if half >= 4096 {
+            let (lo, hi) = wt.split_at_mut(half);
+            lo.par_chunks_mut(4096)
+                .zip(hi.par_chunks(4096))
+                .for_each(|(l, h)| {
+                    let mut i = 0;
+                    while i + 4 <= l.len() {
+                        let e0 = E256x4::from_slice(&l[i..]);
+                        let e1 = E256x4::from_slice(&h[i..]);
+                        e0.mul_acc(e0.add(e1), chal0_4).write_slice(&mut l[i..]);
+                        i += 4;
+                    }
+                });
         } else {
-            (0..half).map(|i| wt[i] + (wt[i] + wt[i + half]) * chal0).collect()
-        };
-        *wt = folded;
+            for i in 0..half {
+                wt[i] = wt[i] + (wt[i] + wt[i + half]) * chal0;
+            }
+        }
+        wt.truncate(half);
     }
     let mut f_tables: Vec<Vec<E256>> = (0..m)
-        .into_par_iter()
         .map(|j| {
             let f = &inputs[j].witness;
             let (f_lo, f_hi) = f.split_at(half);
+            let mut out = vec![E256::ZERO; half];
             if half >= 4096 {
-                f_lo.par_iter()
-                    .zip(f_hi.par_iter())
-                    .map(|(&f0, &f1)| E256::from(f0) + chal0 * (f0 + f1))
-                    .collect()
+                out.par_chunks_mut(4096)
+                    .zip(f_lo.par_chunks(4096).zip(f_hi.par_chunks(4096)))
+                    .for_each(|(dst, (fl, fh))| {
+                        let mut i = 0;
+                        while i + 4 <= dst.len() {
+                            let df = [
+                                fl[i] + fh[i],
+                                fl[i + 1] + fh[i + 1],
+                                fl[i + 2] + fh[i + 2],
+                                fl[i + 3] + fh[i + 3],
+                            ];
+                            let prod = chal0_4.mul_k4(df).to_array();
+                            for k in 0..4 {
+                                dst[i + k] = E256::from(fl[i + k]) + prod[k];
+                            }
+                            i += 4;
+                        }
+                    });
             } else {
-                (0..half)
-                    .map(|i| E256::from(f_lo[i]) + chal0 * (f_lo[i] + f_hi[i]))
-                    .collect()
+                for i in 0..half {
+                    out[i] = E256::from(f_lo[i]) + chal0 * (f_lo[i] + f_hi[i]);
+                }
             }
+            out
         })
         .collect();
     half /= 2;
 
-    // Rounds 1..mu
+    // Rounds 1..mu via 4-way AVX-512 `E256x4` + STRICTLY IN-PLACE folding (ZERO heap allocs!)
     for _ in 1..params.mu {
-        let (eval_0, eval_2) = (0..m)
-            .into_par_iter()
-            .map(|j| {
-                let aj = alpha_pows[j];
-                let wt = &w_tables[j];
-                let f = &f_tables[j];
-                let (s0, s2) = if half >= 2048 {
-                    let (w_lo, w_hi) = wt.split_at(half);
-                    let (f_lo, f_hi) = f.split_at(half);
-                    w_lo.par_iter()
-                        .zip(w_hi.par_iter())
-                        .zip(f_lo.par_iter().zip(f_hi.par_iter()))
-                        .fold(
-                            || (E256::ZERO, E256::ZERO),
-                            |(a0, a2), ((&e0, &e1), (&f0, &f1))| {
-                                let e2 = e0 + (e0 + e1) * pt2;
-                                let f2 = f0 + (f0 + f1) * pt2;
-                                (a0 + e0 * f0, a2 + e2 * f2)
-                            },
-                        )
-                        .reduce(|| (E256::ZERO, E256::ZERO), |x, y| (x.0 + y.0, x.1 + y.1))
-                } else {
-                    let (mut a0, mut a2) = (E256::ZERO, E256::ZERO);
-                    for i in 0..half {
-                        let (e0, e1) = (wt[i], wt[i + half]);
-                        let (f0, f1) = (f[i], f[i + half]);
-                        a0 += e0 * f0;
-                        a2 += (e0 + (e0 + e1) * pt2) * (f0 + (f0 + f1) * pt2);
-                    }
-                    (a0, a2)
-                };
-                (aj * s0, aj * s2)
-            })
-            .reduce(|| (E256::ZERO, E256::ZERO), |x, y| (x.0 + y.0, x.1 + y.1));
+        let (mut eval_0, mut eval_2) = (E256::ZERO, E256::ZERO);
+        for j in 0..m {
+            let aj = alpha_pows[j];
+            let wt = &w_tables[j];
+            let f = &f_tables[j];
+            let (w_lo, w_hi) = wt.split_at(half);
+            let (f_lo, f_hi) = f.split_at(half);
+            let (s0, s2) = if half >= 2048 {
+                w_lo.par_chunks(4096)
+                    .zip(w_hi.par_chunks(4096))
+                    .zip(f_lo.par_chunks(4096).zip(f_hi.par_chunks(4096)))
+                    .map(|((wl, wh), (fl, fh))| {
+                        let mut a0 = E256x4::ZERO;
+                        let mut a2 = E256x4::ZERO;
+                        let mut i = 0;
+                        while i + 4 <= wl.len() {
+                            let e0 = E256x4::from_slice(&wl[i..]);
+                            let e1 = E256x4::from_slice(&wh[i..]);
+                            let f0 = E256x4::from_slice(&fl[i..]);
+                            let f1 = E256x4::from_slice(&fh[i..]);
+                            let e2 = e0.add(e0.add(e1).times_x());
+                            let f2 = f0.add(f0.add(f1).times_x());
+                            a0 = a0.mul_acc(e0, f0);
+                            a2 = a2.mul_acc(e2, f2);
+                            i += 4;
+                        }
+                        (a0.hsum(), a2.hsum())
+                    })
+                    .reduce(|| (E256::ZERO, E256::ZERO), |x, y| (x.0 + y.0, x.1 + y.1))
+            } else {
+                let (mut a0, mut a2) = (E256::ZERO, E256::ZERO);
+                for i in 0..half {
+                    let (e0, e1) = (w_lo[i], w_hi[i]);
+                    let (f0, f1) = (f_lo[i], f_hi[i]);
+                    a0 += e0 * f0;
+                    a2 += (e0 + (e0 + e1).times_x()) * (f0 + (f0 + f1).times_x());
+                }
+                (a0, a2)
+            };
+            eval_0 += aj * s0;
+            eval_2 += aj * s2;
+        }
 
         let msg = SumcheckRoundMsg { eval_0, eval_2 };
         tr.absorb_e256(msg.eval_0);
@@ -526,82 +681,180 @@ pub fn warp_accumulate_prove_weighted(
 
         let chal = tr.challenge_e256();
         r_acc.push(chal);
+        let chal4 = E256x4::splat(chal);
 
-        w_tables = w_tables
-            .into_par_iter()
-            .map(|wt| {
-                let (lo, hi) = wt.split_at(half);
-                if half >= 4096 {
-                    lo.par_iter()
-                        .zip(hi.par_iter())
-                        .map(|(&e0, &e1)| e0 + (e0 + e1) * chal)
-                        .collect()
-                } else {
-                    (0..half).map(|i| lo[i] + (lo[i] + hi[i]) * chal).collect()
+        for wt in &mut w_tables {
+            if half >= 4096 {
+                let (lo, hi) = wt.split_at_mut(half);
+                lo.par_chunks_mut(4096)
+                    .zip(hi.par_chunks(4096))
+                    .for_each(|(l, h)| {
+                        let mut i = 0;
+                        while i + 4 <= l.len() {
+                            let e0 = E256x4::from_slice(&l[i..]);
+                            let e1 = E256x4::from_slice(&h[i..]);
+                            e0.mul_acc(e0.add(e1), chal4).write_slice(&mut l[i..]);
+                            i += 4;
+                        }
+                    });
+            } else {
+                for i in 0..half {
+                    wt[i] = wt[i] + (wt[i] + wt[i + half]) * chal;
                 }
-            })
-            .collect();
-        f_tables = f_tables
-            .into_par_iter()
-            .map(|f| {
-                let (lo, hi) = f.split_at(half);
-                if half >= 4096 {
-                    lo.par_iter()
-                        .zip(hi.par_iter())
-                        .map(|(&f0, &f1)| f0 + (f0 + f1) * chal)
-                        .collect()
-                } else {
-                    (0..half).map(|i| lo[i] + (lo[i] + hi[i]) * chal).collect()
+            }
+            wt.truncate(half);
+        }
+        for f in &mut f_tables {
+            if half >= 4096 {
+                let (lo, hi) = f.split_at_mut(half);
+                lo.par_chunks_mut(4096)
+                    .zip(hi.par_chunks(4096))
+                    .for_each(|(l, h)| {
+                        let mut i = 0;
+                        while i + 4 <= l.len() {
+                            let f0 = E256x4::from_slice(&l[i..]);
+                            let f1 = E256x4::from_slice(&h[i..]);
+                            f0.mul_acc(f0.add(f1), chal4).write_slice(&mut l[i..]);
+                            i += 4;
+                        }
+                    });
+            } else {
+                for i in 0..half {
+                    f[i] = f[i] + (f[i] + f[i + half]) * chal;
                 }
-            })
-            .collect();
+            }
+            f.truncate(half);
+        }
         half /= 2;
     }
 
     let folded_evals: Vec<E256> = f_tables.iter().map(|t| t[0]).collect();
+    // Drop `w_tables` + `f_tables` immediately to reclaim 6.44 GiB BEFORE allocating `acc_witness`/`acc_leaf_bytes`!
+    drop(w_tables);
+    drop(f_tables);
     for &u in &folded_evals {
         tr.absorb_e256(u);
     }
 
-    // Linear witness & codeword folding (**ZERO NTTs!**)
+    // Linear witness & codeword folding (**ZERO NTTs!**) via 4-way AVX-512 `E256x4::mul_k4`!
     let beta = tr.challenge_e256();
     let beta_pows = powers_e256(beta, m);
+    let beta4: Vec<E256x4> = beta_pows.iter().map(|&b| E256x4::splat(b)).collect();
 
     let v_acc = folded_evals
         .iter()
         .zip(&beta_pows)
         .fold(E256::ZERO, |acc, (&u, &b)| acc + b * u);
 
-    let acc_witness: Vec<E256> = (0..n_elem)
-        .into_par_iter()
-        .map(|i| {
-            let mut acc = E256::ZERO;
-            for j in 0..m {
-                acc += beta_pows[j] * inputs[j].witness[i];
-            }
-            acc
-        })
-        .collect();
-
-    let mut acc_cw_cols = vec![E256::ZERO; block_len * leaf_elems];
-    let mut acc_leaf_bytes = vec![0u8; block_len * acc_stride];
-    acc_cw_cols
-        .par_chunks_mut(leaf_elems)
-        .zip(acc_leaf_bytes.par_chunks_mut(acc_stride))
+    let mut acc_witness = vec![E256::ZERO; n_elem];
+    acc_witness
+        .par_chunks_mut(4096)
         .enumerate()
-        .for_each(|(col, (cw_col, byte_col))| {
-            let base = col * leaf_elems;
-            for lane in 0..leaf_elems {
+        .for_each(|(cid, dst)| {
+            let base = cid * 4096;
+            let len = dst.len();
+            let mut i = 0;
+            while i + 4 <= len {
+                let idx = base + i;
+                let mut acc = E256x4::ZERO;
+                for j in 0..m {
+                    let wj = &inputs[j].witness;
+                    acc = acc.add(beta4[j].mul_k4([
+                        wj[idx],
+                        wj[idx + 1],
+                        wj[idx + 2],
+                        wj[idx + 3],
+                    ]));
+                }
+                acc.write_slice(&mut dst[i..]);
+                i += 4;
+            }
+            while i < len {
+                let idx = base + i;
                 let mut acc = E256::ZERO;
                 for j in 0..m {
-                    acc += beta_pows[j] * inputs[j].codeword_cols[base + lane];
+                    acc += beta_pows[j] * inputs[j].witness[idx];
                 }
-                cw_col[lane] = acc;
-                byte_col[lane * 32..(lane + 1) * 32].copy_from_slice(&acc.to_le_bytes());
+                dst[i] = acc;
+                i += 1;
             }
         });
 
-    let acc_tree = MerkleTree::build_padded(&acc_leaf_bytes, acc_stride, block_len);
+    // Fused codeword fold + 8-way AVX-512 Keccak-384 leaf hashing directly in L1/L2 cache!
+    // Eliminates dead 2.7 GiB `acc_cw_cols` AND 2.7 GiB cold DRAM re-read for Merkle hashing!
+    let mut acc_leaf_bytes = vec![0u8; block_len * acc_stride];
+    let mut acc_leaf_digests = vec![[0u8; DIGEST_BYTES]; block_len];
+    let full_batches = block_len / 8;
+    let cw_refs: Vec<&[K]> = inputs.iter().map(|inp| inp.codeword_cols.as_slice()).collect();
+    if full_batches > 0 {
+        let total_perms: u64 = acc_leaf_bytes[..full_batches * 8 * acc_stride]
+            .par_chunks_mut(8 * acc_stride)
+            .zip(acc_leaf_digests[..full_batches * 8].par_chunks_mut(8))
+            .enumerate()
+            .map(|(bid, (byte_grp, dig_grp))| {
+                let col_base = bid * 8;
+                for k in 0..8 {
+                    let col = col_base + k;
+                    let base = col * leaf_elems;
+                    let dst_b = &mut byte_grp[k * acc_stride..(k + 1) * acc_stride];
+                    let mut lane = 0;
+                    while lane + 4 <= leaf_elems {
+                        let off = base + lane;
+                        let mut acc = E256x4::ZERO;
+                        for j in 0..m {
+                            let cwj = cw_refs[j];
+                            acc = acc.add(beta4[j].mul_k4([
+                                cwj[off],
+                                cwj[off + 1],
+                                cwj[off + 2],
+                                cwj[off + 3],
+                            ]));
+                        }
+                        let vals = acc.to_array();
+                        for r in 0..4 {
+                            dst_b[(lane + r) * 32..(lane + r + 1) * 32]
+                                .copy_from_slice(&vals[r].to_le_bytes());
+                        }
+                        lane += 4;
+                    }
+                    while lane < leaf_elems {
+                        let off = base + lane;
+                        let mut acc = E256::ZERO;
+                        for j in 0..m {
+                            acc += beta_pows[j] * cw_refs[j][off];
+                        }
+                        dst_b[lane * 32..(lane + 1) * 32].copy_from_slice(&acc.to_le_bytes());
+                        lane += 1;
+                    }
+                }
+                let refs: [&[u8]; 8] = core::array::from_fn(|k| {
+                    &byte_grp[k * acc_stride..(k + 1) * acc_stride]
+                });
+                let (digs, perms) = hash_leaf_384_x8_raw(&refs);
+                dig_grp.copy_from_slice(&digs);
+                perms
+            })
+            .sum();
+        add_keccak_count(total_perms);
+    }
+    let mut tail_perms = 0u64;
+    for col in (full_batches * 8)..block_len {
+        let base = col * leaf_elems;
+        let dst_b = &mut acc_leaf_bytes[col * acc_stride..(col + 1) * acc_stride];
+        for lane in 0..leaf_elems {
+            let mut acc = E256::ZERO;
+            for j in 0..m {
+                acc += beta_pows[j] * cw_refs[j][base + lane];
+            }
+            dst_b[lane * 32..(lane + 1) * 32].copy_from_slice(&acc.to_le_bytes());
+        }
+        let (d, p) = hash_leaf_384_raw(dst_b);
+        acc_leaf_digests[col] = d;
+        tail_perms += p;
+    }
+    add_keccak_count(tail_perms);
+
+    let acc_tree = MerkleTree::build_from_leaf_digests(&acc_leaf_digests);
     let acc_claim = AccumulatedClaim {
         root: acc_tree.root(),
         point: r_acc,
@@ -617,7 +870,7 @@ pub fn warp_accumulate_prove_weighted(
         .par_iter()
         .map(|inp| {
             inp.tree
-                .open_pruned(&inp.leaf_bytes, params.input_leaf_bytes(), &query_indices)
+                .open_pruned(inp.leaf_bytes_slice(), params.input_leaf_bytes(), &query_indices)
         })
         .collect();
     let acc_opening = acc_tree.open_pruned(&acc_leaf_bytes, acc_stride, &query_indices);
@@ -633,11 +886,169 @@ pub fn warp_accumulate_prove_weighted(
     let acc_bundle = AccumulatedWitness {
         claim: acc_claim,
         witness: acc_witness,
-        codeword_cols: acc_cw_cols,
+        codeword_cols: Vec::new(),
         leaf_bytes: acc_leaf_bytes,
         tree: acc_tree,
     };
     (proof, acc_bundle)
+}
+
+/// Standalone verifier for Batched-GKR WARP M-to-1 accumulation (supports Merkle-Only "WARP-then-Wrap"!).
+pub fn warp_accumulate_verify_batched_ex(
+    params: &WarpParams,
+    input_roots: &[Digest384],
+    spec: &BatchedWeightSpec,
+    proof: &WarpProof,
+    tr: &mut Transcript,
+    mut collect_merkle: Option<&mut Vec<PrunedMerklePublic>>,
+) -> Result<AccumulatedClaim, &'static str> {
+    let m = params.m_instances;
+    if input_roots.len() != m
+        || spec.m_batches != m
+        || proof.folded_evals.len() != m
+        || proof.input_openings.len() != m
+        || proof.sumcheck_rounds.len() != params.mu
+    {
+        return Err("WARP batched shape mismatch");
+    }
+
+    let leaf_elems = params.leaf_elems();
+    let block_len = params.block_len();
+
+    tr.absorb_u64(m as u64);
+    tr.absorb_u64(params.mu as u64);
+    for root in input_roots {
+        tr.absorb_digest(root);
+    }
+    tr.absorb_e256(spec.target);
+
+    let mut running_claim = spec.target;
+    let pt2 = E256::from(K::X);
+    let denom_inv = (pt2.square() + pt2).inv();
+    let mut r_acc = Vec::with_capacity(params.mu);
+
+    for msg in &proof.sumcheck_rounds {
+        let g0 = msg.eval_0;
+        let g1 = running_claim + g0;
+        let g2 = msg.eval_2;
+        tr.absorb_e256(g0);
+        tr.absorb_e256(g2);
+        let chal = tr.challenge_e256();
+        r_acc.push(chal);
+
+        let c2 = (g2 + g0 + (g0 + g1) * pt2) * denom_inv;
+        let c1 = g0 + g1 + c2;
+        running_claim = g0 + c1 * chal + c2 * chal.square();
+    }
+
+    if !proof.acc_claim.point.is_empty() && proof.acc_claim.point != r_acc {
+        return Err("WARP accumulated point mismatch");
+    }
+
+    let w_evals = spec.eval_all_at(&r_acc);
+    let expected_terminal = w_evals
+        .iter()
+        .zip(&proof.folded_evals)
+        .fold(E256::ZERO, |acc, (&wm, &u)| acc + wm * u);
+    if expected_terminal != running_claim {
+        return Err("WARP batched sumcheck terminal mismatch");
+    }
+
+    for &u in &proof.folded_evals {
+        tr.absorb_e256(u);
+    }
+
+    let beta = tr.challenge_e256();
+    let beta_pows = powers_e256(beta, m);
+    let expected_v_acc = proof
+        .folded_evals
+        .iter()
+        .zip(&beta_pows)
+        .fold(E256::ZERO, |acc, (&u, &b)| acc + b * u);
+    if expected_v_acc != proof.acc_claim.value {
+        return Err("WARP accumulated value mismatch");
+    }
+
+    tr.absorb_digest(&proof.acc_claim.root);
+    tr.absorb_e256(proof.acc_claim.value);
+    if !tr.verify_grind(params.query_grind_bits, proof.query_grind_nonce) {
+        return Err("WARP invalid grinding nonce");
+    }
+    let query_indices = tr.challenge_indices_mod(block_len, params.num_queries);
+
+    if let Some(out_trees) = collect_merkle.as_deref_mut() {
+        for (root, opening) in input_roots.iter().zip(&proof.input_openings) {
+            let Some(pub_tree) = MerkleTree::collect_pruned_public_padded(
+                root,
+                block_len,
+                &query_indices,
+                params.input_leaf_bytes(),
+                opening,
+            ) else {
+                return Err("WARP invalid input leaf opening");
+            };
+            out_trees.push(pub_tree);
+        }
+        let Some(acc_pub_tree) = MerkleTree::collect_pruned_public_padded(
+            &proof.acc_claim.root,
+            block_len,
+            &query_indices,
+            params.acc_leaf_bytes(),
+            &proof.acc_opening,
+        ) else {
+            return Err("WARP invalid accumulated leaf opening");
+        };
+        out_trees.push(acc_pub_tree);
+    } else {
+        for (root, opening) in input_roots.iter().zip(&proof.input_openings) {
+            if !MerkleTree::verify_pruned_padded(
+                root,
+                block_len,
+                &query_indices,
+                params.input_leaf_bytes(),
+                opening,
+            ) {
+                return Err("WARP invalid input Merkle opening");
+            }
+        }
+        if !MerkleTree::verify_pruned_padded(
+            &proof.acc_claim.root,
+            block_len,
+            &query_indices,
+            params.acc_leaf_bytes(),
+            &proof.acc_opening,
+        ) {
+            return Err("WARP invalid accumulated Merkle opening");
+        }
+    }
+
+    let num_unique = proof.acc_opening.leaves.len();
+    for q_idx in 0..num_unique {
+        let (acc_col_id, acc_bytes) = &proof.acc_opening.leaves[q_idx];
+        for lane in 0..leaf_elems {
+            let mut expected = E256::ZERO;
+            for j in 0..m {
+                let (in_col_id, in_bytes) = &proof.input_openings[j].leaves[q_idx];
+                if in_col_id != acc_col_id {
+                    return Err("WARP opened column index mismatch");
+                }
+                let k_val =
+                    K::from_le_bytes(in_bytes[lane * 8..(lane + 1) * 8].try_into().unwrap());
+                expected += beta_pows[j] * k_val;
+            }
+            let got =
+                E256::from_le_bytes(acc_bytes[lane * 32..(lane + 1) * 32].try_into().unwrap());
+            if got != expected {
+                return Err("WARP linear codeword consistency failed");
+            }
+        }
+    }
+
+    Ok(AccumulatedClaim {
+        root: proof.acc_claim.root,
+        point: r_acc,
+        value: proof.acc_claim.value,
+    })
 }
 
 /// Standalone verifier for generalized weighted-claim WARP M-to-1 accumulation!
@@ -1131,6 +1542,8 @@ pub fn warp_accumulate_prove(
     }
 
     let folded_evals: Vec<E256> = f_tables.iter().map(|t| t[0]).collect();
+    drop(eq_tables);
+    drop(f_tables);
     for &u in &folded_evals {
         tr.absorb_e256(u);
     }
