@@ -1,0 +1,6 @@
+name = "warp-lean"
+version = "0.1.0"
+defaultTargets = ["WarpLean"]
+
+[[lean_lib]]
+name = "WarpLean"

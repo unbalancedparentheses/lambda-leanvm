@@ -1,0 +1,56 @@
+import WarpLean
+
+/-!
+# Kernel Axiom Audit for `WarpLean`
+
+Prints the exact axiom dependencies of every core theorem across all four modules.
+Expected axioms: at most Lean 4's three standard logical axioms
+  `{propext, Classical.choice, Quot.sound}`
+and ZERO `sorryAx`, ZERO custom axioms, ZERO `Lean.ofReduceBool`.
+-/
+
+-- 1. LinearCode
+#print axioms WarpLean.linear_combination_mem
+#print axioms WarpLean.unique_erasure_recovery
+#print axioms WarpLean.unique_decoding_radius
+#print axioms WarpLean.hamming_triangle_ineq
+#print axioms WarpLean.disagreement_lower_bound
+#print axioms WarpLean.not_mem_of_high_agreement
+#print axioms WarpLean.disagreement_lower_bound_subset
+
+-- 2. SpotCheck
+#print axioms WarpLean.passingCount_eq_pow
+#print axioms WarpLean.totalTuples_eq_pow
+#print axioms WarpLean.spot_check_soundness_count
+#print axioms WarpLean.spot_check_soundness_of_disagreement
+#print axioms WarpLean.spot_check_contrapositive
+#print axioms WarpLean.spot_check_rbr_bound
+
+-- 3. StraightlineExtractor
+#print axioms WarpLean.bad_set_decomposition
+#print axioms WarpLean.unique_decoded_codeword
+#print axioms WarpLean.straightline_erasure_unique
+#print axioms WarpLean.warp_erasure_extraction_sound
+#print axioms WarpLean.warp_codeword_children_exact
+#print axioms WarpLean.warp_erasure_children_recovery
+#print axioms WarpLean.warp_soundness_dichotomy
+#print axioms WarpLean.warp_soundness_rbr_dichotomy
+#print axioms WarpLean.warp_linear_claim_consistency
+
+-- 4. KeccakWarpParams
+#print axioms WarpLean.KeccakWarpParams.L0_code_geometry
+#print axioms WarpLean.KeccakWarpParams.spot_check_100b_exact_half
+#print axioms WarpLean.KeccakWarpParams.spot_check_100b_johnson_slack
+#print axioms WarpLean.KeccakWarpParams.spot_check_100b_slack_tight
+#print axioms WarpLean.KeccakWarpParams.spot_check_100b_L0_slack
+#print axioms WarpLean.KeccakWarpParams.spot_check_128b_exact_half
+#print axioms WarpLean.KeccakWarpParams.spot_check_128b_johnson_slack
+#print axioms WarpLean.KeccakWarpParams.spot_check_128b_L0_slack
+#print axioms WarpLean.KeccakWarpParams.keccak_warp_v1_100b_soundness
+#print axioms WarpLean.KeccakWarpParams.keccak_warp_v1_128b_soundness
+#print axioms WarpLean.KeccakWarpParams.keccak384_bht_bounds
+#print axioms WarpLean.KeccakWarpParams.keccak384_single_perm_merkle
+#print axioms WarpLean.KeccakWarpParams.gf256_sumcheck_rbr_100b
+#print axioms WarpLean.KeccakWarpParams.gf256_batching_rbr_100b
+#print axioms WarpLean.KeccakWarpParams.gf256_rbr_128b_with_grind
+#print axioms WarpLean.KeccakWarpParams.frs_factor641_bounds
