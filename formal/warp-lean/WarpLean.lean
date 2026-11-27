@@ -2,3 +2,5 @@ import WarpLean.LinearCode
 import WarpLean.SpotCheck
 import WarpLean.StraightlineExtractor
 import WarpLean.KeccakWarpParams
+import WarpLean.SumcheckSoundness
+import WarpLean.DepthInduction

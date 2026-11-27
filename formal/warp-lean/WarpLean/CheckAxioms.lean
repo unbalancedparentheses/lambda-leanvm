@@ -3,7 +3,7 @@ import WarpLean
 /-!
 # Kernel Axiom Audit for `WarpLean`
 
-Prints the exact axiom dependencies of every core theorem across all four modules.
+Prints the exact axiom dependencies of every core theorem across all six modules.
 Expected axioms: at most Lean 4's three standard logical axioms
   `{propext, Classical.choice, Quot.sound}`
 and ZERO `sorryAx`, ZERO custom axioms, ZERO `Lean.ofReduceBool`.
@@ -54,3 +54,33 @@ and ZERO `sorryAx`, ZERO custom axioms, ZERO `Lean.ofReduceBool`.
 #print axioms WarpLean.KeccakWarpParams.gf256_batching_rbr_100b
 #print axioms WarpLean.KeccakWarpParams.gf256_rbr_128b_with_grind
 #print axioms WarpLean.KeccakWarpParams.frs_factor641_bounds
+
+-- 5. SumcheckSoundness (Milestone 2)
+#print axioms WarpLean.evalPoly_divLinear
+#print axioms WarpLean.allZero_of_divLinear_allZero
+#print axioms WarpLean.poly_root_count_le
+#print axioms WarpLean.poly_agree_count_le
+#print axioms WarpLean.totalChallenges_eq_pow
+#print axioms WarpLean.sumcheck_completeness
+#print axioms WarpLean.sumcheck_rbr_round_count
+#print axioms WarpLean.sumcheck_union_bound
+#print axioms WarpLean.sumcheck_union_bound_mul
+
+-- 6. DepthInduction (Milestone 2)
+#print axioms WarpLean.treeNodes_formula
+#print axioms WarpLean.treeNodes_eq_div
+#print axioms WarpLean.warp_tree_erasure_induction
+#print axioms WarpLean.warp_tree_linear_claim_consistency
+#print axioms WarpLean.warp_tree_spot_dichotomy
+#print axioms WarpLean.warp_tree_rbr_soundness
+#print axioms WarpLean.warp_tree_clears_target
+#print axioms WarpLean.KeccakWarpTreeParams.keccak_warp_tree_sizes
+#print axioms WarpLean.KeccakWarpTreeParams.keccak_warp_depth4_xmss_sigs
+#print axioms WarpLean.KeccakWarpTreeParams.keccak_warp_tree_100b_clears_188
+#print axioms WarpLean.KeccakWarpTreeParams.keccak_warp_tree_100b_clears_190
+#print axioms WarpLean.KeccakWarpTreeParams.keccak_warp_tree_128b_clears_244
+#print axioms WarpLean.KeccakWarpTreeParams.keccak_warp_tree_128b_clears_246
+#print axioms WarpLean.KeccakWarpTreeParams.keccak_warp_v1_tree_soundness_100b
+#print axioms WarpLean.KeccakWarpTreeParams.keccak_warp_v1_tree_soundness_128b
+#print axioms WarpLean.KeccakWarpTreeParams.keccak_warp_v1_tree_spot_100b
+#print axioms WarpLean.KeccakWarpTreeParams.keccak_warp_v1_tree_spot_128b
