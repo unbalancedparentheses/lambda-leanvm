@@ -17,7 +17,7 @@ use crate::power::{
     Element, GROUP, PolyEval, PowerField, ROW_U64, build_power_mul_m4ri8_lut, build_table_m4ri8_lut,
 };
 use crate::rmfe::{BITS, BLOCK, BLOCK_LEN, PACKS, PAYLOAD_BITS, PRODUCT_BITS, RMFE};
-use crate::skip_cpu::{MIXED, build_skip_mix_masks};
+use crate::skip_cpu::{MIXED, build_skip_bs_layer_tables, build_skip_bs_static_eval, build_skip_mix_masks};
 use crate::witness_cpu::STATE_LANES;
 
 pub struct GpuWitness {
@@ -79,11 +79,13 @@ pub struct GpuPipeline {
     device: wgpu::Device,
     queue: wgpu::Queue,
     witness_pipe: wgpu::ComputePipeline,
+    witness_e2e_pipe: wgpu::ComputePipeline,
     pack_res_pipe: wgpu::ComputePipeline,
     reduce_pipe: wgpu::ComputePipeline,
     skip_pipe: wgpu::ComputePipeline,
     skip_p64_pipe: wgpu::ComputePipeline,
     skip_reduce_pipe: wgpu::ComputePipeline,
+    skip_bs_pipe: wgpu::ComputePipeline,
     table_pipe: wgpu::ComputePipeline,
     quad_pipe: wgpu::ComputePipeline,
     fold_pipe: wgpu::ComputePipeline,
@@ -93,6 +95,7 @@ pub struct GpuPipeline {
     merkle_level_pipe: wgpu::ComputePipeline,
     rmfe_buf: wgpu::Buffer,
     skip_mix_masks_buf: wgpu::Buffer,
+    skip_bs_eval_buf: wgpu::Buffer,
 }
 
 fn make_pipe(device: &wgpu::Device, label: &str, src: &str) -> wgpu::ComputePipeline {
@@ -161,7 +164,12 @@ impl GpuPipeline {
             .await
             .expect("Failed to create wgpu device");
 
-        let witness_pipe = make_pipe(&device, "witness", include_str!("witness.wgsl"));
+        let witness_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("witness"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("witness.wgsl").into()),
+        });
+        let witness_pipe = make_pipe_entry(&device, "witness", &witness_shader, "main");
+        let witness_e2e_pipe = make_pipe_entry(&device, "witness_e2e", &witness_shader, "generate_e2e");
         let pack_res_pipe = make_pipe(
             &device,
             "pack_products_v4_resident",
@@ -175,6 +183,7 @@ impl GpuPipeline {
         let skip_pipe = make_pipe_entry(&device, "skip_sums", &skip_shader, "main");
         let skip_p64_pipe = make_pipe_entry(&device, "skip_p64", &skip_shader, "skip_p64");
         let skip_reduce_pipe = make_pipe_entry(&device, "reduce_skip", &skip_shader, "reduce_skip");
+        let skip_bs_pipe = make_pipe(&device, "skip_sums_bs", include_str!("skip_sums_bs.wgsl"));
         let table_pipe = make_pipe(&device, "table_maps", include_str!("table_maps.wgsl"));
         let quad_pipe = make_pipe(&device, "round_quad", include_str!("round_quad.wgsl"));
         let fold_pipe = make_pipe(&device, "round_fold", include_str!("round_fold.wgsl"));
@@ -206,6 +215,12 @@ impl GpuPipeline {
             contents: bytemuck::cast_slice(&mix_masks),
             usage: wgpu::BufferUsages::STORAGE,
         });
+        let bs_eval = build_skip_bs_static_eval();
+        let skip_bs_eval_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("skip_bs_eval"),
+            contents: bytemuck::cast_slice(&bs_eval),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
 
         Self {
             adapter_name: info.name,
@@ -216,11 +231,13 @@ impl GpuPipeline {
             device,
             queue,
             witness_pipe,
+            witness_e2e_pipe,
             pack_res_pipe,
             reduce_pipe,
             skip_pipe,
             skip_p64_pipe,
             skip_reduce_pipe,
+            skip_bs_pipe,
             table_pipe,
             quad_pipe,
             fold_pipe,
@@ -230,6 +247,7 @@ impl GpuPipeline {
             merkle_level_pipe,
             rmfe_buf,
             skip_mix_masks_buf,
+            skip_bs_eval_buf,
         }
     }
 
@@ -242,7 +260,13 @@ impl GpuPipeline {
     }
 
     pub fn readback_u64_slice(&self, buf: &wgpu::Buffer, offset_words: usize, len_words: usize) -> Vec<u64> {
-        let bytes = (len_words * 8) as u64;
+        let mut out = vec![0u64; len_words];
+        self.readback_u64_into(buf, offset_words, &mut out);
+        out
+    }
+
+    pub fn readback_u64_into(&self, buf: &wgpu::Buffer, offset_words: usize, dst: &mut [u64]) {
+        let bytes = (dst.len() * 8) as u64;
         let offset = (offset_words * 8) as u64;
         let rb = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("u64_rb"),
@@ -256,12 +280,12 @@ impl GpuPipeline {
         let slice = rb.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        let out = {
+        {
             let mapped = slice.get_mapped_range().unwrap();
-            bytemuck::cast_slice::<u8, u64>(&mapped).to_vec()
-        };
+            let src: &[u64] = bytemuck::cast_slice(&mapped);
+            dst.copy_from_slice(src);
+        }
         rb.unmap();
-        out
     }
 
     /// Generate all 25 bit-sliced Keccak rounds directly in VRAM (`witness.wgsl`).
@@ -343,6 +367,103 @@ impl GpuPipeline {
             },
             upload_ms,
             best_ms,
+        )
+    }
+
+    /// Generate all 25 bit-sliced Keccak rounds (`GpuWitness`) PLUS VRAM-resident lane-major `committed_buf`
+    /// (`segments * 25 * 2^n_log` u64s, ready for zero-PCIe `ntt_encode_gpu`) and `outputs_buf` (`25 * 2^n_log` u64s).
+    pub fn generate_witness_e2e(
+        &self,
+        inputs: &[[u64; STATE_LANES]],
+        n_log: usize,
+        depth: usize,
+    ) -> (GpuWitness, wgpu::Buffer, wgpu::Buffer, f64, f64) {
+        assert!(24 % depth == 0);
+        let segments = 24 / depth;
+        let n_padded = 1usize << n_log;
+        let n_instances = inputs.len();
+        assert!(n_instances <= n_padded);
+        let n_blocks = n_padded.div_ceil(BLOCK).max(1);
+        let round_bytes = (n_blocks * BLOCK_LEN * 8) as u64;
+
+        let t_up = Instant::now();
+        let flat_inputs: &[u64] = bytemuck::cast_slice(inputs);
+        let inputs_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("witness_e2e_inputs"),
+            contents: bytemuck::cast_slice(flat_inputs),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let params = [n_instances as u32, n_blocks as u32, depth as u32, n_padded as u32];
+        let params_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("witness_e2e_params"),
+            contents: bytemuck::cast_slice(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let make_slab = |label: &str, rounds: u64| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: rounds * round_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        };
+        let slab0 = make_slab("witness_slab0", 9);
+        let slab1 = make_slab("witness_slab1", 8);
+        let slab2 = make_slab("witness_slab2", 8);
+        let committed_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("witness_committed"),
+            size: (segments * STATE_LANES * n_padded * 8) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let outputs_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("witness_outputs"),
+            size: (STATE_LANES * n_padded * 8) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let upload_ms = t_up.elapsed().as_secs_f64() * 1e3;
+
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("witness_e2e_bg"),
+            layout: &self.witness_e2e_pipe.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: inputs_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: slab0.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: slab1.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: slab2.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: committed_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: outputs_buf.as_entire_binding() },
+            ],
+        });
+
+        let t0 = Instant::now();
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.witness_e2e_pipe);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups((n_blocks * 2) as u32, 1, 1);
+        }
+        self.queue.submit(Some(enc.finish()));
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let kernel_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        (
+            GpuWitness {
+                n_instances,
+                n_blocks,
+                round_bytes,
+                slab0,
+                slab1,
+                slab2,
+            },
+            committed_buf,
+            outputs_buf,
+            upload_ms,
+            kernel_ms,
         )
     }
 
@@ -652,6 +773,120 @@ impl GpuPipeline {
         (out, lut_ms, best_ms)
     }
 
+    /// Run `Layer::skip_sums` v7 (`skip_sums_bs.wgsl`, 4-point packed 15.5 KiB LDS bit-sliced GF(2^8) CRT)!
+    pub fn skip_sums_bs_resident(
+        &self,
+        witness: &GpuWitness,
+        rounds: &[usize],
+        weight_polys: &[Element; BITS],
+        eq_group: &[F128],
+        s: F128,
+        max_wg_t: u32,
+        bench_iters: usize,
+    ) -> ([F128; MIXED], f64, f64) {
+        assert!(rounds.len() == 1 || rounds.len() == 2);
+        let n_tasks = witness.n_blocks * rounds.len();
+        assert_eq!(eq_group.len(), 2 * n_tasks);
+
+        let t_lut = Instant::now();
+        let (weight_bs, crt_eval_s) = build_skip_bs_layer_tables(weight_polys, s);
+        let eq_u32: Vec<[u32; 4]> = eq_group.iter().map(|w| w.to_u32x4()).collect();
+        let lut_ms = t_lut.elapsed().as_secs_f64() * 1e3;
+
+        let n_wg_t = (n_tasks as u32).min(max_wg_t).max(1);
+        let params = [n_tasks as u32, n_wg_t, witness.n_blocks as u32, 0u32];
+
+        let params_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("skip_bs_params"),
+            contents: bytemuck::cast_slice(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let w_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("skip_bs_w"),
+            contents: bytemuck::cast_slice(&weight_bs),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let crt_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("skip_bs_crt"),
+            contents: bytemuck::cast_slice(&crt_eval_s),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let eq_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("skip_bs_eq"),
+            contents: bytemuck::cast_slice(&eq_u32),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
+        let n_slots = (n_wg_t as usize) * 6;
+        let partials_bytes = (n_slots * MIXED * 16) as u64;
+        let partials_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("skip_bs_partials"),
+            size: partials_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let rb_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("skip_bs_rb"),
+            size: partials_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("skip_bs_bg"),
+            layout: &self.skip_bs_pipe.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: witness.round_binding(rounds[0]) },
+                wgpu::BindGroupEntry { binding: 2, resource: witness.round_binding(*rounds.last().unwrap()) },
+                wgpu::BindGroupEntry { binding: 3, resource: self.skip_bs_eval_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: w_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: crt_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: eq_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: partials_buf.as_entire_binding() },
+            ],
+        });
+
+        let total_runs = if bench_iters > 1 { bench_iters + 1 } else { 1 };
+        let mut best_ms = f64::INFINITY;
+        for run in 0..total_runs {
+            let t0 = Instant::now();
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&self.skip_bs_pipe);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(6, n_wg_t, 1);
+            }
+            self.queue.submit(Some(enc.finish()));
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            if (total_runs == 1 || run > 0) && ms < best_ms {
+                best_ms = ms;
+            }
+        }
+
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(&partials_buf, 0, &rb_buf, 0, partials_bytes);
+        self.queue.submit(Some(enc.finish()));
+        let slice = rb_buf.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+
+        let mut out = [F128::ZERO; MIXED];
+        {
+            let mapped = slice.get_mapped_range().unwrap();
+            let raw: &[[u32; 4]] = bytemuck::cast_slice(&mapped);
+            for slot in 0..n_slots {
+                for p in 0..MIXED {
+                    out[p] += F128::from_u32x4(raw[slot * MIXED + p]);
+                }
+            }
+        }
+        rb_buf.unmap();
+        (out, lut_ms, best_ms)
+    }
+
     /// Build `Layer::table` (`table_maps.wgsl`) directly in VRAM from resident witness round slices.
     pub fn build_table_resident(
         &self,
@@ -776,7 +1011,20 @@ impl GpuPipeline {
         max_wg: u32,
         bench_iters: usize,
     ) -> ([F128; 8], f64) {
-        let group_size = n_rows.min(4);
+        self.quad_sums_resident_grouped(table_buf, n_rows, n_rows.min(4), layer_const, eq_quad, max_wg, bench_iters)
+    }
+
+    /// Run `Round::quad_sums` (`round_quad.wgsl`) with explicit `group_size` (`m.min(4)` from `Rows`).
+    pub fn quad_sums_resident_grouped(
+        &self,
+        table_buf: &wgpu::Buffer,
+        n_rows: usize,
+        group_size: usize,
+        layer_const: &GpuQuadLayerConst,
+        eq_quad: &[F128],
+        max_wg: u32,
+        bench_iters: usize,
+    ) -> ([F128; 8], f64) {
         let n_groups = n_rows / group_size;
         assert_eq!(eq_quad.len(), n_groups);
         let n_wg = (n_groups as u32).min(max_wg).max(1);
@@ -1222,5 +1470,173 @@ impl GpuPipeline {
         }
         rb_buf.unmap();
         (root, best_ms)
+    }
+
+    /// Build `leanVM`'s Ethereum Keccak-256 Merkle tree directly in VRAM from `cw_buf`, AND return the exact
+    /// flat `CutTree` nodes from level `cut` up to root (ready for L0 WHIR Merkle openings!).
+    /// Returns `(root_hash, cut_nodes, gpu_ms)`.
+    pub fn merkle_commit_gpu_with_tree(
+        &self,
+        cw_buf: &wgpu::Buffer,
+        n_leaves: usize,
+        row_words: usize,
+        leaf_words: usize,
+        cut: usize,
+    ) -> (Hash, Vec<Hash>, f64) {
+        assert!(n_leaves.is_power_of_two());
+        assert!(row_words <= leaf_words);
+        let log_leaves = n_leaves.trailing_zeros() as usize;
+        assert!(cut <= log_leaves);
+
+        let zero_words = leaf_words - row_words;
+        let zero_blocks = zero_words / 17;
+        let pad_words = zero_words % 17;
+        let rem_words = pad_words + row_words;
+        let init_state = zero_prefix_state(zero_blocks);
+        let init_u32: Vec<[u32; 2]> = init_state.iter().map(|&w| [w as u32, (w >> 32) as u32]).collect();
+
+        let init_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("merkle_tree_init"),
+            contents: bytemuck::cast_slice(&init_u32),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let l_params = [n_leaves as u32, row_words as u32, pad_words as u32, rem_words as u32];
+        let l_params_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("merkle_tree_lparams"),
+            contents: bytemuck::cast_slice(&l_params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+
+        let tree_a = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("merkle_tree_a"),
+            size: (n_leaves * 32) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let tree_b = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("merkle_tree_b"),
+            size: ((n_leaves / 2).max(1) * 32) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+
+        let cut_total_nodes = ((2 * n_leaves) >> cut) - 1;
+        let cut_bytes = (cut_total_nodes * 32) as u64;
+        let cut_rb = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("merkle_cut_rb"),
+            size: cut_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let leaves_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("merkle_leaves_bg"),
+            layout: &self.merkle_leaves_pipe.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: l_params_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: init_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: cw_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: tree_a.as_entire_binding() },
+            ],
+        });
+
+        let mut level_bgs = Vec::with_capacity(log_leaves);
+        let mut n_parents = n_leaves / 2;
+        let mut src_is_a = true;
+        while n_parents >= 1 {
+            let lv_params = [n_parents as u32, 0u32, 0u32, 0u32];
+            let lv_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("merkle_lv_params"),
+                contents: bytemuck::cast_slice(&lv_params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let (src, dst) = if src_is_a { (&tree_a, &tree_b) } else { (&tree_b, &tree_a) };
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("merkle_lv_bg"),
+                layout: &self.merkle_level_pipe.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: lv_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: src.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: dst.as_entire_binding() },
+                ],
+            });
+            level_bgs.push((bg, (n_parents as u32).div_ceil(128), n_parents, !src_is_a));
+            src_is_a = !src_is_a;
+            n_parents /= 2;
+        }
+
+        let t0 = Instant::now();
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.merkle_leaves_pipe);
+            pass.set_bind_group(0, &leaves_bg, &[]);
+            pass.dispatch_workgroups((n_leaves as u32).div_ceil(128), 1, 1);
+        }
+        let mut cut_dst_off = 0u64;
+        if cut == 0 {
+            let sz = (n_leaves * 32) as u64;
+            enc.copy_buffer_to_buffer(&tree_a, 0, &cut_rb, cut_dst_off, sz);
+            cut_dst_off += sz;
+        }
+        for (i, (bg, wg, count, dst_is_a)) in level_bgs.iter().enumerate() {
+            let lvl = i + 1;
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&self.merkle_level_pipe);
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups(*wg, 1, 1);
+            }
+            if lvl >= cut {
+                let sz = (*count * 32) as u64;
+                let dst_buf = if *dst_is_a { &tree_a } else { &tree_b };
+                enc.copy_buffer_to_buffer(dst_buf, 0, &cut_rb, cut_dst_off, sz);
+                cut_dst_off += sz;
+            }
+        }
+        debug_assert_eq!(cut_dst_off, cut_bytes);
+        self.queue.submit(Some(enc.finish()));
+        let slice = cut_rb.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let cut_nodes: Vec<Hash> = {
+            let mapped = slice.get_mapped_range().unwrap();
+            let raw: &[[u8; 32]] = bytemuck::cast_slice(&mapped);
+            raw.to_vec()
+        };
+        cut_rb.unmap();
+        let root = *cut_nodes.last().unwrap();
+        (root, cut_nodes, ms)
+    }
+
+    /// Read back an arbitrary list of codeword rows from VRAM `cw_buf` in a single GPU submit!
+    pub fn readback_cw_rows(&self, cw_buf: &wgpu::Buffer, positions: &[usize], row_words: usize) -> Vec<u64> {
+        if positions.is_empty() {
+            return Vec::new();
+        }
+        let row_bytes = (row_words * 8) as u64;
+        let total_bytes = row_bytes * (positions.len() as u64);
+        let rb = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cw_rows_rb"),
+            size: total_bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        for (i, &pos) in positions.iter().enumerate() {
+            enc.copy_buffer_to_buffer(cw_buf, (pos as u64) * row_bytes, &rb, (i as u64) * row_bytes, row_bytes);
+        }
+        self.queue.submit(Some(enc.finish()));
+        let slice = rb.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let out = {
+            let mapped = slice.get_mapped_range().unwrap();
+            bytemuck::cast_slice::<u8, u64>(&mapped).to_vec()
+        };
+        rb.unmap();
+        out
     }
 }

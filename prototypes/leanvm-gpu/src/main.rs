@@ -1,21 +1,11 @@
-mod cpu_ref;
-mod field;
-mod gpu;
-mod pcs_cpu;
-mod pipeline;
-mod power;
-mod rmfe;
-mod skip_cpu;
-mod witness_cpu;
-
-use cpu_ref::{pack_products_buckets, pack_products_oracle};
-use field::{F128, TestRng, eq_table, verify_field_vectors};
-use pcs_cpu::{AdditiveNttF64, merkle_root_cpu, verify_pcs_cpu};
-use pipeline::GpuPipeline;
-use power::{Element, GROUP, PowerField, ROW_U64, build_block_table_rows_cpu, verify_power_field};
-use rmfe::{BITS, BLOCK, PACKS, PRODUCT_BITS, verify_rmfe};
-use skip_cpu::{MIXED, quad_sums_cpu, skip_sums_cpu};
-use witness_cpu::{ROUNDS, STATE_LANES, generate_witness_blocks_cpu};
+use leanvm_gpu::cpu_ref::{pack_products_buckets, pack_products_oracle};
+use leanvm_gpu::field::{F128, TestRng, eq_table, verify_field_vectors};
+use leanvm_gpu::pcs_cpu::{AdditiveNttF64, merkle_root_cpu, verify_pcs_cpu};
+use leanvm_gpu::pipeline::GpuPipeline;
+use leanvm_gpu::power::{Element, GROUP, PowerField, ROW_U64, build_block_table_rows_cpu, verify_power_field};
+use leanvm_gpu::rmfe::{BITS, BLOCK, PACKS, PRODUCT_BITS, verify_rmfe};
+use leanvm_gpu::skip_cpu::{MIXED, quad_sums_cpu, skip_sums_cpu};
+use leanvm_gpu::witness_cpu::{ROUNDS, STATE_LANES, generate_witness_blocks_cpu};
 
 fn check_pack_products_equal(
     label: &str,
@@ -117,11 +107,17 @@ fn verify_small_end_to_end(pipe: &GpuPipeline, n_instances: usize, label: &str) 
     let cpu_skip = skip_sums_cpu(&cpu_layer_blocks, n_tasks, &weight_polys, &group_weights_poly, s);
     let (gpu_skip, _, _) =
         pipe.skip_sums_resident(&gpu_w, &rounds, &claim_weights, &eq_group, s, 64, 1);
+    let (gpu_skip_bs, _, _) =
+        pipe.skip_sums_bs_resident(&gpu_w, &rounds, &weight_polys, &eq_group, s, 64, 1);
     for p in 0..MIXED {
         assert_eq!(
             gpu_skip[p], cpu_skip[p],
-            "[{label}] skip_sums mismatch at mixed point p={p}: got {:016x}_{:016x}, want {:016x}_{:016x}",
-            gpu_skip[p].c1, gpu_skip[p].c0, cpu_skip[p].c1, cpu_skip[p].c0
+            "[{label}] skip_sums v5 mismatch at mixed point p={p}"
+        );
+        assert_eq!(
+            gpu_skip_bs[p], cpu_skip[p],
+            "[{label}] skip_sums_bs v6 mismatch at mixed point p={p}: got {:016x}_{:016x}, want {:016x}_{:016x}",
+            gpu_skip_bs[p].c1, gpu_skip_bs[p].c0, cpu_skip[p].c1, cpu_skip[p].c0
         );
     }
 
@@ -330,9 +326,12 @@ fn run_full_benchmark(pipe: &GpuPipeline, n_log: usize, full_cpu_verify: bool) {
         pp_ms
     );
 
-    // --- [4] Layer::skip_sums ---
-    let (gpu_skip, skip_lut_ms, skip_ms) =
+    // --- [4] Layer::skip_sums (head-to-head ablation: v5 M4RI-8 vs v6 32-wide Bit-Sliced GF(2^8) CRT!) ---
+    let (gpu_skip_m4ri, skip_m4ri_lut_ms, skip_m4ri_ms) =
         pipe.skip_sums_resident(&gpu_w, &rounds, &claim_weights, &eq_group, s, 512, 5);
+    let (gpu_skip_bs, skip_bs_lut_ms, skip_bs_ms) =
+        pipe.skip_sums_bs_resident(&gpu_w, &rounds, &weight_polys, &eq_group, s, 256, 5);
+    assert_eq!(gpu_skip_m4ri, gpu_skip_bs, "N_LOG={n_log} skip_sums v5 vs v6 mismatch!");
     if full_cpu_verify {
         let all_idx: Vec<usize> = (0..n_blocks).collect();
         let cpu_all = generate_witness_blocks_cpu(&inputs, &all_idx);
@@ -344,11 +343,16 @@ fn run_full_benchmark(pipe: &GpuPipeline, n_log: usize, full_cpu_verify: bool) {
         }
         let gw_poly: Vec<Element> = eq_group.iter().map(|&e| field.to_poly(e)).collect();
         let cpu_skip = skip_sums_cpu(&flat, n_tasks, &weight_polys, &gw_poly, s);
-        assert_eq!(gpu_skip, cpu_skip, "N_LOG={n_log} skip_sums mismatch!");
+        assert_eq!(gpu_skip_bs, cpu_skip, "N_LOG={n_log} skip_sums_bs vs CPU mismatch!");
     }
+    let skip_ms = skip_bs_ms.min(skip_m4ri_ms);
     println!(
-        "  [4] Layer::skip_sums     (`skip_sums.wgsl`, 65 ternary pts, 0 PCIe): {:6.2} ms (lut={skip_lut_ms:.2}ms) | BIT-EXACT",
-        skip_ms
+        "  [4a] Layer::skip_sums v5 (M4RI-8, 0 PCIe):                          {:6.2} ms (lut={skip_m4ri_lut_ms:.2}ms) | BIT-EXACT",
+        skip_m4ri_ms
+    );
+    println!(
+        "  [4b] Layer::skip_sums v6 (32-wide Bit-Sliced GF(2^8) CRT, 0 PCIe):  {:6.2} ms (lut={skip_bs_lut_ms:.2}ms) | BIT-EXACT",
+        skip_bs_ms
     );
 
     // --- [5] Layer::table ---

@@ -3,10 +3,197 @@
 
 use crate::field::{F128, clmul64};
 use crate::power::{Element, GROUP, PolyEval, PowerField, ROW_U64, add_elem, add_mul, carry3, get_elem};
-use crate::rmfe::{BITS, BLOCK_LEN, BLOCK_WORDS, RMFE, row_positions};
+use crate::rmfe::{BITS, BLOCK_LEN, BLOCK_WORDS, EMBED_BITS, RMFE, gf256_mul, row_positions};
 
 pub const TERNARY: usize = 81; // 3^4
 pub const MIXED: usize = TERNARY - GROUP; // 65
+pub const POINTS24: usize = 24;
+
+/// Exact 24 distinct GF(2^8) irreducible roots (matching `repos/leanVM/.../skip_gfni.rs`).
+pub const POWERS24: [[u8; 8 * POINTS24]; POINTS24] = {
+    let mut powers = [[1u8; 8 * POINTS24]; POINTS24];
+    let (mut i, mut t) = (0, 0u8);
+    while i < POINTS24 {
+        t += 1;
+        let (mut conjugate, mut least) = (t, true);
+        let mut k = 1;
+        while k < 8 {
+            conjugate = gf256_mul(conjugate, conjugate);
+            least &= conjugate > t;
+            k += 1;
+        }
+        if least {
+            let mut n = 1;
+            while n < 8 * POINTS24 {
+                powers[i][n] = gf256_mul(powers[i][n - 1], t);
+                n += 1;
+            }
+            i += 1;
+        }
+    }
+    powers
+};
+
+/// Static eval table for `skip_sums_bs.wgsl`:
+/// `eval24[pt * 512 + byte]` = `lo[256]`, `eval24[pt * 512 + 256 + byte]` = `hi[256]` (24 * 512 u32s = 48 KiB).
+pub fn build_skip_bs_static_eval() -> Vec<u32> {
+    let mut eval24 = vec![0u32; POINTS24 * 512];
+    for pt in 0..POINTS24 {
+        let base = pt * 512;
+        for byte in 0..256 {
+            let p_lo = RMFE.emb_lo[byte];
+            let p_hi = RMFE.emb_hi[byte];
+            let (mut v_lo, mut v_hi) = (0u8, 0u8);
+            for n in 0..EMBED_BITS {
+                if (p_lo >> n) & 1 == 1 {
+                    v_lo ^= POWERS24[pt][n];
+                }
+                if (p_hi >> n) & 1 == 1 {
+                    v_hi ^= POWERS24[pt][n];
+                }
+            }
+            eval24[base + byte] = v_lo as u32;
+            eval24[base + 256 + byte] = v_hi as u32;
+        }
+    }
+    eval24
+}
+
+/// Per-layer dynamic tables for 4-point-packed 32-wide bit-sliced `skip_sums_bs.wgsl` (< 0.2 ms on CPU):
+/// 1. `weight_bs`: `6 * 5 * 8 * 5 * 8 = 9,600` u32s (`38.4 KiB`), indexed as
+///    `((((batch * 5 + y) * 8 + zc) * 5 + x) * 8 + bit)` where byte `pi in 0..3` bit `dz in 0..7` is
+///    bit `bit` of `weight24(batch * 4 + pi, j)` for `z = zc * 8 + dz`.
+/// 2. `crt_eval_s`: `24 * 256` `F128` (`[u32; 4]`) = `96 KiB` M4RI-8 map `res -> eval_s(CRT_pt(res))`.
+pub fn build_skip_bs_layer_tables(
+    weight_polys: &[Element; BITS],
+    s: F128,
+) -> (Vec<u32>, Vec<[u32; 4]>) {
+    use std::sync::OnceLock;
+    const N: usize = 8 * POINTS24;
+
+    struct StaticTables {
+        w_byte_tbl: Box<[[[u8; 256]; 16]; POINTS24]>,
+        crt_inv_cols: Box<[[u64; 3]; N]>, // column `r` of inverse matrix as 192-bit mask over `n = 0..191`
+    }
+
+    static STATIC: OnceLock<StaticTables> = OnceLock::new();
+    let st = STATIC.get_or_init(|| {
+        let mut w_byte_tbl = Box::new([[[0u8; 256]; 16]; POINTS24]);
+        for pt in 0..POINTS24 {
+            for a in 0..16 {
+                for byte in 0..256 {
+                    let mut v = 0u8;
+                    for b in 0..8 {
+                        if (byte >> b) & 1 == 1 {
+                            v ^= POWERS24[pt][8 * a + b];
+                        }
+                    }
+                    w_byte_tbl[pt][a][byte] = v;
+                }
+            }
+        }
+        let mut rows = vec![[0u64; 6]; N];
+        for r in 0..N {
+            for n in 0..N {
+                rows[r][n / 64] |= (((POWERS24[r / 8][n] >> (r % 8)) & 1) as u64) << (n % 64);
+            }
+            rows[r][3 + r / 64] |= 1u64 << (r % 64);
+        }
+        for c in 0..N {
+            let mut p = c;
+            while (rows[p][c / 64] >> (c % 64)) & 1 == 0 {
+                p += 1;
+            }
+            rows.swap(p, c);
+            let pivot = rows[c];
+            for r in 0..N {
+                if r != c && ((rows[r][c / 64] >> (c % 64)) & 1) == 1 {
+                    for k in 0..6 {
+                        rows[r][k] ^= pivot[k];
+                    }
+                }
+            }
+        }
+        let mut crt_inv_cols = Box::new([[0u64; 3]; N]);
+        for r in 0..N {
+            for n in 0..N {
+                if (rows[n][3 + r / 64] >> (r % 64)) & 1 == 1 {
+                    crt_inv_cols[r][n / 64] |= 1u64 << (n % 64);
+                }
+            }
+        }
+        StaticTables {
+            w_byte_tbl,
+            crt_inv_cols,
+        }
+    });
+
+    let mut weight_bs = vec![0u32; 6 * 5 * 8 * 5 * 8];
+    for batch in 0..6 {
+        for pi in 0..4 {
+            let pt = batch * 4 + pi;
+            let tbl = &st.w_byte_tbl[pt];
+            let byte_shift = pi * 8;
+            for y in 0..5 {
+                for zc in 0..8 {
+                    for x in 0..5 {
+                        let lane = 5 * y + x;
+                        let base = (((batch * 5 + y) * 8 + zc) * 5 + x) * 8;
+                        for dz in 0..8 {
+                            let j = lane * 64 + zc * 8 + dz;
+                            let wp = weight_polys[j];
+                            let mut v = 0u8;
+                            for a in 0..8 {
+                                v ^= tbl[a][((wp[0] >> (8 * a)) & 0xff) as usize];
+                                v ^= tbl[8 + a][((wp[1] >> (8 * a)) & 0xff) as usize];
+                            }
+                            let mask = 1u32 << (byte_shift + dz);
+                            for bit in 0..8 {
+                                if (v >> bit) & 1 == 1 {
+                                    weight_bs[base + bit] |= mask;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut s_pows = [F128::ONE; N];
+    for n in 1..N {
+        s_pows[n] = s_pows[n - 1] * s;
+    }
+    let mut crt_eval_s = vec![[0u32; 4]; POINTS24 * 256];
+    for pt in 0..POINTS24 {
+        let base = pt * 256;
+        for b in 0..8 {
+            let col = st.crt_inv_cols[8 * pt + b];
+            let mut img = F128::ZERO;
+            for w_idx in 0..3 {
+                let mut m = col[w_idx];
+                while m != 0 {
+                    let tz = m.trailing_zeros() as usize;
+                    img += s_pows[w_idx * 64 + tz];
+                    m &= m - 1;
+                }
+            }
+            let w = img.to_u32x4();
+            let step = 1usize << b;
+            for m in 0..step {
+                let prev = crt_eval_s[base + m];
+                crt_eval_s[base + m + step] = [
+                    prev[0] ^ w[0],
+                    prev[1] ^ w[1],
+                    prev[2] ^ w[2],
+                    prev[3] ^ w[3],
+                ];
+            }
+        }
+    }
+
+    (weight_bs, crt_eval_s)
+}
 
 /// Exact 65-entry 16-bit subset masks for `extend_group`:
 /// bit `q` of `masks[p]` is 1 iff `extend_group(v)[p]` XORs `v[q]`.

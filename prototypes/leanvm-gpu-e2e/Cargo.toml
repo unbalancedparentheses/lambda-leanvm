@@ -1,0 +1,22 @@
+[package]
+name = "leanvm-gpu-e2e"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+leanvm-gpu = { path = "../leanvm-gpu" }
+pollster = "0.4"
+wgpu = "30.0.2"
+
+verifier = { path = "../../repos/leanVM/crates/verifier" }
+fiat_shamir = { package = "fiat_shamir_prover", path = "../../repos/leanVM/crates/fiat_shamir_prover" }
+primitives = { package = "experimental_primitives", path = "../../repos/leanVM/crates/experimental_prover/primitives" }
+parallel = { package = "experimental_parallel", path = "../../repos/leanVM/crates/experimental_prover/parallel" }
+pcs = { package = "experimental_pcs", path = "../../repos/leanVM/crates/experimental_prover/pcs" }
+keccak_gkr = { package = "experimental_keccak_gkr", path = "../../repos/leanVM/crates/experimental_prover/keccak_gkr" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
