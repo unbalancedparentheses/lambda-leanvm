@@ -3,7 +3,7 @@ import WarpLean
 /-!
 # Kernel Axiom Audit for `WarpLean`
 
-Prints the exact axiom dependencies of every core theorem across all eight modules.
+Prints the exact axiom dependencies of every core theorem across all eleven modules.
 Expected axioms: at most Lean 4's three standard logical axioms
   `{propext, Classical.choice, Quot.sound}`
 and ZERO `sorryAx`, ZERO custom axioms, ZERO `Lean.ofReduceBool`.
@@ -114,3 +114,65 @@ and ZERO `sorryAx`, ZERO custom axioms, ZERO `Lean.ofReduceBool`.
 #print axioms WarpLean.SmokeTests.smoke_test_tampered_sumcheck_fails
 #print axioms WarpLean.SmokeTests.smoke_test_tampered_claim_fails
 #print axioms WarpLean.SmokeTests.smoke_test_tampered_pow_fails
+
+-- 9. Char2Multiplicity (Milestone 4)
+#print axioms WarpLean.binom_mul_fact
+#print axioms WarpLean.binom_mul_binom
+#print axioms WarpLean.ring_binomial_theorem
+#print axioms WarpLean.char2_freshman_dream
+#print axioms WarpLean.char2_frobenius_injective
+#print axioms WarpLean.hasseMatrix_mul
+#print axioms WarpLean.hasseMatrix_mul_self
+#print axioms WarpLean.hasseMatrix_involution
+#print axioms WarpLean.hasseMatrix_apply_eq_zero_iff
+#print axioms WarpLean.blockDiag_involution
+#print axioms WarpLean.blockDiag_hamming_isometry
+#print axioms WarpLean.char2_multiplicity_ball_bijection
+#print axioms WarpLean.char2_multiplicity_frobenius_collapse
+#print axioms WarpLean.char2_multiplicity_rs_isometric_to_interleaved
+
+-- 10. Factor641FRS (Milestone 4)
+#print axioms WarpLean.Factor641FRS.factor641_divides_mersenne64
+#print axioms WarpLean.Factor641FRS.factor641_fold_split
+#print axioms WarpLean.Factor641FRS.factor641_pairwise_coprime
+#print axioms WarpLean.Factor641FRS.eq_of_mod_eq_bezout
+#print axioms WarpLean.Factor641FRS.crt2_right_inv
+#print axioms WarpLean.Factor641FRS.crt2_left_inv
+#print axioms WarpLean.Factor641FRS.crt5_left_inv
+#print axioms WarpLean.Factor641FRS.crt5_right_inv
+#print axioms WarpLean.Factor641FRS.capacity_ideal_halves_queries
+#print axioms WarpLean.Factor641FRS.capacity_vs_johnson_100b_r14
+#print axioms WarpLean.Factor641FRS.capacity_vs_johnson_128b_r14
+#print axioms WarpLean.Factor641FRS.factor641_r15_capacity_queries
+
+-- 11. CrossCheck (Milestone 4)
+#print axioms WarpLean.CrossCheck.crosscheck_gf16_valid_accepts
+#print axioms WarpLean.CrossCheck.crosscheck_gf16_tampered_rejects
+#print axioms WarpLean.CrossCheck.crosscheck_gf16_soundness_inst
+#print axioms WarpLean.CrossCheck.crosscheck_zmod17_valid_and_tampered
+#print axioms WarpLean.CrossCheck.leanvm_k_vectors_bit_exact
+#print axioms WarpLean.CrossCheck.leanvm_e128_vectors_bit_exact
+#print axioms WarpLean.CrossCheck.crosscheck_gf64_vandermonde_pows
+#print axioms WarpLean.CrossCheck.crosscheck_gf64_m8_warp_step
+
+-- 12. CapacityMCA (Milestone 5)
+#print axioms WarpLean.CapacityMCA.frsAgreeNum_eq
+#print axioms WarpLean.CapacityMCA.mcaErrNumLinear_le_poly
+#print axioms WarpLean.CapacityMCA.ValidFRSCert.implies_linear_mca_and_spot
+#print axioms WarpLean.CapacityMCA.optimal_r_s51_r14
+#print axioms WarpLean.CapacityMCA.optimal_r_s51_r15
+#print axioms WarpLean.CapacityMCA.optimal_r_s64
+#print axioms WarpLean.CapacityMCA.factor641_r15_query_tight
+#print axioms WarpLean.CapacityMCA.s51_r14_query_tight
+#print axioms WarpLean.CapacityMCA.s64_query_bounds
+#print axioms WarpLean.CapacityMCA.valid_cert_factor641_r15_100b
+#print axioms WarpLean.CapacityMCA.valid_cert_factor641_r15_128b_E384
+#print axioms WarpLean.CapacityMCA.valid_cert_factor641_r15_128b_E256
+#print axioms WarpLean.CapacityMCA.e256_128b_mca_grind_tight
+#print axioms WarpLean.CapacityMCA.valid_cert_s51_r14_100b
+#print axioms WarpLean.CapacityMCA.valid_cert_s51_r14_128b_E384
+#print axioms WarpLean.CapacityMCA.warp_then_wrap_qrom_composition
+#print axioms WarpLean.CapacityMCA.warp_then_wrap_shared_ro_qrom
+#print axioms WarpLean.CapacityMCA.factor641_r15_wrap_plus1bit_queries
+#print axioms WarpLean.CapacityMCA.warp_then_wrap_100b_qrom
+#print axioms WarpLean.CapacityMCA.warp_then_wrap_128b_qrom

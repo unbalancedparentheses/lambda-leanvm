@@ -1,0 +1,88 @@
+# Changelog
+
+Chronological log of all verified research, engineering, hardware, and formal verification milestones in **`zk-research`** (strictly targeting **standard 24-round Ethereum Keccak-$f[1600]$**, aligned with EF's Nov 24, 2026 *PQAI #1* roadmap and `leanEthereum/leanVM`).
+
+---
+
+## [In Progress] — 2026-11-27
+
+### Active Parallel Sprints
+- **Track 2 M6 (Running):** 4-way AVX-512 `VPCLMULQDQ` `E256x4` in Depth-12 Keccak GKR + wiring **Factor-641 Binary Folded-RS** into L0 + exporting Rust↔Lean WARP cross-check vector.
+- **Track 1 M6 (Running):** Porting remaining PCS WHIR opening / folding to `wgpu` on RX 9060 XT + kernel tuning to beat 9950X (`920.8 ms`) end-to-end while staying 100% byte-identical + upstream PR guide.
+- **Track 2 GPU (Running):** Standalone portable **`wgpu` GPU accelerator** for `Keccak-WARP-v1` ([`prototypes/keccak-warp-gpu/`](prototypes/keccak-warp-gpu/)) over `E256` + Keccak-384 + `WARP-8` + Depth-12 Keccak GKR.
+
+### Queued Next (PQ-Safe Phase 2 — 128-bit QROM Preserved)
+- **Merkle-Only "WARP-then-Wrap"** (`prototypes/keccak-warp-v1/src/merkle_wrap.rs`): `N_LOG=16` terminal Keccak-384 / `E256` Keccak-GKR wrap backed by Lean 4 `warp_then_wrap_shared_ro_qrom` (+1 L0 query margin).
+- **Small-Value / Bit-Sliced Early GKR Rounds** (`keccak-warp-v1` + `keccak-warp-gpu`): 100% bit-exact algebraic optimization for early 1-bit/`K` sumcheck rounds.
+
+---
+
+## [Committed & Verified] — 2026-11-27
+
+### Track 4 M4 & M5 + Publications & `lambda-hdl` Migration Prep
+- **Track 4 M4** ([`formal/warp-lean/`](formal/warp-lean/), [`notes/track4-milestone4-char2-frs-and-crosscheck.md`](notes/track4-milestone4-char2-frs-and-crosscheck.md)):
+  - Added `Char2Multiplicity.lean` (involutory Hasse matrix $M_s(\alpha)^2 = I$, block Hamming isometry proving char-2 $2^k$-multiplicity RS codes cannot surpass Johnson), `Factor641FRS.lean` ($N = 42{,}007{,}935 \mid 2^{64}-1$ with kernel-verified quotient `439,125,228,929`, constructive 5-factor CRT bijection, exact capacity query bounds), and `CrossCheck.lean` (bit-exact `leanVM` `K`/`E128` + $M=8$ `GF(2^64)` WARP verification).
+- **Track 4 M5 (Phase 2)** ([`WarpLean/CapacityMCA.lean`](formal/warp-lean/WarpLean/CapacityMCA.lean), [`notes/track4-milestone5-capacity-mca.md`](notes/track4-milestone5-capacity-mca.md)):
+  - **144 `leanchecker`-verified theorems** (`0 sorry`, `0 warnings`, `0 native_decide`, standard axioms only; 4 headline optimality theorems use zero axioms).
+  - Zero-big-$O$ finite-$s$ FRS witness checker (`s=51, ρ=1/5` → globally optimal `r*=11`, $\eta = 847/1230$, tight QROM queries `t_100=107`, `t_128=141`) + shared-RO `CDHZ25` **WARP-then-Wrap** union-bound composition (`+1` query margin: `108` / `142`).
+- **Publications & `lambda-hdl` Prep:**
+  - Created [`docs/publications/ethresear-pqai-keccak-proving.md`](docs/publications/ethresear-pqai-keccak-proving.md), [`docs/publications/keccak-warp-paper-draft.md`](docs/publications/keccak-warp-paper-draft.md), [`design/lambda-hdl-migration-checklist.md`](design/lambda-hdl-migration-checklist.md), and [`CHANGELOG.md`](CHANGELOG.md).
+
+### `e212401` — Track 2 M5: Single-Binary E2E `Keccak-WARP-v1` Prover & Verifier
+- Added [`prototypes/keccak-warp-v1/src/{codec,keccak_gkr,whir_decider,e2e}.rs`](prototypes/keccak-warp-v1/src/e2e.rs) & [`bin/e2e_xmss.rs`](prototypes/keccak-warp-v1/src/bin/e2e_xmss.rs) + [`notes/track2-milestone5-e2e-binary.md`](notes/track2-milestone5-e2e-binary.md).
+- **19/19 unit tests PASS** (0 warnings), including full `prove_xmss_warp -> to_bytes() -> verify_xmss_warp` at 100b & 128b QROM + 7 negative tamper tests.
+- Real CPU wall-clock benchmarks (9950X, full 20-bit PoW grinding, zero projections):
+  - `11,200` `leanXMSS` sigs (`2,083,200` standard 24-rd Keccak perms): **`42.89 s` (100b) / `42.33 s` (128b)** (`0%` prove-time penalty for 128b QROM), standalone raw-byte verify **`50.22 / 55.47 ms`** (`< 5 µs/sig`), proof **`3.06 / 3.84 MiB`**.
+  - Identified exact bottlenecks: `74.8%` scalar `E256` in Keccak GKR; `65%` proof size in Johnson-bound L0 Merkle openings.
+
+### `7b2bf8f` — Track 1 M5: Native CUDA 1-Bit `BMMA` Tensor-Core Backend
+- Created [`prototypes/leanvm-cuda-bmma/`](prototypes/leanvm-cuda-bmma/) + [`notes/track1-cuda-bmma-design.md`](notes/track1-cuda-bmma-design.md).
+- Implemented native NVIDIA PTX `mma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.and.popc` kernels (`gf2_gemm_bmma.cu`, `pack_products_bmma.cu`, `table_maps_bmma.cu` — single `K=256` step with zero input transpose).
+- Verified **4/4 100% bit-exact** via shared C++ warp-32 PTX emulator (`make verify-cpu`, `-Wall -Wextra -Werror`), ready for `sm_89` / `sm_90` / `sm_120`.
+
+### `836553e` — Track 1 M4: 100% Byte-Identical Verified `leanVM` GPU Proofs
+- Created [`prototypes/leanvm-gpu-e2e/`](prototypes/leanvm-gpu-e2e/) + optimized `skip_sums_bs.wgsl` v9 (`138.35 → 39.61 ms`, 15.94 KiB LDS) + [`notes/track1-milestone4-verified-e2e-proof.md`](notes/track1-milestone4-verified-e2e-proof.md).
+- Full 12-layer GPU core reached **`921.0 ms` (`1,139K perms/s`)** on $350 RX 9060 XT (matching 16-core 9950X, beating M4 Max by `1.31×`).
+- Emitted **100% byte-identical** proofs verified by EF's unmodified `verifier::verify_keccak_batch` at `N_LOG=14` (`213,248 B`), `N_LOG=16` (`234,332 B`), and `N_LOG=20` (`288,800 B` / `282.0 KiB`, verify `4.68 ms`).
+
+### `e208414` — Track 3 M4: Lean 4–Verified 512-Bit AXI4-Stream / HBM2 U280 Shell
+- Added `AxiHbmShell.lean` → `leanvm_u280_shell.sv`, `scripts/vivado_u280.tcl`, `scripts/u280_350mhz.xdc` in [`prototypes/leanvm-sparkle/`](prototypes/leanvm-sparkle/) + [`notes/track3-milestone4-fpga-shell.md`](notes/track3-milestone4-fpga-shell.md).
+- Constructive ARM §2.2.1 stall-invariance proofs (without `Classical.choice`).
+- Yosys 0.70 `xcup`: **7,341 LUTs (`0.42%` of Alveo U280)**, **0 DSP48E2, 0 CARRY8, 0 backpressure LUT penalty**; **12/12 Verilator 5.052 PASS** (286 randomized stall cycles).
+
+### `a8aa674` — Track 4 M3: Lean 4 Fiat–Shamir BCS & Executable Verified WARP Verifier
+- Added `FiatShamirBCS.lean` & `VerifiedVerifier.lean` in [`formal/warp-lean/`](formal/warp-lean/) + [`notes/track4-milestone3-bcs-verified-verifier.md`](notes/track4-milestone3-bcs-verified-verifier.md).
+- Reached **90 `leanchecker`-verified theorems** (`0 sorry`, `0 native_decide`, standard axioms only) + 5 `by decide` executable `verifyWarpStep` smoke tests.
+
+### `bf22ccd` — Track 1 M3: Full 100% VRAM-Resident `wgpu` `leanVM` Core
+- Completed all 7 Keccak GKR + PCS Commit GPU stages resident in 6.7 GiB VRAM, 100% bit-exact against `repos/leanVM` (`notes/track1-milestone3-full-gpu-prover.md`).
+
+### `6ff050c` — Track 4 M2: Lean 4 Multilinear Sumcheck & Unbounded $D$-Level WARP Tree Extraction
+- Added `SumcheckSoundness.lean` & `DepthInduction.lean` in [`formal/warp-lean/`](formal/warp-lean/) (64 `leanchecker`-verified theorems, `0 sorry`; up to 5.73M `leanXMSS` sigs @ 100b/128b QROM).
+
+### `ed1605b` — Track 3 M3: Lean 4 Sparkle `AdditiveNTT` & `ProverTile`
+- Completed 158/158 Lean 4.32.1 kernel jobs (`0 sorry`), 13 SystemVerilog modules (22,084 lines), 0 DSPs/0 CARRY8s, 11/11 Verilator PASS (`notes/track3-milestone3-prover-tile.md`).
+
+### `2fa1f28` — Track 2 M4: AVX-512 Keccak, Parallel WARP-8, 1 GiB/s Factor-641 FRS & Direct `leanXMSS`
+- Achieved **725.3M perms/s** 8-way AVX-512 Keccak, **`43.1 / 162.7 ms`** parallel WARP-8, **`1.00 GiB/s`** Factor-641 Binary FRS Good–Thomas PFA (`N = 42,007,935`), and **`4.0×`** padded witness cut via Direct `leanXMSS` (`notes/track2-milestone4-direct-xmss-warp.md`).
+
+### `e3f283d` — Track 4 M1: Initial Zero-`sorry` Lean 4 WARP Formalization
+- Created [`formal/warp-lean/`](formal/warp-lean/) with 38 `leanchecker`-verified theorems proving linear-code erasure recovery, spot-check counting, and single-step WARP soundness.
+
+### `df6ceb3` — Track 3 M2: Lean 4 Sparkle Modules, Yosys `xcup` & Verilator Co-Sim
+- Verified 9 SystemVerilog modules synthesized from Lean 4.32.1 Sparkle (`0 sorry`, 0 DSPs, 0 CARRY8s, Verilator 5.052 PASS).
+
+### `a503232` — Track 1 M2: VRAM-Resident `Witness`, `TableMaps` & `RoundFold`
+- Bit-exact `wgpu` `Witness` (`29 ms`), `TableMaps` (`3.36 ms`, `4.4×` vs 9950X `GFNI`), and `RoundFold` (`1.90 ms`).
+
+### `604cadc` — Track 2 M3: Standalone Rust `keccak-warp-v1` Crate
+- Implemented `GF(2^64)`/`GF(2^128)`/`GF(2^256)` tower, NIST FIPS-202 Keccak-384, WARP-8, and Factor-641 Binary FRS PFA.
+
+### `14761fd` — Track 2 M2: `Keccak-WARP-v1` Spec & Char-2 Multiplicity Isometry Analysis
+- Proved characteristic-2 $2^k$-multiplicity codes are Hamming-isometric to interleaved RS ($M(\alpha)^2 = I$); designed `Keccak-WARP-v1` & Factor-641 Binary FRS ([`design/track2-keccak-protocol-v1.md`](design/track2-keccak-protocol-v1.md)).
+
+### `fe1e789` — Track 1 M1: Bit-Exact `wgpu` `pack_products_v4`
+- First bit-exact `leanVM` `pack_products` WGSL kernel (`16.16 ms`, `79.7 TOPS-bit` on RX 9060 XT).
+
+### `37d9122` — Initial Workspace & Baselines
+- Established landscape & reading list (`docs/`), measured 9950X `leanVM` baseline (`920.8 ms` @ `N_LOG=20`), RX 9060 XT `gpu-probe` (`Keccak-f[1600]` `475.6M/s`; SoA-LDS `M4RI-8` `108.5 TOPS-bit` beating `UINT8` WMMA by `19.4×`), soundness calculators (`prototypes/soundness-calc/`), and initial Track 2 & Track 3 designs.
