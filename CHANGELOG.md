@@ -1,12 +1,19 @@
 # Changelog
 
-Chronological log of all verified research, engineering, hardware, and formal verification milestones in **`zk-research`** (strictly targeting **standard 24-round Ethereum Keccak-$f[1600]$**, aligned with EF's Nov 24, 2026 *PQAI #1* roadmap and `leanEthereum/leanVM`).
+Chronological log of all verified research, engineering, hardware, and formal verification milestones in **`lambda-leanvm`** (renamed from `zk-research`; strictly targeting **standard 24-round Ethereum Keccak-$f[1600]$**, aligned with EF's Nov 24, 2026 *PQAI #1* roadmap and `leanEthereum/leanVM`).
 
 ---
 
-## [In Progress] — 2026-11-27
-
 ## [Committed & Verified] — 2026-11-27
+
+### Repo Rename (`lambda-leanvm`) + Track 2 M10: `2,056 sigs/s` (`5.45 s`) CPU Binary-RS & Sub-10 s Sub-1 MiB PQ-Wrapped Factor-641 FRS (`15.79 GiB` Peak RSS!)
+- Renamed private GitHub repo & local workspace `zk-research` → **`unbalancedparentheses/lambda-leanvm`**.
+- Upgraded [`prototypes/keccak-warp-v1/`](prototypes/keccak-warp-v1/) + [`notes/track2-milestone10-sub4s-cpu-streaming.md`](notes/track2-milestone10-sub4s-cpu-streaming.md) (**29/29 unit tests PASS**, `0` warnings, **18/18 real isolated E2E cases PASS** with full 20-bit PoW grinding):
+  - **Binary-RS Unwrapped (100b QROM, `11,200` sigs):** **`5.45 s` (`2,056.3 sigs/s` CPU-only!)** — **`7.76×` faster than M5**, **`1.89×` faster than 128b-QROM `leanVM`**, and **`1.20×` faster than even 62b-QROM `leanVM`** (`30.19 ms` verify).
+  - **Factor-641 Binary-FRS + PQ Merkle-Wrap (`+1` Q Lean 4 margin, `11,200` sigs):**
+    - **100b QROM:** **`9.60–10.15 s` (`1,104–1,167 sigs/s`)**, **`982.2–985.4 KiB` (`0.959 MiB` < 1 MiB, `89.8 B/sig`!)**, **`25.07–25.11 ms` verify** (`20,813` perms) — faster than 128b `leanVM` even while producing a `< 1 MiB` PQ-wrapped proof!
+    - **128b QROM (isolated 9950X):** **`10.23 s` (`1,095.0 sigs/s`)**, **`1,253.8 KiB` (`1.224 MiB`)**, **`27.02 ms` verify** (`24,696` perms).
+  - **Consumer-CPU Peak RAM Cut:** **`15.79–15.93 GiB` Peak RSS** (down from `~22+ GiB`) via 6-layer contiguous `BlockWitness` handed directly to `WARP-8`, zero-copy streaming `WARP-8` (`f_tables` & `acc_leaf_bytes` eliminated), rank-1 tensor `WHIR L0` (`844 → 467 ms`), direct parallel XMSS witness (`359 → 61 ms` = `5.9×`), Cyclic-5 `RoundE256`, 22-pt tight CRT, and fused 2-lane `K8` Factor-641 FRS (`4.6+ s → 3.21 s`).
 
 ### Track 1 CPU Turbo: Byte-Identical `leanVM` CPU Prover Beats EF `experimental_prover` (`853.4 ms` Cold `1.64×` / `869.0 ms` Warm `1.16×`, `3.12×–6.24×` Less RAM!)
 - Created [`prototypes/leanvm-cpu-turbo/`](prototypes/leanvm-cpu-turbo/) + 5-PR upstream roadmap [`notes/track1-cpu-turbo-upstream-prs.md`](notes/track1-cpu-turbo-upstream-prs.md) (`repos/leanVM` 100% untouched, `0` compiler warnings).

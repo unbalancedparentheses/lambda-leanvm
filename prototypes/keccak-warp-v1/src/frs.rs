@@ -423,10 +423,69 @@ impl RaderScratchK8 {
     }
 }
 
+/// Register-resident AVX-512 `8 x 8 -> 16` `K8` schoolbook multiplication (keeps all 8 `a`s and
+/// all 16 `out` accumulators in 24 ZMM registers — eliminates 168 L1 load/stores per call!).
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+unsafe fn schoolbook_8_k8_avx512(a: &[K8], b: &[K], out: &mut [K8]) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let va: [__m512i; 8] =
+            core::array::from_fn(|i| _mm512_loadu_si512(a[i].0.as_ptr().cast()));
+        let mut acc = [_mm512_setzero_si512(); 16];
+        for j in 0..8 {
+            let bj = b[j];
+            if bj == K::ZERO {
+                continue;
+            }
+            let cb = _mm512_set1_epi64(bj.0 as i64);
+            for i in 0..8 {
+                let v = va[i];
+                let pe = _mm512_clmulepi64_epi128::<0x00>(v, cb);
+                let po = _mm512_clmulepi64_epi128::<0x01>(v, cb);
+                let lo = _mm512_unpacklo_epi64(pe, po);
+                let hi = _mm512_unpackhi_epi64(pe, po);
+                let s63 = _mm512_srli_epi64::<63>(hi);
+                let s61 = _mm512_srli_epi64::<61>(hi);
+                let s60 = _mm512_srli_epi64::<60>(hi);
+                let rv = _mm512_ternarylogic_epi64::<0x96>(hi, s63, _mm512_xor_si512(s61, s60));
+                let red = _mm512_ternarylogic_epi64::<0x96>(
+                    lo,
+                    rv,
+                    _mm512_ternarylogic_epi64::<0x96>(
+                        _mm512_slli_epi64::<1>(rv),
+                        _mm512_slli_epi64::<3>(rv),
+                        _mm512_slli_epi64::<4>(rv),
+                    ),
+                );
+                acc[i + j] = _mm512_xor_si512(acc[i + j], red);
+            }
+        }
+        for k in 0..16 {
+            _mm512_storeu_si512(out[k].0.as_mut_ptr().cast(), acc[k]);
+        }
+    }
+}
+
 /// 8-way AVX-512 VPCLMULQDQ Karatsuba using caller-owned heap scratch (ZERO big stack arrays!).
 #[inline(never)]
 fn karatsuba_mul_k8(a: &[K8], b: &[K], out: &mut [K8], k_tmp: &mut [K8], sb_tmp: &mut [K]) {
     let n = a.len();
+    if n == 8 {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        ))]
+        unsafe {
+            schoolbook_8_k8_avx512(a, b, out);
+            return;
+        }
+    }
     if n <= 8 {
         for x in &mut out[..2 * n] {
             *x = K8::ZERO;
@@ -1107,6 +1166,507 @@ impl BinaryFrsPfa {
         }
     }
 
+    /// Interleaved 2-lane CRT-grid encoder (`buf: &mut [[K; 2]]`, len `self.n`)!
+    /// Packs 4 `[K; 2]` pairs (`8 K` elements) directly into ONE `K8` register so all 5 Good-Thomas
+    /// PFA axes run ONCE across both lanes, AND halves random DRAM cache-line misses during scatter+hash!
+    pub fn encode_crt_grid_2lanes_into(&self, c0: &[K], c1: &[K], buf: &mut [[K; 2]]) {
+        assert_eq!(c0.len(), c1.len());
+        assert!(c0.len() <= self.n);
+        assert_eq!(buf.len(), self.n);
+
+        let prof = self.n >= 2_000_000 && std::env::var_os("KWARP_PROF").is_some();
+        let t0 = std::time::Instant::now();
+        // 0. Parallel zeroing
+        buf.par_chunks_mut(65536).for_each(|c| c.fill([K::ZERO; 2]));
+        let t_zero = t0.elapsed().as_secs_f64() * 1e3;
+
+        // 1. Parallel 2-lane CRT input scatter (1 DRAM cache-line write for BOTH lanes!)
+        let t1 = std::time::Instant::now();
+        let r = self.factors.len();
+        let scatter_chunk = (c0.len() / (rayon::current_num_threads() * 2)).clamp(4096, 262_144);
+        let buf_addr = buf.as_mut_ptr() as usize;
+        c0.par_chunks(scatter_chunk)
+            .zip(c1.par_chunks(scatter_chunk))
+            .enumerate()
+            .for_each(|(cid, (ch0, ch1))| {
+                let ptr = buf_addr as *mut [K; 2];
+                let start = cid * scatter_chunk;
+                let mut rem = [0usize; 8];
+                let mut pos = 0usize;
+                for i in 0..r {
+                    rem[i] = start % self.factors[i];
+                    pos += rem[i] * self.strides[i];
+                }
+                for (&v0, &v1) in ch0.iter().zip(ch1) {
+                    if v0 != K::ZERO || v1 != K::ZERO {
+                        // SAFETY: `crt_index` is a bijection on `0..self.n`.
+                        unsafe {
+                            *ptr.add(pos) = [v0, v1];
+                        }
+                    }
+                    for i in 0..r {
+                        rem[i] += 1;
+                        pos += self.strides[i];
+                        if rem[i] == self.factors[i] {
+                            rem[i] = 0;
+                            pos -= self.factors[i] * self.strides[i];
+                        }
+                    }
+                }
+            });
+
+        let t_scatter = t1.elapsed().as_secs_f64() * 1e3;
+
+        // Fast-path for full Factor-641 42M layout `[5, 17, 3, 257, 641]`:
+        //   Stage A: Fused L2/L3 `(257 x 641)` per `2.63 MiB` block (`255` parallel blocks!) —
+        //            eliminates `672 MiB` DRAM round-trip between `p=641` and `p=257`!
+        //   Stage B: Fused L1d `(5 x 17 x 3 = 255)` 3D DFT inside a `16.3 KiB` `[K8; 255]` tile —
+        //            replaces THREE `672 MiB` DRAM sweeps (`153 ms`) with ONE (`~48 ms`)!
+        if self.factors.as_slice() == [5, 17, 3, 257, 641] {
+            let td_a = std::time::Instant::now();
+            let k641 = &self.kernels[4];
+            let k257 = &self.kernels[3];
+            const BLK257X641: usize = 257 * 641;
+            buf.par_chunks_mut(BLK257X641).for_each_init(
+                || {
+                    (
+                        vec![K8::ZERO; 641],
+                        vec![K8::ZERO; 641],
+                        vec![K::ZERO; 641],
+                        vec![K::ZERO; 641],
+                        RaderScratchK8::new(),
+                    )
+                },
+                |(inp8, out8, tmp_in, tmp_out, rsc), blk| {
+                    // 1. All 257 length-641 rows (`64` batches of 4 rows in `K8` + 1 tail row!)
+                    for r4 in 0..64 {
+                        let base0 = (r4 * 4) * 641;
+                        let base1 = base0 + 641;
+                        let base2 = base1 + 641;
+                        let base3 = base2 + 641;
+                        let mut any_nz = false;
+                        for k in 0..641 {
+                            let a0 = blk[base0 + k];
+                            let a1 = blk[base1 + k];
+                            let a2 = blk[base2 + k];
+                            let a3 = blk[base3 + k];
+                            let v = K8([
+                                a0[0].0, a0[1].0, a1[0].0, a1[1].0, a2[0].0, a2[1].0, a3[0].0,
+                                a3[1].0,
+                            ]);
+                            any_nz |= v != K8::ZERO;
+                            inp8[k] = v;
+                        }
+                        if any_nz {
+                            k641.dft_k8(&inp8[..641], &mut out8[..641], rsc);
+                            for j in 0..641 {
+                                let o = out8[j].0;
+                                blk[base0 + j] = [K(o[0]), K(o[1])];
+                                blk[base1 + j] = [K(o[2]), K(o[3])];
+                                blk[base2 + j] = [K(o[4]), K(o[5])];
+                                blk[base3 + j] = [K(o[6]), K(o[7])];
+                            }
+                        }
+                    }
+                    // Tail row 256
+                    let base_tail = 256 * 641;
+                    for lane in 0..2 {
+                        let mut any_nz = false;
+                        for k in 0..641 {
+                            tmp_in[k] = blk[base_tail + k][lane];
+                            any_nz |= tmp_in[k] != K::ZERO;
+                        }
+                        if any_nz {
+                            k641.dft(&tmp_in[..641], &mut tmp_out[..641]);
+                            for j in 0..641 {
+                                blk[base_tail + j][lane] = tmp_out[j];
+                            }
+                        }
+                    }
+
+                    // 2. Immediately transform all 641 length-257 columns while `blk` (`2.63 MiB`) is HOT in L2/L3!
+                    let mut inner = 0usize;
+                    while inner + 4 <= 641 {
+                        for k in 0..257 {
+                            let s = &blk[k * 641 + inner..k * 641 + inner + 4];
+                            inp8[k] = K8([
+                                s[0][0].0, s[0][1].0, s[1][0].0, s[1][1].0, s[2][0].0, s[2][1].0,
+                                s[3][0].0, s[3][1].0,
+                            ]);
+                        }
+                        k257.dft_k8(&inp8[..257], &mut out8[..257], rsc);
+                        for j in 0..257 {
+                            let o = out8[j].0;
+                            let d = &mut blk[j * 641 + inner..j * 641 + inner + 4];
+                            d[0] = [K(o[0]), K(o[1])];
+                            d[1] = [K(o[2]), K(o[3])];
+                            d[2] = [K(o[4]), K(o[5])];
+                            d[3] = [K(o[6]), K(o[7])];
+                        }
+                        inner += 4;
+                    }
+                    // Tail column 640
+                    for lane in 0..2 {
+                        for k in 0..257 {
+                            tmp_in[k] = blk[k * 641 + 640][lane];
+                        }
+                        k257.dft(&tmp_in[..257], &mut tmp_out[..257]);
+                        for j in 0..257 {
+                            blk[j * 641 + 640][lane] = tmp_out[j];
+                        }
+                    }
+                },
+            );
+            let t_a = td_a.elapsed().as_secs_f64() * 1e3;
+
+            // Stage B: Fused L1d `(5 x 17 x 3 = 255)` 3D DFT across all `164,737` inner coords in ONE DRAM pass!
+            let td_b = std::time::Instant::now();
+            let k3 = &self.kernels[2];
+            let k17 = &self.kernels[1];
+            let k5 = &self.kernels[0];
+            let ptr_addr = buf.as_mut_ptr() as usize;
+            let n_groups4 = BLK257X641 / 4; // 41,184 groups of 4 `[K; 2]` (= 1 `K8`) + 1 tail!
+            let tile_groups = 64usize;
+            let num_tiles = n_groups4.div_ceil(tile_groups);
+            (0..num_tiles).into_par_iter().for_each_init(
+                || {
+                    (
+                        vec![K8::ZERO; 255],
+                        [K8::ZERO; 17],
+                        [K8::ZERO; 17],
+                        RaderScratchK8::new(),
+                    )
+                },
+                |(cube, tmp_in8, tmp_out8, rsc), tile_id| {
+                    let ptr = ptr_addr as *mut [K; 2];
+                    let g_start = tile_id * tile_groups;
+                    let g_end = (g_start + tile_groups).min(n_groups4);
+                    for g in g_start..g_end {
+                        let u = g * 4;
+                        // Gather `[K8; 255]` (`16.3 KiB` — 100% L1d resident!)
+                        for i in 0..255 {
+                            let base = i * BLK257X641 + u;
+                            cube[i] = unsafe {
+                                let s0 = *ptr.add(base);
+                                let s1 = *ptr.add(base + 1);
+                                let s2 = *ptr.add(base + 2);
+                                let s3 = *ptr.add(base + 3);
+                                K8([
+                                    s0[0].0, s0[1].0, s1[0].0, s1[1].0, s2[0].0, s2[1].0,
+                                    s3[0].0, s3[1].0,
+                                ])
+                            };
+                        }
+                        // Dim 2 (`p = 3`, stride 1 in `cube`: 85 contiguous triples!)
+                        for blk in 0..85 {
+                            let off = blk * 3;
+                            k3.dft_k8(&cube[off..off + 3], &mut tmp_out8[..3], rsc);
+                            cube[off] = tmp_out8[0];
+                            cube[off + 1] = tmp_out8[1];
+                            cube[off + 2] = tmp_out8[2];
+                        }
+                        // Dim 1 (`p = 17`, stride 3 in `cube`: 5 blocks * 3 inner = 15 DFT-17s!)
+                        for b5 in 0..5 {
+                            let base5 = b5 * 51;
+                            for r3 in 0..3 {
+                                for k in 0..17 {
+                                    tmp_in8[k] = cube[base5 + k * 3 + r3];
+                                }
+                                k17.dft_k8(&tmp_in8[..17], &mut tmp_out8[..17], rsc);
+                                for j in 0..17 {
+                                    cube[base5 + j * 3 + r3] = tmp_out8[j];
+                                }
+                            }
+                        }
+                        // Dim 0 (`p = 5`, stride 51 in `cube`: 51 DFT-5s!)
+                        for r51 in 0..51 {
+                            for k in 0..5 {
+                                tmp_in8[k] = cube[k * 51 + r51];
+                            }
+                            k5.dft_k8(&tmp_in8[..5], &mut tmp_out8[..5], rsc);
+                            for j in 0..5 {
+                                cube[j * 51 + r51] = tmp_out8[j];
+                            }
+                        }
+                        // Scatter `[K8; 255]` back to `buf` ONCE!
+                        for i in 0..255 {
+                            let base = i * BLK257X641 + u;
+                            let o = cube[i].0;
+                            unsafe {
+                                *ptr.add(base) = [K(o[0]), K(o[1])];
+                                *ptr.add(base + 1) = [K(o[2]), K(o[3])];
+                                *ptr.add(base + 2) = [K(o[4]), K(o[5])];
+                                *ptr.add(base + 3) = [K(o[6]), K(o[7])];
+                            }
+                        }
+                    }
+                },
+            );
+            // Tail `u = 164,736` (1 single `[K; 2]` fiber of length 255!)
+            {
+                let u = BLK257X641 - 1;
+                let mut cube = [[K::ZERO; 2]; 255];
+                for i in 0..255 {
+                    cube[i] = buf[i * BLK257X641 + u];
+                }
+                let mut ti = [K::ZERO; 17];
+                let mut to = [K::ZERO; 17];
+                for lane in 0..2 {
+                    for blk in 0..85 {
+                        let off = blk * 3;
+                        for k in 0..3 {
+                            ti[k] = cube[off + k][lane];
+                        }
+                        k3.dft(&ti[..3], &mut to[..3]);
+                        for j in 0..3 {
+                            cube[off + j][lane] = to[j];
+                        }
+                    }
+                    for b5 in 0..5 {
+                        let base5 = b5 * 51;
+                        for r3 in 0..3 {
+                            for k in 0..17 {
+                                ti[k] = cube[base5 + k * 3 + r3][lane];
+                            }
+                            k17.dft(&ti[..17], &mut to[..17]);
+                            for j in 0..17 {
+                                cube[base5 + j * 3 + r3][lane] = to[j];
+                            }
+                        }
+                    }
+                    for r51 in 0..51 {
+                        for k in 0..5 {
+                            ti[k] = cube[k * 51 + r51][lane];
+                        }
+                        k5.dft(&ti[..5], &mut to[..5]);
+                        for j in 0..5 {
+                            cube[j * 51 + r51][lane] = to[j];
+                        }
+                    }
+                }
+                for i in 0..255 {
+                    buf[i * BLK257X641 + u] = cube[i];
+                }
+            }
+            if prof {
+                eprintln!(
+                    "      [pfa2-fused] zero={:.1}ms scatter={:.1}ms blk_641x257={:.1}ms l1d_255={:.1}ms",
+                    t_zero,
+                    t_scatter,
+                    t_a,
+                    td_b.elapsed().as_secs_f64() * 1e3
+                );
+            }
+            return;
+        }
+
+        let mut dim_ms = [0.0f64; 8];
+        // 2. Transform all 5 axes using `K8` on 4 `[K; 2]` pairs (`= 8 K`) simultaneously!
+        for dim in (0..r).rev() {
+            let td = std::time::Instant::now();
+            let p = self.factors[dim];
+            let stride = self.strides[dim];
+            let block_size = p * stride;
+            let outer = self.n / block_size;
+            let kernel = &self.kernels[dim];
+
+            if stride == 1 {
+                // Batch 4 consecutive blocks of `[K; 2]` (= 8 independent length-`p` transforms!) into ONE `K8`!
+                buf.par_chunks_mut(block_size * 4).for_each_init(
+                    || {
+                        (
+                            vec![K8::ZERO; p],
+                            vec![K8::ZERO; p],
+                            vec![K::ZERO; p],
+                            vec![K::ZERO; p],
+                            RaderScratchK8::new(),
+                        )
+                    },
+                    |(inp8, out8, tmp_in, tmp_out, rsc), chunk| {
+                        let count = chunk.len() / block_size;
+                        if count == 4 {
+                            let mut any_nz = false;
+                            for k in 0..p {
+                                let a0 = chunk[k];
+                                let a1 = chunk[block_size + k];
+                                let a2 = chunk[2 * block_size + k];
+                                let a3 = chunk[3 * block_size + k];
+                                let v = K8([
+                                    a0[0].0, a0[1].0, a1[0].0, a1[1].0, a2[0].0, a2[1].0, a3[0].0,
+                                    a3[1].0,
+                                ]);
+                                any_nz |= v != K8::ZERO;
+                                inp8[k] = v;
+                            }
+                            if any_nz {
+                                kernel.dft_k8(inp8, out8, rsc);
+                                for j in 0..p {
+                                    let o = out8[j].0;
+                                    chunk[j] = [K(o[0]), K(o[1])];
+                                    chunk[block_size + j] = [K(o[2]), K(o[3])];
+                                    chunk[2 * block_size + j] = [K(o[4]), K(o[5])];
+                                    chunk[3 * block_size + j] = [K(o[6]), K(o[7])];
+                                }
+                            }
+                        } else {
+                            for blk in chunk.chunks_mut(block_size) {
+                                for lane in 0..2 {
+                                    let mut any_nz = false;
+                                    for k in 0..p {
+                                        tmp_in[k] = blk[k][lane];
+                                        any_nz |= tmp_in[k] != K::ZERO;
+                                    }
+                                    if any_nz {
+                                        kernel.dft(tmp_in, tmp_out);
+                                        for j in 0..p {
+                                            blk[j][lane] = tmp_out[j];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                );
+            } else if outer >= 16 {
+                buf.par_chunks_mut(block_size).for_each_init(
+                    || {
+                        (
+                            vec![K8::ZERO; p],
+                            vec![K8::ZERO; p],
+                            vec![K::ZERO; p],
+                            vec![K::ZERO; p],
+                            RaderScratchK8::new(),
+                        )
+                    },
+                    |(inp8, out8, tmp_in, tmp_out, rsc), blk| {
+                        let mut inner = 0usize;
+                        while inner + 4 <= stride {
+                            let mut any_nz = false;
+                            for k in 0..p {
+                                let s = &blk[k * stride + inner..k * stride + inner + 4];
+                                let v = K8([
+                                    s[0][0].0, s[0][1].0, s[1][0].0, s[1][1].0, s[2][0].0,
+                                    s[2][1].0, s[3][0].0, s[3][1].0,
+                                ]);
+                                any_nz |= v != K8::ZERO;
+                                inp8[k] = v;
+                            }
+                            if any_nz {
+                                kernel.dft_k8(inp8, out8, rsc);
+                                for j in 0..p {
+                                    let o = out8[j].0;
+                                    let d = &mut blk[j * stride + inner..j * stride + inner + 4];
+                                    d[0] = [K(o[0]), K(o[1])];
+                                    d[1] = [K(o[2]), K(o[3])];
+                                    d[2] = [K(o[4]), K(o[5])];
+                                    d[3] = [K(o[6]), K(o[7])];
+                                }
+                            }
+                            inner += 4;
+                        }
+                        if inner < stride {
+                            for i in inner..stride {
+                                for lane in 0..2 {
+                                    let mut any_nz = false;
+                                    for k in 0..p {
+                                        tmp_in[k] = blk[k * stride + i][lane];
+                                        any_nz |= tmp_in[k] != K::ZERO;
+                                    }
+                                    if any_nz {
+                                        kernel.dft(tmp_in, tmp_out);
+                                        for j in 0..p {
+                                            blk[j * stride + i][lane] = tmp_out[j];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                );
+            } else {
+                let tile_cols = 256usize;
+                let num_tiles = stride.div_ceil(tile_cols);
+                for blk in buf.chunks_mut(block_size) {
+                    let ptr_addr = blk.as_mut_ptr() as usize;
+                    (0..num_tiles).into_par_iter().for_each_init(
+                        || {
+                            (
+                                vec![K8::ZERO; p],
+                                vec![K8::ZERO; p],
+                                vec![K::ZERO; p],
+                                vec![K::ZERO; p],
+                                RaderScratchK8::new(),
+                            )
+                        },
+                        |(inp8, out8, tmp_in, tmp_out, rsc), tile_id| {
+                            let start = tile_id * tile_cols;
+                            let end = (start + tile_cols).min(stride);
+                            let ptr = ptr_addr as *mut [K; 2];
+                            let mut inner = start;
+                            while inner + 4 <= end {
+                                let mut any_nz = false;
+                                for k in 0..p {
+                                    let base = k * stride + inner;
+                                    let v = unsafe {
+                                        let s0 = *ptr.add(base);
+                                        let s1 = *ptr.add(base + 1);
+                                        let s2 = *ptr.add(base + 2);
+                                        let s3 = *ptr.add(base + 3);
+                                        K8([
+                                            s0[0].0, s0[1].0, s1[0].0, s1[1].0, s2[0].0, s2[1].0,
+                                            s3[0].0, s3[1].0,
+                                        ])
+                                    };
+                                    any_nz |= v != K8::ZERO;
+                                    inp8[k] = v;
+                                }
+                                if any_nz {
+                                    kernel.dft_k8(inp8, out8, rsc);
+                                    for j in 0..p {
+                                        let base = j * stride + inner;
+                                        let o = out8[j].0;
+                                        unsafe {
+                                            *ptr.add(base) = [K(o[0]), K(o[1])];
+                                            *ptr.add(base + 1) = [K(o[2]), K(o[3])];
+                                            *ptr.add(base + 2) = [K(o[4]), K(o[5])];
+                                            *ptr.add(base + 3) = [K(o[6]), K(o[7])];
+                                        }
+                                    }
+                                }
+                                inner += 4;
+                            }
+                            if inner < end {
+                                for i in inner..end {
+                                    for lane in 0..2 {
+                                        for k in 0..p {
+                                            tmp_in[k] = unsafe { (*ptr.add(k * stride + i))[lane] };
+                                        }
+                                        kernel.dft(tmp_in, tmp_out);
+                                        for j in 0..p {
+                                            unsafe {
+                                                (*ptr.add(j * stride + i))[lane] = tmp_out[j];
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    );
+                }
+            }
+            dim_ms[dim] = td.elapsed().as_secs_f64() * 1e3;
+        }
+        if prof {
+            eprintln!(
+                "      [pfa2] zero={:.1}ms scatter={:.1}ms dims={:?}({:.1?})",
+                t_zero,
+                t_scatter,
+                self.factors,
+                &dim_ms[..r]
+            );
+        }
+    }
+
     /// Encode polynomial `coeffs` into CRT-grid codeword using Rayon + 8-way `VPCLMULQDQ` tiling.
     /// Executes axes from innermost (`stride = 1`, L1-resident!) to outermost so large transforms
     /// (`641`, `257`) have maximum cache locality!
@@ -1308,6 +1868,14 @@ mod tests {
             let expected = horner_eval_k(&coeffs2, pfa_163k.gamma.pow(j as u64));
             assert_eq!(pfa_163k.eval_at_power(&grid2, j), expected);
         }
+        // Verify 2-lane interleaved `[K; 2]` PFA matches 1-lane PFA bit-exact!
+        let coeffs2b = rand_coeffs(2048, 0x1357_2468_ace0_bdf1);
+        let grid2b = pfa_163k.encode_crt_grid(&coeffs2b);
+        let mut g_interleaved = vec![[K::ZERO; 2]; pfa_163k.n];
+        pfa_163k.encode_crt_grid_2lanes_into(&coeffs2, &coeffs2b, &mut g_interleaved);
+        for i in 0..pfa_163k.n {
+            assert_eq!(g_interleaved[i], [grid2[i], grid2b[i]]);
+        }
     }
 
     #[test]
@@ -1331,6 +1899,16 @@ mod tests {
         ] {
             let expected = horner_eval_k(&coeffs, pfa.gamma.pow(j as u64));
             assert_eq!(pfa.eval_at_power(&grid, j), expected);
+        }
+        // Verify fused 2-lane `[5, 17, 3, 257, 641]` encoder matches Horner bit-exact!
+        let coeffs_b = rand_coeffs(16_384, 0x0123_4567_89ab_cdef);
+        let mut grid2: Vec<[K; 2]> =
+            unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(pfa.n) };
+        pfa.encode_crt_grid_2lanes_into(&coeffs, &coeffs_b, &mut grid2);
+        for &j in &[0usize, 1, 2, 51, 257, 641, 65_535, 1_000_000, 21_003_967, 42_007_934] {
+            let idx = pfa.crt_index(j);
+            assert_eq!(grid2[idx][0], horner_eval_k(&coeffs, pfa.gamma.pow(j as u64)));
+            assert_eq!(grid2[idx][1], horner_eval_k(&coeffs_b, pfa.gamma.pow(j as u64)));
         }
     }
 }

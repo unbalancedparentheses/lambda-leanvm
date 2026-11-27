@@ -420,6 +420,16 @@ impl E256 {
         Self::new(new_c0, self.c1)
     }
 
+    /// Exact characteristic-2 square root `self^(2^255) = (self^(2^128))^(2^127)` in `GF(2^256)`.
+    #[inline]
+    pub fn sqrt(self) -> Self {
+        let mut v = self.frobenius();
+        for _ in 0..127 {
+            v = v.square();
+        }
+        v
+    }
+
     pub fn pow(self, mut exp: u64) -> Self {
         let mut base = self;
         let mut acc = Self::ONE;
@@ -1033,6 +1043,7 @@ mod tests {
             assert_eq!((a * b) * c, a * (b * c));
             assert_eq!(a * (b + c), a * b + a * c);
             assert_eq!(a * a, a.square());
+            assert_eq!(a.sqrt().square(), a);
             assert_eq!(a * a.inv(), E256::ONE);
             let f128 = (0..128).fold(a, |v, _| v.square());
             assert_eq!(a.frobenius(), f128);

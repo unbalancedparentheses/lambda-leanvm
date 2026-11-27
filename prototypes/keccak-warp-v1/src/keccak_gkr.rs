@@ -1630,42 +1630,63 @@ fn words_to_e256(w: [u64; 4]) -> E256 {
     E256::from_limbs(w)
 }
 
-/// Branchless AVX-512 masked XOR: for `z in 0..64`, if `(bits >> z) & 1 == 1`, `dst[z] ^= e`!
-/// 32 single-cycle masked `vpxorq` ops vs 32 mispredicted branches (~15x faster!).
+/// Build an 8-table 256-entry M4RI-8 byte-sum LUT for up to 64 `E256` weights (`64 KiB`, L2-hot!).
 #[inline(always)]
-fn xor_bits_e256_64(dst: &mut [[u64; 4]; 64], #[allow(unused_mut)] mut bits: u64, e: [u64; 4]) {
-    if bits == 0 {
-        return;
-    }
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
-    unsafe {
-        use core::arch::x86_64::*;
-        const MASK2: [__mmask8; 4] = [0x00, 0x0F, 0xF0, 0xFF];
-        let e2 = _mm512_broadcast_i64x4(_mm256_loadu_si256(e.as_ptr().cast()));
-        let ptr = dst.as_mut_ptr().cast::<u64>();
-        for k in 0..32usize {
-            let m = MASK2[((bits >> (k << 1)) & 3) as usize];
-            let p = ptr.add(k << 3).cast();
-            let cur = _mm512_loadu_si512(p);
-            let nxt = _mm512_mask_xor_epi64(cur, m, cur, e2);
-            _mm512_storeu_si512(p, nxt);
-        }
-        return;
-    }
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
-    {
-        while bits != 0 {
-            let z = bits.trailing_zeros() as usize;
-            dst[z][0] ^= e[0];
-            dst[z][1] ^= e[1];
-            dst[z][2] ^= e[2];
-            dst[z][3] ^= e[3];
-            bits &= bits - 1;
+fn build_m4ri8_eq_lut(eq_slice: &[E256], lut: &mut [[[u64; 4]; 256]; 8]) {
+    let n = eq_slice.len().min(64);
+    for b in 0..8 {
+        lut[b][0] = [0u64; 4];
+        for bit in 0..8 {
+            let idx = (b << 3) | bit;
+            let w = if idx < n {
+                e256_to_words(eq_slice[idx])
+            } else {
+                [0u64; 4]
+            };
+            let step = 1usize << bit;
+            for j in 0..step {
+                let prev = lut[b][j];
+                lut[b][step + j] = [
+                    prev[0] ^ w[0],
+                    prev[1] ^ w[1],
+                    prev[2] ^ w[2],
+                    prev[3] ^ w[3],
+                ];
+            }
         }
     }
 }
 
-/// Fused single-pass fold of `SLOT_MID_BASE..+32` AND `out_base..+out_count` (reads witness ONCE!).
+/// Accumulate `sum_{t < 64} bit_z(vals[t]) * eq[t]` for all `z in 0..64` via AVX-512 `transpose64` + M4RI-8 LUT!
+/// `10-20x` fewer AVX-512 ops than per-row `xor_bits_e256_64`!
+#[inline(always)]
+fn accum_transposed_m4ri8(
+    acc: &mut [[u64; 4]; 64],
+    vals: &mut [u64; 64],
+    lut: &[[[u64; 4]; 256]; 8],
+) {
+    crate::keccak_gkr_hc2::transpose64(vals);
+    for z in 0..64 {
+        let m = vals[z];
+        if m == 0 {
+            continue;
+        }
+        let t0 = lut[0][(m & 0xff) as usize];
+        let t1 = lut[1][((m >> 8) & 0xff) as usize];
+        let t2 = lut[2][((m >> 16) & 0xff) as usize];
+        let t3 = lut[3][((m >> 24) & 0xff) as usize];
+        let t4 = lut[4][((m >> 32) & 0xff) as usize];
+        let t5 = lut[5][((m >> 40) & 0xff) as usize];
+        let t6 = lut[6][((m >> 48) & 0xff) as usize];
+        let t7 = lut[7][(m >> 56) as usize];
+        let dst = &mut acc[z];
+        for k in 0..4 {
+            dst[k] ^= t0[k] ^ t1[k] ^ t2[k] ^ t3[k] ^ t4[k] ^ t5[k] ^ t6[k] ^ t7[k];
+        }
+    }
+}
+
+/// Fused single-pass fold of `SLOT_MID_BASE..+32` AND `out_base..+out_count` using AVX-512 `transpose64` + M4RI-8!
 fn fold_perm_bits_mid_and_out(
     view: WitnessView<'_>,
     eq_perm: &[E256],
@@ -1674,26 +1695,53 @@ fn fold_perm_bits_mid_and_out(
 ) -> (Vec<[E256; 64]>, Vec<[E256; 64]>) {
     let n_perms = eq_perm.len();
     let chunk = (n_perms / (rayon::current_num_threads() * 2)).clamp(64, 16384);
+    let chunk = ((chunk + 63) & !63).max(64);
     let (mid_raw, out_raw) = eq_perm
         .par_chunks(chunk)
         .enumerate()
         .fold(
-            || (vec![[[0u64; 4]; 64]; 32], vec![[[0u64; 4]; 64]; out_count]),
-            |(mut m_acc, mut o_acc), (cid, eq_c)| {
+            || {
+                (
+                    vec![[[0u64; 4]; 64]; 32],
+                    vec![[[0u64; 4]; 64]; out_count],
+                    Box::new([[[0u64; 4]; 256]; 8]),
+                    vec![[0u64; 64]; 25 + out_count],
+                )
+            },
+            |(mut m_acc, mut o_acc, mut lut, mut cols64), (cid, eq_c)| {
                 let p0 = cid * chunk;
-                for (off, &e) in eq_c.iter().enumerate() {
-                    let ew = e256_to_words(e);
-                    let row = view.row(p0 + off);
+                let mut off = 0usize;
+                while off < eq_c.len() {
+                    let take = (eq_c.len() - off).min(64);
+                    build_m4ri8_eq_lut(&eq_c[off..off + take], &mut lut);
+                    for l in 0..(25 + out_count) {
+                        cols64[l].fill(0);
+                    }
+                    for t in 0..take {
+                        let row = view.row(p0 + off + t);
+                        for lane in 0..out_count {
+                            cols64[lane][t] = row[out_base + lane].0;
+                        }
+                        for lane in 0..25 {
+                            cols64[out_count + lane][t] = row[SLOT_MID_BASE + lane].0;
+                        }
+                    }
                     for lane in 0..out_count {
-                        xor_bits_e256_64(&mut o_acc[lane], row[out_base + lane].0, ew);
+                        accum_transposed_m4ri8(&mut o_acc[lane], &mut cols64[lane], &lut);
                     }
                     for lane in 0..25 {
-                        xor_bits_e256_64(&mut m_acc[lane], row[SLOT_MID_BASE + lane].0, ew);
+                        accum_transposed_m4ri8(
+                            &mut m_acc[lane],
+                            &mut cols64[out_count + lane],
+                            &lut,
+                        );
                     }
+                    off += take;
                 }
-                (m_acc, o_acc)
+                (m_acc, o_acc, lut, cols64)
             },
         )
+        .map(|(m, o, _, _)| (m, o))
         .reduce(
             || (vec![[[0u64; 4]; 64]; 32], vec![[[0u64; 4]; 64]; out_count]),
             |(mut ma, mut oa), (mb, ob)| {
@@ -1727,44 +1775,60 @@ fn fold_perm_bits_mid_and_out(
 
 /// Compute `T[i][seg][lane][z] = sum_{pack} eq_pack[pack] * bit_z(Q((pack<<4)|i, (seg<<5)|lane))`
 /// for `i in 0..16, seg in 0..2, lane in 0..32` (`1,024` entries of `[E256; 64]`).
-/// L2-cache-tiled (`64`-pack sub-tiles so `acc_i` = `128 KiB` stays 100% L2-resident!) + branchless AVX-512 `MASK2`!
+/// Uses 64-pack tiles + AVX-512 `transpose64` + M4RI-8 `eq_pack` LUT (`~10x` faster!).
 fn fold_pack_bits_1024(view: WitnessView<'_>, eq_pack: &[E256]) -> Vec<[E256; 64]> {
     let n_packs = eq_pack.len();
     let chunk_packs = (n_packs / (rayon::current_num_threads() * 2)).clamp(64, 4096);
+    let chunk_packs = ((chunk_packs + 63) & !63).max(64);
     let raw = eq_pack
         .par_chunks(chunk_packs)
         .enumerate()
         .fold(
-            || vec![[[0u64; 4]; 64]; 1024],
-            |mut acc, (cid, eq_chunk)| {
+            || {
+                (
+                    vec![[[0u64; 4]; 64]; 1024],
+                    Box::new([[[0u64; 4]; 256]; 8]),
+                    vec![[0u64; 64]; 64],
+                )
+            },
+            |(mut acc, mut lut, mut slot_cols), (cid, eq_chunk)| {
                 let p_base = cid * chunk_packs;
                 let mut tile_off = 0usize;
                 while tile_off < eq_chunk.len() {
                     let tile_len = (eq_chunk.len() - tile_off).min(64);
-                    let mut eq_w = [[0u64; 4]; 64];
-                    for t in 0..tile_len {
-                        eq_w[t] = e256_to_words(eq_chunk[tile_off + t]);
-                    }
+                    build_m4ri8_eq_lut(&eq_chunk[tile_off..tile_off + tile_len], &mut lut);
                     let tile_p0 = p_base + tile_off;
-                    // `i`-outer over a 64-pack tile (`512 KiB` of witness fits in L2!) keeps `acc[i]` (`128 KiB`) hot in L2!
                     for i in 0..16 {
                         let i_base = i << 6;
+                        for s in 0..64 {
+                            slot_cols[s].fill(0);
+                        }
                         for t in 0..tile_len {
                             let row = view.row(((tile_p0 + t) << 4) | i);
-                            let ew = eq_w[t];
                             for slot in 0..64 {
-                                let bits = row[slot].0;
-                                if bits != 0 {
-                                    xor_bits_e256_64(&mut acc[i_base + slot], bits, ew);
-                                }
+                                slot_cols[slot][t] = row[slot].0;
+                            }
+                        }
+                        for slot in 0..64 {
+                            let mut any = 0u64;
+                            for t in 0..tile_len {
+                                any |= slot_cols[slot][t];
+                            }
+                            if any != 0 {
+                                accum_transposed_m4ri8(
+                                    &mut acc[i_base + slot],
+                                    &mut slot_cols[slot],
+                                    &lut,
+                                );
                             }
                         }
                     }
                     tile_off += tile_len;
                 }
-                acc
+                (acc, lut, slot_cols)
             },
         )
+        .map(|(acc, _, _)| acc)
         .reduce(
             || vec![[[0u64; 4]; 64]; 1024],
             |mut a, b| {
@@ -1809,7 +1873,8 @@ pub fn prove_keccak_gkr_mode(
     tr: &mut Transcript,
 ) -> (KeccakGkrProof, GkrBitSliceClaims) {
     let slice = [witness_k];
-    prove_keccak_gkr_mode_view(WitnessView::multi(&slice, b), b, mode, tr)
+    let (proof, claims, _arena) = prove_keccak_gkr_mode_view(WitnessView::multi(&slice, b), b, mode, tr);
+    (proof, claims)
 }
 
 /// Run ONE single Depth-12 Standard 24-Round Keccak-f[1600] GKR across `M = 2^{m_log}` equal-height
@@ -1819,6 +1884,15 @@ pub fn prove_keccak_gkr_batched(
     b_per_batch: usize,
     tr: &mut Transcript,
 ) -> (KeccakGkrProof, GkrBitSliceClaims) {
+    let (proof, claims, _arena) = prove_keccak_gkr_batched_with_arena(witnesses_k, b_per_batch, tr);
+    (proof, claims)
+}
+
+pub fn prove_keccak_gkr_batched_with_arena(
+    witnesses_k: &[&[K]],
+    b_per_batch: usize,
+    tr: &mut Transcript,
+) -> (KeccakGkrProof, GkrBitSliceClaims, Option<Vec<E256>>) {
     let m = witnesses_k.len();
     assert!(m.is_power_of_two() && m >= 1);
     let b_tot = b_per_batch + m.trailing_zeros() as usize;
@@ -1835,7 +1909,7 @@ fn prove_keccak_gkr_mode_view(
     b: usize,
     mode: GkrOutMode,
     tr: &mut Transcript,
-) -> (KeccakGkrProof, GkrBitSliceClaims) {
+) -> (KeccakGkrProof, GkrBitSliceClaims, Option<Vec<E256>>) {
     assert!(b >= 4);
     let n_perms = 1usize << b;
     let n_packs = 1usize << (b - 4);
@@ -2047,6 +2121,7 @@ fn prove_keccak_gkr_mode_view(
     let mut claim_cur = c_mid + alpha_seg * c_out;
     let mut layers = Vec::with_capacity(12);
 
+    let mut reusable_arena: Option<Vec<E256>> = None;
     if b >= 9 {
         use crate::keccak_gkr_hc2::{BlockWitness, ScratchE256, prove_layer_hc2};
         let prof = std::env::var_os("KWARP_PROF").is_some();
@@ -2059,6 +2134,7 @@ fn prove_keccak_gkr_mode_view(
         let t_layers = std::time::Instant::now();
         let mut prev_drop: Option<std::thread::JoinHandle<()>> = None;
         for d in 0..12usize {
+            bw.prepare_layer(view, d);
             let lam0: &[E256] = if d == 0 { &lambda_mid } else { &lam_cur };
             let lam1: &[E256] = if d == 0 { &lambda_out } else { &lam_cur };
             let (g_poly, pack_msgs, d0_seg_msg, pos_msgs, evals, f_pack_lsb, f_pos, w_next, beta, next_claim) =
@@ -2130,7 +2206,7 @@ fn prove_keccak_gkr_mode_view(
         if let Some(h) = prev_drop.take() {
             let _ = h.join();
         }
-        drop(bw);
+        reusable_arena = bw.into_arena();
         drop(scratch);
         if prof {
             eprintln!(
@@ -2570,7 +2646,7 @@ fn prove_keccak_gkr_mode_view(
         p_end,
         s_end,
     };
-    (proof, claims)
+    (proof, claims, reusable_arena)
 }
 
 /// Standalone verifier for the 12-layer Depth-12 Standard 24-Round Keccak-f[1600] GKR (XMSS 2-lane)!
@@ -3871,11 +3947,27 @@ impl BatchedWeightSpec {
         sh: &BatchedSharedTables,
         witness_k: &[K],
     ) -> (Vec<E256>, E256, E256) {
+        let total_len = (1usize << self.b) * SLOTS_PER_PERM;
+        let mut w: Vec<E256> = unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(total_len) };
+        let (s0, s2) = self.materialize_batch_weight_and_r0_into(m, sh, witness_k, &mut w);
+        (w, s0, s2)
+    }
+
+    /// Zero-allocation fused weight materialization + WARP Round 0 sumcheck directly into an
+    /// already-faulted `&mut [E256]` slice (reused from GKR's `BlockWitness` arena!).
+    pub fn materialize_batch_weight_and_r0_into(
+        &self,
+        m: usize,
+        sh: &BatchedSharedTables,
+        witness_k: &[K],
+        w: &mut [E256],
+    ) -> (E256, E256) {
         let n_perms = 1usize << self.b;
         let half_perms = n_perms / 2;
         let total_len = n_perms * SLOTS_PER_PERM;
         let half = total_len / 2;
         debug_assert_eq!(witness_k.len(), total_len);
+        debug_assert_eq!(w.len(), total_len);
         let cm = sh.eq_mid_b[m];
         let co = self.eta * sh.eq_out_b[m];
         let ce = self.eta.square() * sh.eq_end_b[m];
@@ -3884,13 +3976,19 @@ impl BatchedWeightSpec {
         let w_wire = self.w_wire * sh.eq_wire_b[m];
         let wp = self.w_pub * sh.eq_pub_b[m];
 
-        let mut w: Vec<E256> = unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(total_len) };
         let mid_s4: [E256x4; 16] =
             core::array::from_fn(|c| E256x4::from_slice(&sh.eq_mid_s[c * 4..]));
         let out_s4: [E256x4; 16] =
             core::array::from_fn(|c| E256x4::from_slice(&sh.eq_out_s[c * 4..]));
         let end_s4: [E256x4; 16] =
             core::array::from_fn(|c| E256x4::from_slice(&sh.eq_end_s[c * 4..]));
+
+        // Exact structural sparsity of `eq_mid_s` (`s5=1` -> `0..32` ALL ZERO!) and `eq_out_s`
+        // (`SLOT_OUT0=26, SLOT_OUT1=27` -> ONLY `c == 6` non-zero!): cuts `48 -> 25` `E256x4` muls/row!
+        let mid_nz: [bool; 16] =
+            core::array::from_fn(|c| (0..4).any(|k| sh.eq_mid_s[c * 4 + k] != E256::ZERO));
+        let out_nz: [bool; 16] =
+            core::array::from_fn(|c| (0..4).any(|k| sh.eq_out_s[c * 4 + k] != E256::ZERO));
 
         let (w_lo, w_hi) = w.split_at_mut(half);
         let (f_lo, f_hi) = witness_k.split_at(half);
@@ -3900,10 +3998,14 @@ impl BatchedWeightSpec {
             let op4 = E256x4::splat(co * sh.eq_out_p[t]);
             let ep4 = E256x4::splat(ce * sh.eq_end_p[t]);
             for c in 0..16 {
-                mp4.mul(mid_s4[c])
-                    .mul_acc(op4, out_s4[c])
-                    .mul_acc(ep4, end_s4[c])
-                    .write_slice(&mut row[c * 4..]);
+                let mut v = ep4.mul(end_s4[c]);
+                if mid_nz[c] {
+                    v = v.mul_acc(mp4, mid_s4[c]);
+                }
+                if out_nz[c] {
+                    v = v.mul_acc(op4, out_s4[c]);
+                }
+                v.write_slice(&mut row[c * 4..]);
             }
             sh.rs_lut.apply_row64_in_place(row);
             let es = sh.eq_sh_p[t];
@@ -4013,7 +4115,7 @@ impl BatchedWeightSpec {
             }
         }
 
-        (w, s0, s2)
+        (s0, s2)
     }
 
     /// Evaluate `[W_0(r_acc), ..., W_{M-1}(r_acc)]` for ALL `M` batches in ONE shared pass (`8×` faster verifier!).
@@ -4130,6 +4232,19 @@ pub fn prove_batched_circuits(
     msgs: &[Vec<[u64; 4]>],
     tr: &mut Transcript,
 ) -> (BatchCircuitProof, BatchedWeightSpec) {
+    let (proof, spec, _arena) = prove_batched_circuits_with_arena(witnesses_k, b, pks, msgs, tr);
+    (proof, spec)
+}
+
+/// Same as `prove_batched_circuits`, also returning the already-faulted GKR `BlockWitness` arena
+/// (`Option<Vec<E256>>`) so `WARP-8` can reuse it directly for `w_tables` (ZERO `4.00 GiB` page faults!).
+pub fn prove_batched_circuits_with_arena(
+    witnesses_k: &[&[K]],
+    b: usize,
+    pks: &[Vec<DirectXmssPublicKey>],
+    msgs: &[Vec<[u64; 4]>],
+    tr: &mut Transcript,
+) -> (BatchCircuitProof, BatchedWeightSpec, Option<Vec<E256>>) {
     let m_batches = witnesses_k.len();
     assert!(m_batches.is_power_of_two() && m_batches >= 1);
     assert_eq!(pks.len(), m_batches);
@@ -4146,7 +4261,7 @@ pub fn prove_batched_circuits(
 
     // 1. Single `(b + m_log)`-height Depth-12 Standard 24-Round Keccak-f[1600] GKR!
     let t_gkr = std::time::Instant::now();
-    let (gkr_proof, gkr_claims) = prove_keccak_gkr_batched(witnesses_k, b, tr);
+    let (gkr_proof, gkr_claims, gkr_arena) = prove_keccak_gkr_batched_with_arena(witnesses_k, b, tr);
     let dt_gkr = t_gkr.elapsed();
 
     // 2. Single `(b + m_log)`-round Direct `leanXMSS` Wiring Zerocheck over `t_tot in 0..2^{b_tot}`!
@@ -4156,14 +4271,6 @@ pub fn prove_batched_circuits(
     let gw = powers_e256(gamma_w, 6);
 
     let mut eq_w = eq_table_e256(&r_wire);
-    let mut cols: [Vec<E256>; 8] = core::array::from_fn(|k| {
-        let slot = WIRE_SLOTS[k];
-        (0..n_perms_tot)
-            .into_par_iter()
-            .map(|t| E256::from(view.row(t)[slot]))
-            .collect()
-    });
-
     let eval_c = |v: [E256; 8]| -> E256 {
         let [in4, in5, in6, in7, prev0, prev1, s45, s67] = v;
         gw[0] * s45 * (in4 + prev0)
@@ -4194,7 +4301,156 @@ pub fn prove_batched_circuits(
     let mut running = E256::ZERO;
     let mut half = n_perms_tot / 2;
 
-    for _ in 0..b_tot {
+    // Round 0 directly on base-field `K` witness rows in ONE single pass over `view` (ZERO `537 MiB`
+    // initial `cols` copy, `6x` faster `K` arithmetic via `E256x4::mul_k4`, half-size `cols`!).
+    let mut cols: [Vec<E256>; 8] = if half >= 2048 {
+        let eval_c_k4 = |v: [[K; 4]; 8]| -> E256x4 {
+            let [in4, in5, in6, in7, prev0, prev1, s45, s67] = v;
+            let k0 = core::array::from_fn(|r| s45[r] * (in4[r] + prev0[r]));
+            let k1 = core::array::from_fn(|r| s45[r] * (in5[r] + prev1[r]));
+            let k2 = core::array::from_fn(|r| s67[r] * (in6[r] + prev0[r]));
+            let k3 = core::array::from_fn(|r| s67[r] * (in7[r] + prev1[r]));
+            let k4 = core::array::from_fn(|r| s45[r] * (s45[r] + K::ONE));
+            let k5 = core::array::from_fn(|r| s67[r] * (s67[r] + K::ONE));
+            gw4[0]
+                .mul_k4(k0)
+                .add(gw4[1].mul_k4(k1))
+                .add(gw4[2].mul_k4(k2))
+                .add(gw4[3].mul_k4(k3))
+                .add(gw4[4].mul_k4(k4))
+                .add(gw4[5].mul_k4(k5))
+        };
+        let (ew_lo, ew_hi) = eq_w.split_at(half);
+        let (g0, gx, gx1) = ew_lo
+            .par_chunks(4096)
+            .zip(ew_hi.par_chunks(4096))
+            .enumerate()
+            .map(|(cid, (el, eh))| {
+                let base = cid * 4096;
+                let mut a0 = E256x4::ZERO;
+                let mut ax = E256x4::ZERO;
+                let mut ax1 = E256x4::ZERO;
+                let mut i = 0;
+                while i + 4 <= el.len() {
+                    let e0 = E256x4::from_slice(&el[i..]);
+                    let de = e0.add(E256x4::from_slice(&eh[i..]));
+                    let ex = e0.add(de.times_x());
+                    let ex1 = ex.add(de);
+                    let idx0 = base + i;
+                    let idx1 = idx0 + half;
+                    let mut v0 = [[K::ZERO; 4]; 8];
+                    let mut vx = [[K::ZERO; 4]; 8];
+                    let mut vx1 = [[K::ZERO; 4]; 8];
+                    for r in 0..4 {
+                        let r0 = view.row(idx0 + r);
+                        let r1 = view.row(idx1 + r);
+                        for k in 0..8 {
+                            let s = WIRE_SLOTS[k];
+                            let c0 = r0[s];
+                            let dc = c0 + r1[s];
+                            let cx = c0 + dc * K::X;
+                            v0[k][r] = c0;
+                            vx[k][r] = cx;
+                            vx1[k][r] = cx + dc;
+                        }
+                    }
+                    a0 = a0.mul_acc(e0, eval_c_k4(v0));
+                    ax = ax.mul_acc(ex, eval_c_k4(vx));
+                    ax1 = ax1.mul_acc(ex1, eval_c_k4(vx1));
+                    i += 4;
+                }
+                (a0.hsum(), ax.hsum(), ax1.hsum())
+            })
+            .reduce(
+                || (E256::ZERO, E256::ZERO, E256::ZERO),
+                |u, v| (u.0 + v.0, u.1 + v.1, u.2 + v.2),
+            );
+        let msg = Deg3Msg { g0, gx, gx1 };
+        tr.absorb_e256(msg.g0);
+        tr.absorb_e256(msg.gx);
+        tr.absorb_e256(msg.gx1);
+        wire_sc.push(msg);
+        let chal = tr.challenge_e256();
+        running = msg.eval(running, chal);
+        r_wire_prime.push(chal);
+
+        let chal4 = E256x4::splat(chal);
+        let (lo, hi) = eq_w.split_at_mut(half);
+        lo.par_chunks_mut(4096)
+            .zip(hi.par_chunks(4096))
+            .for_each(|(l, h)| {
+                let mut i = 0;
+                while i + 4 <= l.len() {
+                    let e0 = E256x4::from_slice(&l[i..]);
+                    let e1 = E256x4::from_slice(&h[i..]);
+                    e0.mul_acc(e0.add(e1), chal4).write_slice(&mut l[i..]);
+                    i += 4;
+                }
+            });
+        eq_w.truncate(half);
+
+        // Materialize all 8 folded `E256` columns directly at length `half` in ONE parallel pass over `view`!
+        let mut out_cols: [Vec<E256>; 8] =
+            core::array::from_fn(|_| unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(half) });
+        let col_ptrs: [usize; 8] = core::array::from_fn(|k| out_cols[k].as_mut_ptr() as usize);
+        let chunk_sz = 4096usize.min(half);
+        let n_chunks = half / chunk_sz;
+        (0..n_chunks).into_par_iter().for_each(|cid| {
+            let base = cid * chunk_sz;
+            for i in (0..chunk_sz).step_by(4) {
+                let idx0 = base + i;
+                let idx1 = idx0 + half;
+                let r0s = [
+                    view.row(idx0),
+                    view.row(idx0 + 1),
+                    view.row(idx0 + 2),
+                    view.row(idx0 + 3),
+                ];
+                let r1s = [
+                    view.row(idx1),
+                    view.row(idx1 + 1),
+                    view.row(idx1 + 2),
+                    view.row(idx1 + 3),
+                ];
+                for k in 0..8 {
+                    let s = WIRE_SLOTS[k];
+                    let c0 = [r0s[0][s], r0s[1][s], r0s[2][s], r0s[3][s]];
+                    let dc = [
+                        c0[0] + r1s[0][s],
+                        c0[1] + r1s[1][s],
+                        c0[2] + r1s[2][s],
+                        c0[3] + r1s[3][s],
+                    ];
+                    let base4 = E256x4::from_array([
+                        E256::from(c0[0]),
+                        E256::from(c0[1]),
+                        E256::from(c0[2]),
+                        E256::from(c0[3]),
+                    ]);
+                    let folded = base4.add(chal4.mul_k4(dc));
+                    let dst = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            (col_ptrs[k] as *mut E256).add(idx0),
+                            4,
+                        )
+                    };
+                    folded.write_slice(dst);
+                }
+            }
+        });
+        half /= 2;
+        out_cols
+    } else {
+        core::array::from_fn(|k| {
+            let slot = WIRE_SLOTS[k];
+            (0..n_perms_tot)
+                .map(|t| E256::from(view.row(t)[slot]))
+                .collect()
+        })
+    };
+
+    let start_round = wire_sc.len();
+    for _ in start_round..b_tot {
         let (g0, gx, gx1) = if half >= 2048 {
             let (ew_lo, ew_hi) = eq_w.split_at(half);
             ew_lo
@@ -4372,7 +4628,7 @@ pub fn prove_batched_circuits(
         gamma_wire_evals,
         target,
     };
-    (proof, spec)
+    (proof, spec, gkr_arena)
 }
 
 /// Standalone verifier for ONE Batched Single-GKR + Direct XMSS Wiring proof across all `M = 2^{m_log}` batches!

@@ -342,16 +342,30 @@ fn run_wrapped_case(
     );
 }
 
+fn peak_rss_gib() -> f64 {
+    #[cfg(target_os = "linux")]
+    if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
+        for line in s.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:") {
+                if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()) {
+                    return kb / (1024.0 * 1024.0);
+                }
+            }
+        }
+    }
+    0.0
+}
+
 fn main() {
     let _ = rayon::ThreadPoolBuilder::new()
         .stack_size(8 * 1024 * 1024)
         .build_global();
     println!(
-        "Keccak-WARP-v1 Milestone 9 End-to-End CPU Benchmark (Ryzen 9 9950X, Rayon threads = {})",
+        "Keccak-WARP-v1 Milestone 10 End-to-End CPU Benchmark (Ryzen 9 9950X, Rayon threads = {})",
         rayon::current_num_threads()
     );
     println!(
-        "Hashcaster-2 GF(2^8) CRT + AVX-512 GFNI E256 GKR + 8-Way VPCLMULQDQ RS/FRS + Fused WARP-8 + PQ Merkle-Wrap (ZERO projections!)"
+        "Cyclic-5 QuadE256 + 22-pt L1d SkipBlock + Windowed BW + Streaming WARP-8 + L3 RS + 2-Lane K8 FRS (ZERO projections!)"
     );
     bench_e256_simd();
 
@@ -393,6 +407,7 @@ fn main() {
             Some(&pfa_2m),
             &pool,
         );
+        println!("Peak RSS (VmHWM): {:.2} GiB", peak_rss_gib());
         return;
     }
 
@@ -463,4 +478,5 @@ fn main() {
             &pool,
         );
     }
+    println!("\nPeak RSS (VmHWM): {:.2} GiB", peak_rss_gib());
 }

@@ -16,22 +16,22 @@ use crate::field::K;
 use crate::frs::{BinaryFrsPfa, FrsL0Spec};
 use crate::keccak384::{Digest384, Transcript, keccak_count, reset_keccak_count};
 use crate::keccak_gkr::{
-    BatchCircuitProof, SLOTS_LOG, build_batch_witness_k, prove_batched_circuits,
-    verify_batched_circuits,
+    BatchCircuitProof, SLOTS_LOG, prove_batched_circuits_with_arena, verify_batched_circuits,
 };
 use crate::merkle::{MerkleTree, PrunedMerklePublic, PrunedMerkleWitness};
 use crate::merkle_wrap::{MerkleWrapProof, prove_merkle_wrap, verify_merkle_wrap};
 use crate::ntt::AdditiveNtt;
 use crate::warp::{
-    WarpParams, WarpProof, commit_witness_frs_with_scratch, commit_witness_only_with_scratch,
-    warp_accumulate_prove_batched, warp_accumulate_verify_batched_ex,
+    WarpParams, WarpProof, commit_witness_frs_2lanes_with_scratch,
+    commit_witness_frs_with_scratch, commit_witness_only_with_scratch,
+    warp_accumulate_prove_batched_with_arena, warp_accumulate_verify_batched_ex,
 };
 use crate::whir_decider::{
-    L0CodeMode, SecurityLevel, WhirConfig, WhirProof, prove_whir_decider, verify_whir_decider,
-    verify_whir_decider_ex,
+    L0CodeMode, SecurityLevel, WhirConfig, WhirProof, prove_whir_decider_with_inputs,
+    verify_whir_decider, verify_whir_decider_ex,
 };
 use crate::xmss_direct::{
-    DirectXmssPublicKey, DirectXmssSignature, VERIFY_PERMS_PER_SIG, build_direct_xmss_batch,
+    DirectXmssPublicKey, DirectXmssSignature, VERIFY_PERMS_PER_SIG, build_direct_xmss_witness_k,
 };
 
 pub const PROOF_MAGIC: [u8; 8] = *b"KWARP04\0";
@@ -319,8 +319,8 @@ pub fn prove_xmss_warp_with_opt(
     let witnesses_res: Result<Vec<Vec<K>>, &'static str> = (0..pub_in.m_batches)
         .into_par_iter()
         .map(|m| {
-            let trace = build_direct_xmss_batch(&pub_in.pks[m], &pub_in.msgs[m], &sigs[m])?;
-            let (wk, b_actual) = build_batch_witness_k(&trace);
+            let (wk, b_actual) =
+                build_direct_xmss_witness_k(&pub_in.pks[m], &pub_in.msgs[m], &sigs[m])?;
             debug_assert_eq!(b_actual, b);
             Ok(wk)
         })
@@ -339,11 +339,12 @@ pub fn prove_xmss_warp_with_opt(
     };
     let committed: Vec<_> = match pub_in.l0_mode {
         L0CodeMode::BinaryRsJohnson => {
-            let mut enc_scratch: Vec<K> = unsafe {
-                crate::keccak_gkr_hc2::alloc_huge_uninit(
-                    warp_params.lanes() * warp_params.block_len(),
-                )
+            let sc_len = if warp_params.log_inv_rate >= 1 && warp_params.lane_msg_len() >= 16 {
+                warp_params.lanes() * (warp_params.lane_msg_len() >> 1)
+            } else {
+                warp_params.lanes() * warp_params.block_len()
             };
+            let mut enc_scratch: Vec<K> = unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(sc_len) };
             witnesses_k
                 .into_iter()
                 .map(|wk| commit_witness_only_with_scratch(&warp_params, ntt, wk, &mut enc_scratch))
@@ -351,13 +352,24 @@ pub fn prove_xmss_warp_with_opt(
         }
         L0CodeMode::Factor641BinaryFrsCapacity => {
             let pfa = pfa_opt.or(owned_pfa.as_ref()).unwrap();
-            let mut grids: Vec<Vec<K>> = (0..warp_params.lanes())
-                .map(|_| unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(pfa.n) })
-                .collect();
-            witnesses_k
-                .into_iter()
-                .map(|wk| commit_witness_frs_with_scratch(&warp_params, pfa, wk, &mut grids))
-                .collect()
+            if warp_params.lanes() == 2 {
+                let mut grid2: Vec<[K; 2]> =
+                    unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(pfa.n) };
+                witnesses_k
+                    .into_iter()
+                    .map(|wk| {
+                        commit_witness_frs_2lanes_with_scratch(&warp_params, pfa, wk, &mut grid2)
+                    })
+                    .collect()
+            } else {
+                let mut grids: Vec<Vec<K>> = (0..warp_params.lanes())
+                    .map(|_| unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(pfa.n) })
+                    .collect();
+                witnesses_k
+                    .into_iter()
+                    .map(|wk| commit_witness_frs_with_scratch(&warp_params, pfa, wk, &mut grids))
+                    .collect()
+            }
         }
     };
     let batch_roots: Vec<Digest384> = committed.iter().map(|c| c.claim.root).collect();
@@ -373,19 +385,25 @@ pub fn prove_xmss_warp_with_opt(
     // 3. ONE Single Batched Depth-12 Standard 24-Round Keccak-f[1600] GKR + Direct XMSS Wiring!
     let t2 = Instant::now();
     let w_refs: Vec<&[K]> = committed.iter().map(|c| c.witness.as_slice()).collect();
-    let (batched_circuit, batched_spec) =
-        prove_batched_circuits(&w_refs, b, &pub_in.pks, &pub_in.msgs, &mut tr);
+    let (batched_circuit, batched_spec, gkr_arena) =
+        prove_batched_circuits_with_arena(&w_refs, b, &pub_in.pks, &pub_in.msgs, &mut tr);
     let keccak_gkr_and_wiring = t2.elapsed();
 
-    // 4. Binary-Field WARP M-to-1 Linear-Time Accumulation (AVX-512 `E256x4`, ZERO NTTs!)
+    // 4. Binary-Field WARP M-to-1 Linear-Time Accumulation (AVX-512 `E256x4`, ZERO NTTs, reuses GKR arena!)
     let t3 = Instant::now();
-    let (warp_proof, acc_witness) =
-        warp_accumulate_prove_batched(&warp_params, &committed, &batched_spec, &mut tr);
+    let (warp_proof, acc_witness) = warp_accumulate_prove_batched_with_arena(
+        &warp_params,
+        &committed,
+        &batched_spec,
+        gkr_arena,
+        &mut tr,
+    );
     let warp_accumulate = t3.elapsed();
 
-    // 5. Terminal Multi-Level Affine-Combiner WHIR Opening Decider (directly from `acc_witness.tree`!)
+    // 5. Terminal Multi-Level Affine-Combiner WHIR Opening Decider (streaming directly from `acc_witness.tree`!)
     let t4 = Instant::now();
-    let whir_proof = prove_whir_decider(&whir_cfg, ntt, &acc_witness, &mut tr);
+    let whir_proof =
+        prove_whir_decider_with_inputs(&whir_cfg, ntt, &acc_witness, Some(&committed), &mut tr);
     let whir_decider = t4.elapsed();
 
     let proof = XmssWarpProof {
@@ -754,8 +772,8 @@ pub fn prove_xmss_warp_wrapped_with_opt(
     let witnesses_res: Result<Vec<Vec<K>>, &'static str> = (0..pub_in.m_batches)
         .into_par_iter()
         .map(|m| {
-            let trace = build_direct_xmss_batch(&pub_in.pks[m], &pub_in.msgs[m], &sigs[m])?;
-            let (wk, b_actual) = build_batch_witness_k(&trace);
+            let (wk, b_actual) =
+                build_direct_xmss_witness_k(&pub_in.pks[m], &pub_in.msgs[m], &sigs[m])?;
             debug_assert_eq!(b_actual, b);
             Ok(wk)
         })
@@ -774,11 +792,12 @@ pub fn prove_xmss_warp_wrapped_with_opt(
     };
     let committed: Vec<_> = match pub_in.l0_mode {
         L0CodeMode::BinaryRsJohnson => {
-            let mut enc_scratch: Vec<K> = unsafe {
-                crate::keccak_gkr_hc2::alloc_huge_uninit(
-                    warp_params.lanes() * warp_params.block_len(),
-                )
+            let sc_len = if warp_params.log_inv_rate >= 1 && warp_params.lane_msg_len() >= 16 {
+                warp_params.lanes() * (warp_params.lane_msg_len() >> 1)
+            } else {
+                warp_params.lanes() * warp_params.block_len()
             };
+            let mut enc_scratch: Vec<K> = unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(sc_len) };
             witnesses_k
                 .into_iter()
                 .map(|wk| commit_witness_only_with_scratch(&warp_params, ntt, wk, &mut enc_scratch))
@@ -786,13 +805,24 @@ pub fn prove_xmss_warp_wrapped_with_opt(
         }
         L0CodeMode::Factor641BinaryFrsCapacity => {
             let pfa = outer_pfa_opt.or(owned_pfa.as_ref()).unwrap();
-            let mut grids: Vec<Vec<K>> = (0..warp_params.lanes())
-                .map(|_| unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(pfa.n) })
-                .collect();
-            witnesses_k
-                .into_iter()
-                .map(|wk| commit_witness_frs_with_scratch(&warp_params, pfa, wk, &mut grids))
-                .collect()
+            if warp_params.lanes() == 2 {
+                let mut grid2: Vec<[K; 2]> =
+                    unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(pfa.n) };
+                witnesses_k
+                    .into_iter()
+                    .map(|wk| {
+                        commit_witness_frs_2lanes_with_scratch(&warp_params, pfa, wk, &mut grid2)
+                    })
+                    .collect()
+            } else {
+                let mut grids: Vec<Vec<K>> = (0..warp_params.lanes())
+                    .map(|_| unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(pfa.n) })
+                    .collect();
+                witnesses_k
+                    .into_iter()
+                    .map(|wk| commit_witness_frs_with_scratch(&warp_params, pfa, wk, &mut grids))
+                    .collect()
+            }
         }
     };
     let batch_roots: Vec<Digest384> = committed.iter().map(|c| c.claim.root).collect();
@@ -808,19 +838,25 @@ pub fn prove_xmss_warp_wrapped_with_opt(
     // 3. ONE Single Batched Depth-12 Standard 24-Round Keccak-f[1600] GKR + Direct XMSS Wiring!
     let t2 = Instant::now();
     let w_refs: Vec<&[K]> = committed.iter().map(|c| c.witness.as_slice()).collect();
-    let (batched_circuit, batched_spec) =
-        prove_batched_circuits(&w_refs, b, &pub_in.pks, &pub_in.msgs, &mut tr);
+    let (batched_circuit, batched_spec, gkr_arena) =
+        prove_batched_circuits_with_arena(&w_refs, b, &pub_in.pks, &pub_in.msgs, &mut tr);
     let keccak_gkr_and_wiring = t2.elapsed();
 
-    // 4. Outer Binary-Field WARP-8 Accumulation (+1 L0 query margin!)
+    // 4. Outer Binary-Field WARP-8 Accumulation (+1 L0 query margin, reuses GKR arena!)
     let t3 = Instant::now();
-    let (mut warp_proof, acc_witness) =
-        warp_accumulate_prove_batched(&warp_params, &committed, &batched_spec, &mut tr);
+    let (mut warp_proof, acc_witness) = warp_accumulate_prove_batched_with_arena(
+        &warp_params,
+        &committed,
+        &batched_spec,
+        gkr_arena,
+        &mut tr,
+    );
     let warp_accumulate = t3.elapsed();
 
-    // 5. Outer Terminal WHIR Opening (+1 query margin at every level!)
+    // 5. Outer Terminal WHIR Opening (+1 query margin at every level, streaming L0 leaves!)
     let t4 = Instant::now();
-    let mut whir_proof = prove_whir_decider(&whir_cfg, ntt, &acc_witness, &mut tr);
+    let mut whir_proof =
+        prove_whir_decider_with_inputs(&whir_cfg, ntt, &acc_witness, Some(&committed), &mut tr);
     let whir_decider = t4.elapsed();
 
     // 6. Merkle-Only "WARP-then-Wrap": prove ALL outer Keccak-384 Merkle sibling trees in ONE shot

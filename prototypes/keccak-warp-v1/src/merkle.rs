@@ -342,15 +342,24 @@ impl MerkleTree {
     }
 
     pub fn open_pruned(&self, leaf_data: &[u8], leaf_stride: usize, indices: &[usize]) -> PrunedOpening {
+        self.open_pruned_with_leaf_fn(indices, |idx| {
+            leaf_data[idx * leaf_stride..(idx + 1) * leaf_stride].to_vec()
+        })
+    }
+
+    /// Open pruned Merkle paths using an on-demand leaf generator (eliminates `2.15–2.69 GiB`
+    /// materialized `acc_leaf_bytes` when only `~91–238` leaves are queried!).
+    pub fn open_pruned_with_leaf_fn(
+        &self,
+        indices: &[usize],
+        mut get_leaf: impl FnMut(usize) -> Vec<u8>,
+    ) -> PrunedOpening {
         let unique: BTreeSet<usize> = indices.iter().copied().collect();
         let leaves: Vec<(usize, Vec<u8>)> = unique
             .iter()
             .map(|&idx| {
                 assert!(idx < self.num_leaves);
-                (
-                    idx,
-                    leaf_data[idx * leaf_stride..(idx + 1) * leaf_stride].to_vec(),
-                )
+                (idx, get_leaf(idx))
             })
             .collect();
 

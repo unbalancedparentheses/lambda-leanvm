@@ -163,6 +163,34 @@ impl AdditiveNtt {
         }
     }
 
+    /// Encode ONE half-coset `hc = (c << 1) | half_bit` (length `msg.len() / 2`) of `encode_rs_k(msg, log_inv_rate)`
+    /// directly into `out_half`, so callers can stream L3-resident `64 MiB` chunks straight into Merkle hashing
+    /// without ever materializing a `512 MiB` full codeword scratch buffer!
+    pub fn encode_rs_k_half_coset(
+        &self,
+        msg: &[K],
+        log_inv_rate: usize,
+        hc: usize,
+        out_half: &mut [K],
+    ) {
+        assert!(log_inv_rate >= 1 && msg.len().is_power_of_two() && msg.len() >= 2);
+        let msg_len = msg.len();
+        let half = msg_len >> 1;
+        assert_eq!(out_half.len(), half);
+        let log_msg = msg_len.trailing_zeros() as usize;
+        let c = hc >> 1;
+        let half_bit = hc & 1;
+        let (msg_lo, msg_hi) = msg.split_at(half);
+        // `dst_lo = msg_lo + msg_hi * tw`, `dst_hi = dst_lo + msg_hi = msg_lo + msg_hi * (tw + 1)`!
+        let tw = if half_bit == 0 {
+            self.coset_evals[log_msg - 1][c]
+        } else {
+            self.coset_evals[log_msg - 1][c] + K::ONE
+        };
+        butterfly_k_copy_one(msg_lo, msg_hi, out_half, tw);
+        self.forward_k_coset_sub(out_half, log_msg - 1, hc);
+    }
+
     /// Encode a message of length `2^log_msg` at rate `2^-log_inv_rate` directly into pre-allocated `out`
     /// (`out.len() == msg.len() << log_inv_rate`), fusing coset replication + top butterfly level and
     /// finishing each coset completely inside Zen-5's 1 MiB L2 cache (5x less DRAM traffic!).
@@ -278,6 +306,67 @@ impl AdditiveNtt {
         out
     }
 
+    /// Encode a single full coset `c` (`0..(1 << log_inv_rate)`) across `lanes` rows in parallel:
+    /// runs `butterfly_e256_copy` ONCE per lane into `(dst_lo, dst_hi)`, then runs all `2 * lanes`
+    /// half-coset `forward_e256_coset_sub` tasks in parallel (saturates ALL 32 threads at `lanes = 16`!).
+    pub fn encode_rs_e256_coset_par(
+        &self,
+        lanes: &[Vec<E256>],
+        log_inv_rate: usize,
+        c: usize,
+        out_coset: &mut [E256],
+    ) {
+        use rayon::prelude::*;
+        let n_lanes = lanes.len();
+        let msg_len = lanes[0].len();
+        assert!(log_inv_rate >= 1 && msg_len.is_power_of_two() && msg_len >= 2);
+        assert_eq!(out_coset.len(), n_lanes * msg_len);
+        let half = msg_len >> 1;
+        let log_msg = msg_len.trailing_zeros() as usize;
+        let top_tw = self.coset_evals[log_msg - 1][c];
+        out_coset
+            .par_chunks_mut(msg_len)
+            .enumerate()
+            .for_each(|(m, dst)| {
+                let (msg_lo, msg_hi) = lanes[m].split_at(half);
+                let (dst_lo, dst_hi) = dst.split_at_mut(half);
+                butterfly_e256_copy(msg_lo, msg_hi, dst_lo, dst_hi, top_tw);
+            });
+        out_coset
+            .par_chunks_mut(half)
+            .enumerate()
+            .for_each(|(idx, dst_half)| {
+                let half_bit = idx & 1;
+                self.forward_e256_coset_sub(dst_half, log_msg - 1, (c << 1) | half_bit);
+            });
+    }
+
+    /// Encode ONE half-coset `hc = (c << 1) | half_bit` (length `msg.len() / 2`) of `encode_rs_e256`
+    /// directly into `out_half`, eliminating `1.07 GiB` `encoded_rows` allocation in WHIR L1!
+    pub fn encode_rs_e256_half_coset(
+        &self,
+        msg: &[E256],
+        log_inv_rate: usize,
+        hc: usize,
+        out_half: &mut [E256],
+    ) {
+        assert!(log_inv_rate >= 1 && msg.len().is_power_of_two() && msg.len() >= 2);
+        let msg_len = msg.len();
+        let half = msg_len >> 1;
+        assert_eq!(out_half.len(), half);
+        let log_msg = msg_len.trailing_zeros() as usize;
+        let c = hc >> 1;
+        let half_bit = hc & 1;
+        let (msg_lo, msg_hi) = msg.split_at(half);
+        let tw = if half_bit == 0 {
+            self.coset_evals[log_msg - 1][c]
+        } else {
+            self.coset_evals[log_msg - 1][c] + K::ONE
+        };
+        butterfly_e256_copy_one(msg_lo, msg_hi, out_half, tw);
+        self.forward_e256_coset_sub(out_half, log_msg - 1, hc);
+    }
+
     /// Encode a message of length `2^log_msg` at rate `2^-log_inv_rate` over `E256`
     /// using L2-fused per-coset top butterfly + L2/L1 cache blocking!
     pub fn encode_rs_e256(&self, msg: &[E256], log_inv_rate: usize) -> Vec<E256> {
@@ -376,6 +465,65 @@ impl AdditiveNtt {
                 }
             }
         }
+    }
+}
+
+/// Single-half fused copy + top-level butterfly: `dst = src_lo + src_hi * tw`!
+#[inline(always)]
+fn butterfly_k_copy_one(src_lo: &[K], src_hi: &[K], dst: &mut [K], tw: K) {
+    let half = src_lo.len();
+    if tw == K::ZERO {
+        dst.copy_from_slice(src_lo);
+        return;
+    }
+    if tw == K::ONE {
+        for j in 0..half {
+            dst[j] = src_lo[j] + src_hi[j];
+        }
+        return;
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq"
+    ))]
+    if half >= 8 {
+        unsafe {
+            use core::arch::x86_64::*;
+            let tw_b = _mm512_set1_epi64(tw.0 as i64);
+            let mut j = 0;
+            while j + 8 <= half {
+                let u = _mm512_loadu_si512(src_lo.as_ptr().add(j).cast());
+                let v = _mm512_loadu_si512(src_hi.as_ptr().add(j).cast());
+                let pe = _mm512_clmulepi64_epi128::<0x00>(v, tw_b);
+                let po = _mm512_clmulepi64_epi128::<0x01>(v, tw_b);
+                let plo = _mm512_unpacklo_epi64(pe, po);
+                let phi = _mm512_unpackhi_epi64(pe, po);
+                let s63 = _mm512_srli_epi64::<63>(phi);
+                let s61 = _mm512_srli_epi64::<61>(phi);
+                let s60 = _mm512_srli_epi64::<60>(phi);
+                let rv = _mm512_ternarylogic_epi64::<0x96>(
+                    phi,
+                    s63,
+                    _mm512_xor_si512(s61, s60),
+                );
+                let prod = _mm512_ternarylogic_epi64::<0x96>(
+                    plo,
+                    rv,
+                    _mm512_ternarylogic_epi64::<0x96>(
+                        _mm512_slli_epi64::<1>(rv),
+                        _mm512_slli_epi64::<3>(rv),
+                        _mm512_slli_epi64::<4>(rv),
+                    ),
+                );
+                _mm512_storeu_si512(dst.as_mut_ptr().add(j).cast(), _mm512_xor_si512(u, prod));
+                j += 8;
+            }
+            return;
+        }
+    }
+    for j in 0..half {
+        dst[j] = src_lo[j] + src_hi[j] * tw;
     }
 }
 
@@ -524,6 +672,30 @@ fn butterfly_k_slice(lo: &mut [K], hi: &mut [K], tw: K) {
             let t = u + v * tw;
             lo[j] = t;
             hi[j] = t + v;
+        }
+    }
+}
+
+#[inline(always)]
+fn butterfly_e256_copy_one(src_lo: &[E256], src_hi: &[E256], dst: &mut [E256], tw: K) {
+    let half = src_lo.len();
+    if tw == K::ZERO {
+        dst.copy_from_slice(src_lo);
+    } else if tw == K::ONE {
+        for j in 0..half {
+            dst[j] = src_lo[j] + src_hi[j];
+        }
+    } else if half >= 4 {
+        let mut j = 0;
+        while j + 4 <= half {
+            let u = E256x4::from_slice(&src_lo[j..]);
+            let v = E256x4::from_slice(&src_hi[j..]);
+            u.add(v.mul_k(tw)).write_slice(&mut dst[j..]);
+            j += 4;
+        }
+    } else {
+        for j in 0..half {
+            dst[j] = src_lo[j] + src_hi[j] * tw;
         }
     }
 }
