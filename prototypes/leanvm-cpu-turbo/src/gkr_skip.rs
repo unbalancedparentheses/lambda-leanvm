@@ -17,6 +17,8 @@ use keccak_gkr::rmfe::RMFE;
 
 const BLOCK_WORDS: usize = 8;
 const LANES: usize = 8;
+/// Tight 22-point CRT (`deg(w * e1 * e2) <= 127 + 22 + 22 = 171 < 176 = 22 * 8`).
+const ACTIVE_POINTS: usize = 22;
 const POINTS: usize = 24;
 const RESIDUES: usize = POINTS / LANES; // 3
 const HALF_SLOTS: usize = 65;
@@ -120,8 +122,8 @@ const WEIGHT: [Maps; 16] = {
     maps
 };
 
-const CRT: [Maps; POINTS] = {
-    const N: usize = 8 * POINTS;
+const CRT: [Maps; ACTIVE_POINTS] = {
+    const N: usize = 8 * ACTIVE_POINTS;
     let mut rows = [[0u64; 2 * WORDS]; N];
     let mut r = 0;
     while r < N {
@@ -154,7 +156,7 @@ const CRT: [Maps; POINTS] = {
         }
         c += 1;
     }
-    let mut maps = [[[0u64; LANES]; RESIDUES]; POINTS];
+    let mut maps = [[[0u64; LANES]; RESIDUES]; ACTIVE_POINTS];
     let mut n = 0;
     while n < N {
         let mut r = 0;
@@ -397,7 +399,7 @@ impl SkipBlockTurbo {
                     _mm512_storeu_si512(pts.as_mut_ptr().cast(), residues);
                 }
                 let mut bytes = [zero; RESIDUES];
-                for (&point, maps) in points.as_flattened().iter().zip(&CRT) {
+                for (&point, maps) in points.as_flattened()[..ACTIVE_POINTS].iter().zip(&CRT) {
                     let pv = _mm512_set1_epi64(point as i64);
                     for (b, m) in bytes.iter_mut().zip(maps) {
                         let mv = _mm512_loadu_si512(m.as_ptr().cast());

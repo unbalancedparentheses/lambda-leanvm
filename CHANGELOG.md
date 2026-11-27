@@ -6,6 +6,12 @@ Chronological log of all verified research, engineering, hardware, and formal ve
 
 ## [Committed & Verified] — 2026-11-27
 
+### Track 1 CPU Turbo M2: `851.2 ms` Warm (`1.22×`), `2.01×` Lower Peak RSS (`3.59 GiB`), Sub-1 GiB `N_LOG=18` (`0.98 GiB`, `0` Byte Diffs)
+- Upgraded [`prototypes/leanvm-cpu-turbo/`](prototypes/leanvm-cpu-turbo/) + [`notes/track1-cpu-turbo-m2.md`](notes/track1-cpu-turbo-m2.md) (`0` compiler warnings, `repos/leanVM` untouched).
+- **100% BYTE-FOR-BYTE IDENTICAL (`0` byte diffs)** across ALL FOUR scales (`N_LOG=14` `211,312 B`, `N_LOG=16` `231,308 B`, `N_LOG=18` `266,280 B`, `N_LOG=20` `288,128 B`), all verified `Ok(())` by EF's unmodified `verifier::verify_keccak_batch`:
+  - **Cyclic-5 $\alpha$-reparameterization** + 16-table `f128_sqrt` + Montgomery batch-inv (`3,200 → 1` `inv()`/layer) cut `Tail` `quad_sums` `VPCLMULQDQ` **`348 → 180` (`-48.3%`)**; tight 22-pt CRT in `gkr_skip.rs`; zero-alloc AVX-512 `LeafHasher::Staged` + `BATCH_T=8` (`commit` **`79.4–82.2 ms`**, `1.24–1.26×` vs EF); zero-alloc `WritePairsScratch` + `_mm512_permutex2var_epi64` (`WHIR L0 R1` **`33.1 → 20.1 ms`**, `1.65×`, hitting `40.6 GB/s` = 100% DDR5 peak).
+  - **`N_LOG=20`:** **`851.2 ms` warm (`1.22×` vs EF `1,037.8 ms`)**, Peak RSS **`7.20 GiB → 3.59 GiB` (`2.01×` lower!)**; **`N_LOG=18` (1 `leanXMSS` leaf batch):** **`234.2–237.8 ms` warm / `300.2 ms` cold (`1.25×` vs EF `375.2 ms`)**, Peak RSS **`1.85 GiB → 0.98 GiB` (`1.89×` lower, Sub-1 GiB!)**.
+
 ### Repo Rename (`lambda-leanvm`) + Track 2 M10: `2,056 sigs/s` (`5.45 s`) CPU Binary-RS & Sub-10 s Sub-1 MiB PQ-Wrapped Factor-641 FRS (`15.79 GiB` Peak RSS!)
 - Renamed private GitHub repo & local workspace `zk-research` → **`unbalancedparentheses/lambda-leanvm`**.
 - Upgraded [`prototypes/keccak-warp-v1/`](prototypes/keccak-warp-v1/) + [`notes/track2-milestone10-sub4s-cpu-streaming.md`](notes/track2-milestone10-sub4s-cpu-streaming.md) (**29/29 unit tests PASS**, `0` warnings, **18/18 real isolated E2E cases PASS** with full 20-bit PoW grinding):

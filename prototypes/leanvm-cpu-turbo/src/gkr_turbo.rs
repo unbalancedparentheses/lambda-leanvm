@@ -7,6 +7,7 @@
 //!   (300 vs 520 VPCLMULQDQ) + Standard-`F128` `fold_row` (18 vs 30 VPCLMULQDQ)
 //! - `open_outputs` & `open_inputs`: Zero-lane-aware evaluations (skipping trailing zero spare slots!)
 
+use std::cell::RefCell;
 use std::mem::MaybeUninit;
 use std::time::Instant;
 
@@ -335,9 +336,22 @@ fn local_round(tables: &[[F128; 4]], kappa: F128) -> [F128; 4] {
     h
 }
 
-/// Pass 0 (`Tables`): L1d-row-tiled `RowMapsF128` + 3-cofactor `quad_sums` + NT `Stream::copy`.
-/// For full 4-row quads (`n == 4`), each 5-lane Keccak row (`20 KiB`) stays 100% inside the
-/// 48 KiB L1d cache across table build -> `quad_sums` -> streaming store to `dst`!
+thread_local! {
+    static TLS_QUAD_ROWS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn with_quad_rows<R>(len: usize, f: impl FnOnce(&mut [u64]) -> R) -> R {
+    TLS_QUAD_ROWS.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
+        f(&mut buf[..len])
+    })
+}
+
+/// Pass 0 (`Tables`): Standard-basis `RowMapsF128` + Cyclic-5 `alpha` scaling + zero-spill `quad_sums` + NT `Stream::copy`.
 fn pass_tables_tiled(
     witness: &TurboWitness,
     rounds: &[usize],
@@ -356,7 +370,7 @@ fn pass_tables_tiled(
     if written < witness.shape.n_blocks() {
         with_advance_scratch(|adv| {
             for (pad, &r) in pads.as_chunks_mut::<ROW>().0.iter_mut().zip(rounds) {
-                row_maps.rows(witness.layer_into(r, written, adv), pad, 1);
+                row_maps.rows_scaled(witness.layer_into(r, written, adv), pad, 1, round_f128);
             }
         });
     }
@@ -372,43 +386,43 @@ fn pass_tables_tiled(
 
     let mut sums = parallel::map_reduce_with_state(
         to_active.segments * tasks,
-        || vec![0u64; group * ROW],
+        || (),
         F128Sums::default,
-        |rows_fallback, sums, task| {
+        |(), sums, task| {
             let (segment, t) = (task / tasks, task % tasks);
             let r_start = group * t;
             let n = (to_active.live - r_start).min(group);
             let round_idx = rounds[segment];
             let stream = Stream::new();
-            with_advance_scratch(|adv| {
-                // Sequential prefetcher-friendly block scans into L2-resident 4-row buffer (102.4 KiB < 1 MiB L2),
-                // followed by zero-spill 3-cofactor Standard-F128 quad_sums and ONE contiguous NT-store stream!
-                for (g, chunk) in rows_fallback[..n * ROW]
-                    .as_chunks_mut::<{ 2 * ROW }>()
-                    .0
-                    .iter_mut()
-                    .enumerate()
-                {
-                    let blk = witness.layer_into(round_idx, r_start / 2 + g, adv);
-                    row_maps.rows(blk, chunk, 2);
-                }
-                if n % 2 == 1 {
-                    let off = (n - 1) * ROW;
-                    let blk = witness.layer_into(round_idx, r_start / 2 + n / 2, adv);
-                    row_maps.rows(blk, &mut rows_fallback[off..off + ROW], 1);
-                }
+            with_quad_rows(group * ROW, |rows_fallback| {
+                with_advance_scratch(|adv| {
+                    for (g, chunk) in rows_fallback[..n * ROW]
+                        .as_chunks_mut::<{ 2 * ROW }>()
+                        .0
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        let blk = witness.layer_into(round_idx, r_start / 2 + g, adv);
+                        row_maps.rows_scaled(blk, chunk, 2, round_f128);
+                    }
+                    if n % 2 == 1 {
+                        let off = (n - 1) * ROW;
+                        let blk = witness.layer_into(round_idx, r_start / 2 + n / 2, adv);
+                        row_maps.rows_scaled(blk, &mut rows_fallback[off..off + ROW], 1, round_f128);
+                    }
+                });
+                let row_ref = |k: usize| {
+                    if k % group < n {
+                        &rows_fallback[(k % group) * ROW..][..ROW]
+                    } else {
+                        &pads[segment * ROW..][..ROW]
+                    }
+                };
+                let terms = round_f128.quad_sums(std::array::from_fn(row_ref));
+                sums.add_weighted(terms, eq[groups * segment + t]);
+                let out = unsafe { ptr.slice((to_active.live * segment + r_start) * ROW, n * ROW) };
+                stream.copy(out, &rows_fallback[..n * ROW]);
             });
-            let row_ref = |k: usize| {
-                if k % group < n {
-                    &rows_fallback[(k % group) * ROW..][..ROW]
-                } else {
-                    &pads[segment * ROW..][..ROW]
-                }
-            };
-            let terms = round_f128.quad_sums(std::array::from_fn(row_ref));
-            sums.add_weighted(terms, eq[groups * segment + t]);
-            let out = unsafe { ptr.slice((to_active.live * segment + r_start) * ROW, n * ROW) };
-            stream.copy(out, &rows_fallback[..n * ROW]);
         },
         F128Sums::merge,
     );
@@ -449,43 +463,45 @@ fn pass_fold_f128(
 
     let mut sums = parallel::map_reduce_with_state(
         to.segments * tasks,
-        || vec![0u64; group * ROW],
+        || (),
         F128Sums::default,
-        |rows, sums, task| {
+        |(), sums, task| {
             let (segment, t) = (task / tasks, task % tasks);
             let r_start = group * t;
             let n = (to.live - r_start).min(group);
-            for (v, out) in (to.m * segment + r_start..).zip(rows[..n * ROW].as_chunks_mut::<ROW>().0) {
-                let row = |b: usize| {
-                    let u = eq_ch.len() * v + b;
-                    unsafe { from.row(src, pads, u / from.m, u % from.m) }
+            with_quad_rows(group * ROW, |rows| {
+                for (v, out) in (to.m * segment + r_start..).zip(rows[..n * ROW].as_chunks_mut::<ROW>().0) {
+                    let row = |b: usize| {
+                        let u = eq_ch.len() * v + b;
+                        unsafe { from.row(src, pads, u / from.m, u % from.m) }
+                    };
+                    match eq_ch.len() {
+                        2 => fold_row_f128(out, row(0), [(row(1), eq_ch[1])]),
+                        _ => fold_row_f128(
+                            out,
+                            row(0),
+                            [(row(1), eq_ch[1]), (row(2), eq_ch[2]), (row(3), eq_ch[3])],
+                        ),
+                    }
+                }
+                let row_ref = |k: usize| {
+                    if k % group < n {
+                        &rows[(k % group) * ROW..][..ROW]
+                    } else {
+                        &pads[segment * ROW..][..ROW]
+                    }
                 };
-                match eq_ch.len() {
-                    2 => fold_row_f128(out, row(0), [(row(1), eq_ch[1])]),
-                    _ => fold_row_f128(
-                        out,
-                        row(0),
-                        [(row(1), eq_ch[1]), (row(2), eq_ch[2]), (row(3), eq_ch[3])],
-                    ),
-                }
-            }
-            let row_ref = |k: usize| {
-                if k % group < n {
-                    &rows[(k % group) * ROW..][..ROW]
+                let terms = round_f128.quad_sums(std::array::from_fn(row_ref));
+                sums.add_weighted(terms, eq[groups * segment + t]);
+                let out = unsafe { ptr.slice((to.live * segment + r_start) * ROW, n * ROW) };
+                // Keep outputs that fit inside one 32 MiB CCD L3 (Passes 2..6: <= 13.1 MiB) temporal;
+                // stream larger passes (>= 16 MiB, Pass 1 = 52.4 MiB) to avoid RFO cache-line fetches.
+                if to.len() * ROW * std::mem::size_of::<u64>() > (16 << 20) {
+                    Stream::new().copy(out, &rows[..n * ROW]);
                 } else {
-                    &pads[segment * ROW..][..ROW]
+                    out.write_copy_of_slice(&rows[..n * ROW]);
                 }
-            };
-            let terms = round_f128.quad_sums(std::array::from_fn(row_ref));
-            sums.add_weighted(terms, eq[groups * segment + t]);
-            let out = unsafe { ptr.slice((to.live * segment + r_start) * ROW, n * ROW) };
-            // Keep outputs that fit inside one 32 MiB CCD L3 (Passes 2..6: <= 13.1 MiB) temporal;
-            // stream larger passes (>= 16 MiB, Pass 1 = 52.4 MiB) to avoid RFO cache-line fetches.
-            if to.len() * ROW * std::mem::size_of::<u64>() > (16 << 20) {
-                Stream::new().copy(out, &rows[..n * ROW]);
-            } else {
-                out.write_copy_of_slice(&rows[..n * ROW]);
-            }
+            });
         },
         F128Sums::merge,
     );
@@ -682,10 +698,10 @@ fn prove_layer(
     let final_row = unsafe { src[..ROW].assume_init_ref() };
     bd.tail_ms += t.elapsed().as_secs_f64() * 1e3;
 
-    // 5. Local sumcheck (already in standard F128 — zero basis conversion!)
+    // 5. Local sumcheck (already in standard F128 — unscale the single final row in ~2 us!)
     let t = Instant::now();
     let t0: Vec<F128> = (0..BITS)
-        .map(|j| F128::new(final_row[j], final_row[BITS + j]))
+        .map(|j| F128::new(final_row[j], final_row[BITS + j]) * round_f128.unscale_factor(j))
         .collect();
     let mut tables: Vec<[F128; 4]> = (0..BITS)
         .map(|j| [claim.weights[j], t0[j], t0[along(j, 1)], t0[along(j, 2)]])

@@ -209,6 +209,18 @@ fn verify_and_compare(n_log: usize, ef_proof: &Proof, turbo_proof: &Proof) {
     );
 }
 
+fn peak_rss_gib() -> f64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse::<f64>().ok())
+        })
+        .map_or(0.0, |kb| kb / (1024.0 * 1024.0))
+}
+
 fn main() {
     let n_log: usize = std::env::var("KECCAK_N_LOG")
         .ok()
@@ -222,6 +234,7 @@ fn main() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(3);
+    let only = std::env::var("ONLY").ok();
 
     let n = 1usize << n_log;
     let shape = Shape::new(n, DEPTH);
@@ -231,6 +244,31 @@ fn main() {
         .map(|_| std::array::from_fn(|_| rng.next_u64()))
         .collect();
     let config = config_for_rate(mu, LOG_INV_RATE).expect("WHIR configuration");
+
+    if only.as_deref() == Some("ef") {
+        let (ef_proof, ef_t0) = prove_ef_baseline(shape, &inputs, &config);
+        let iv = primitives::hash::hash(LABEL);
+        verifier::verify_keccak_batch(&iv, n_log, DEPTH, LOG_INV_RATE, &ef_proof).expect("EF verify");
+        println!(
+            "EF-ONLY    (N_LOG={n_log}): total={:6.1} ms | witness={:5.1} commit={:5.1} output={:4.1} gkr={:5.1} open={:5.1} | PeakRSS={:.2} GiB",
+            ef_t0.total_ms, ef_t0.witness_ms, ef_t0.commit_ms, ef_t0.output_ms, ef_t0.gkr_ms, ef_t0.open_ms, peak_rss_gib()
+        );
+        return;
+    }
+    if only.as_deref() == Some("turbo") {
+        let (turbo_proof, tb_t0, bd0) = prove_turbo(shape, &inputs, &config, ckpt_k);
+        let iv = primitives::hash::hash(LABEL);
+        verifier::verify_keccak_batch(&iv, n_log, DEPTH, LOG_INV_RATE, &turbo_proof).expect("TURBO verify");
+        println!(
+            "TURBO-ONLY (N_LOG={n_log}, K={ckpt_k}): total={:6.1} ms | witness={:5.1} commit={:5.1} output={:4.1} gkr={:5.1} open={:5.1} | PeakRSS={:.2} GiB",
+            tb_t0.total_ms, tb_t0.witness_ms, tb_t0.commit_ms, tb_t0.output_ms, tb_t0.gkr_ms, tb_t0.open_ms, peak_rss_gib()
+        );
+        println!(
+            "  TURBO GKR breakdown: outputs={:.1} product={:.1} skip={:.1} tables={:.1} tail={:.1} local={:.1} openings={:.1}",
+            bd0.outputs_ms, bd0.product_ms, bd0.skip_ms, bd0.tables_ms, bd0.tail_ms, bd0.local_ms, bd0.openings_ms
+        );
+        return;
+    }
 
     // Warmup + correctness check
     let (ef_proof, ef_t0) = prove_ef_baseline(shape, &inputs, &config);

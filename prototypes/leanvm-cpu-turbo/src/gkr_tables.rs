@@ -4,6 +4,7 @@
 //! so `#[inline(always)]` works cleanly and LLVM keeps all accumulators pinned in ZMM registers.
 
 use core::arch::x86_64::*;
+use std::sync::OnceLock;
 
 use primitives::bits::transpose_bytes16x16_per_lane512;
 use primitives::field::gf2_64::reduce as reduce_f64;
@@ -46,22 +47,51 @@ impl RowMapsF128 {
         Self { matrices }
     }
 
-    /// Build `halves` (1 or 2) full rows (`1600` positions) of `block` into `rows`.
-    pub fn rows(&self, block: &[u64], rows: &mut [u64], halves: usize) {
+    /// Build `halves` (1 or 2) rows and fuse Cyclic-5 `alpha` scaling in registers before storing
+    /// (eliminating an entire `102.4 KiB` L1d read+write pass per 4-row quad!).
+    pub fn rows_scaled(&self, block: &[u64], rows: &mut [u64], halves: usize, round: &RoundF128) {
         assert!(block.len() >= BITS * BLOCK_WORDS && halves <= 2 && rows.len() >= halves * ROW);
-        unsafe { self.rows_avx512(block, rows, halves) };
+        let scale = round.scaled.then_some(round);
+        unsafe { self.rows_avx512(block, rows, halves, scale) };
     }
 
-    unsafe fn rows_avx512(&self, block: &[u64], rows: &mut [u64], halves: usize) {
+    unsafe fn rows_avx512(&self, block: &[u64], rows: &mut [u64], halves: usize, scale: Option<&RoundF128>) {
         for g in 0..BITS / LANE_POS {
             let y = unsafe { transpose_position_bytes(block.as_ptr().add(LANE_POS * g * BLOCK_WORDS)) };
             for h in 0..halves {
                 let acc = self.accumulate(&y[GROUP_BYTES * h..][..GROUP_BYTES]);
-                for k in 0..2 {
-                    let words = byte_planes_to_words(acc[8 * k..][..8].try_into().unwrap());
-                    let dst = unsafe { rows.as_mut_ptr().add(h * ROW + k * BITS + LANE_POS * g) };
-                    for (r, &w) in words.iter().enumerate() {
-                        unsafe { _mm512_storeu_si512(dst.add(8 * r).cast(), w) };
+                let words0 = byte_planes_to_words(acc[0..8].try_into().unwrap());
+                let words1 = byte_planes_to_words(acc[8..16].try_into().unwrap());
+                let dst0 = unsafe { rows.as_mut_ptr().add(h * ROW + LANE_POS * g) };
+                let dst1 = unsafe { rows.as_mut_ptr().add(h * ROW + BITS + LANE_POS * g) };
+                if let Some(rnd) = scale {
+                    let base = LANE_POS * g;
+                    let a0 = rnd.alpha0.as_ptr();
+                    let a1 = rnd.alpha1.as_ptr();
+                    let a_s = rnd.alphas.as_ptr();
+                    for r in 0..8 {
+                        let off = base + 8 * r;
+                        let u = unsafe {
+                            [
+                                _mm512_loadu_si512(a0.add(off).cast()),
+                                _mm512_loadu_si512(a1.add(off).cast()),
+                            ]
+                        };
+                        let us = unsafe { _mm512_loadu_si512(a_s.add(off).cast()) };
+                        let v = [words0[r], words1[r]];
+                        let vs = unsafe { _mm512_xor_si512(v[0], v[1]) };
+                        let p = mul1_reduce(u, us, v, vs);
+                        unsafe {
+                            _mm512_storeu_si512(dst0.add(8 * r).cast(), p[0]);
+                            _mm512_storeu_si512(dst1.add(8 * r).cast(), p[1]);
+                        }
+                    }
+                } else {
+                    for r in 0..8 {
+                        unsafe {
+                            _mm512_storeu_si512(dst0.add(8 * r).cast(), words0[r]);
+                            _mm512_storeu_si512(dst1.add(8 * r).cast(), words1[r]);
+                        }
                     }
                 }
             }
@@ -168,56 +198,206 @@ fn byte_planes_to_words(a: &[__m512i; 8]) -> [__m512i; 8] {
 // ZERO-SPILL Standard-basis F128 3-Cofactor `quad_sums` & `fold_row`
 // ============================================================================
 
-/// Precomputed per-position weights and linear constants for 3-cofactor `quad_sums`.
+/// Precomputed per-position weights, Cyclic-5 `alpha` reparameterization, and linear constants.
+///
+/// When all 1,600 weights are nonzero (probability `1 - 1600 * 2^-128`, always true in practice),
+/// Cyclic-5 reparameterization computes:
+///   `S = sqrt(w0 * w1 * w2 * w3 * w4)` in `GF(2^128)` (`S = P^{2^127}`)
+///   `alpha[x] = S / (w[x] * w[(x + 2) % 5])`
+/// so `alpha[(x + 1) % 5] * alpha[(x + 2) % 5] == w[x]`, turning the weighted quadratic form
+///   `sum_x w[x] * t[x+1] * t[x+2]`
+/// into the UNWEIGHTED 3-cofactor sum on `tilde_t[x] = alpha[x] * t[x]`:
+///   `t2 * (t1 + t3) + t4 * (t3 + t0) + t0 * t1`
+/// with ZERO weight multiplications (`build_row_cofactors` eliminated: 348 -> 180 VPCLMULQDQ, -48.3%!)
+/// and ZERO `12 KiB` cofactor scratch buffer across ALL 6 passes of `Tail`!
 pub struct RoundF128 {
+    scaled: bool,
     w0: Vec<u64>,
     w1: Vec<u64>,
     ws: Vec<u64>,
     l0: Vec<u64>,
     l1: Vec<u64>,
     ls: Vec<u64>,
+    alpha0: Vec<u64>,
+    alpha1: Vec<u64>,
+    alphas: Vec<u64>,
+    alpha_inv: Vec<F128>,
+    tl0: Vec<u64>,
+    tl1: Vec<u64>,
+    tls: Vec<u64>,
 }
 
-/// Per-thread scratch for 3-cofactor `quad_sums`: holds the 3 reduced cofactors
-/// (`3 × 4 rows × 5 Keccak rows × 64 slices × 16 B = 61 KiB`, or 12 KiB per Keccak row!).
-/// Kept per-row (`12 KiB < 48 KiB L1d`) and split across 2 zero-spill 4-slot accumulator functions!
+/// Fast byte-LUT square root in `GF(2^128)`: `sqrt(a) = a^{2^127}` is F2-linear!
+/// 16 table lookups + 15 XORs (~10 ns instead of 127 squarings ~600 ns).
+fn sqrt_lut() -> &'static [[F128; 256]; 16] {
+    static LUT: OnceLock<Box<[[F128; 256]; 16]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut tables = Box::new([[F128::ZERO; 256]; 16]);
+        let slow_sqrt = |mut a: F128| {
+            for _ in 0..127 {
+                a = a.square();
+            }
+            a
+        };
+        for (byte_idx, tbl) in tables.iter_mut().enumerate() {
+            let basis: [F128; 8] = std::array::from_fn(|bit| {
+                let b = 8 * byte_idx + bit;
+                let elem = if b < 64 {
+                    F128::new(1u64 << b, 0)
+                } else {
+                    F128::new(0, 1u64 << (b - 64))
+                };
+                slow_sqrt(elem)
+            });
+            for v in 1..256usize {
+                let lsb = v.trailing_zeros() as usize;
+                tbl[v] = tbl[v & (v - 1)] + basis[lsb];
+            }
+        }
+        tables
+    })
+}
+
+#[inline(always)]
+fn f128_sqrt(a: F128) -> F128 {
+    let lut = sqrt_lut();
+    let [lo, hi] = a.to_limbs();
+    let mut acc = F128::ZERO;
+    for k in 0..8 {
+        acc += lut[k][((lo >> (8 * k)) & 0xff) as usize];
+        acc += lut[8 + k][((hi >> (8 * k)) & 0xff) as usize];
+    }
+    acc
+}
+
 impl RoundF128 {
     pub fn new(weights: &[F128], kappa: F128) -> Self {
         assert_eq!(weights.len(), BITS);
+        let scaled = weights.iter().all(|w| !w.is_zero());
         let mut w0 = vec![0u64; BITS];
         let mut w1 = vec![0u64; BITS];
         let mut ws = vec![0u64; BITS];
         let mut l0 = vec![0u64; BITS];
         let mut l1 = vec![0u64; BITS];
         let mut ls = vec![0u64; BITS];
-        for ky in 0..5 {
-            for c in 0..5 {
-                let lane = 5 * ky + c;
-                let prev2_lane = 5 * ky + (c + 3) % 5;
+        let mut alpha0 = if scaled { vec![0u64; BITS] } else { Vec::new() };
+        let mut alpha1 = if scaled { vec![0u64; BITS] } else { Vec::new() };
+        let mut alphas = if scaled { vec![0u64; BITS] } else { Vec::new() };
+        let mut alpha_inv = if scaled { vec![F128::ONE; BITS] } else { Vec::new() };
+        let mut tl0 = if scaled { vec![0u64; BITS] } else { Vec::new() };
+        let mut tl1 = if scaled { vec![0u64; BITS] } else { Vec::new() };
+        let mut tls = if scaled { vec![0u64; BITS] } else { Vec::new() };
+
+        if scaled {
+            // Montgomery batch inversion over all 320 `(ky, z)` square roots:
+            // ONLY 1 SINGLE `F128::inv()` per layer (instead of 3,200)!
+            // Algebra: `S = sqrt(w0*w1*w2*w3*w4)`, `alpha[c] = S^{-1} * w[c+1] * w[c+3] * w[c+4]`,
+            //          `alpha[c]^{-1} = S^{-1} * w[c] * w[c+2]`.
+            let mut s_vals = [F128::ONE; 320];
+            let mut pref = [F128::ONE; 320];
+            let mut run = F128::ONE;
+            for ky in 0..5 {
                 for z in 0..64 {
-                    let j = 64 * lane + z;
-                    let j_m2 = 64 * prev2_lane + z;
-                    let [a0, a1] = weights[j].to_limbs();
-                    w0[j] = a0;
-                    w1[j] = a1;
-                    ws[j] = a0 ^ a1;
-                    let [b0, b1] = (kappa * (weights[j_m2] + weights[j])).to_limbs();
-                    l0[j] = b0;
-                    l1[j] = b1;
-                    ls[j] = b0 ^ b1;
+                    let row_i = 64 * ky + z;
+                    let idx = |c: usize| 64 * (5 * ky + c) + z;
+                    let prod = weights[idx(0)]
+                        * weights[idx(1)]
+                        * weights[idx(2)]
+                        * weights[idx(3)]
+                        * weights[idx(4)];
+                    let s = f128_sqrt(prod);
+                    debug_assert_eq!(s.square(), prod);
+                    s_vals[row_i] = s;
+                    pref[row_i] = run;
+                    run *= s;
+                }
+            }
+            let mut inv_run = run.inv();
+            for row_i in (0..320).rev() {
+                let s_inv = inv_run * pref[row_i];
+                inv_run *= s_vals[row_i];
+                let (ky, z) = (row_i / 64, row_i % 64);
+                let idx = |c: usize| 64 * (5 * ky + c) + z;
+                let w: [F128; 5] = std::array::from_fn(|c| weights[idx(c)]);
+                let mut a = [F128::ZERO; 5];
+                for c in 0..5 {
+                    let j = idx(c);
+                    let w_c_c2 = w[c] * w[(c + 2) % 5];
+                    let ainv = s_inv * w_c_c2;
+                    let ac = s_inv * w[(c + 1) % 5] * w[(c + 3) % 5] * w[(c + 4) % 5];
+                    a[c] = ac;
+                    debug_assert_eq!(ac * ainv, F128::ONE);
+                    let [a0, a1] = ac.to_limbs();
+                    alpha0[j] = a0;
+                    alpha1[j] = a1;
+                    alphas[j] = a0 ^ a1;
+                    alpha_inv[j] = ainv;
+                    let lin = kappa * (w[(c + 3) % 5] + w[c]);
+                    let tlin = lin * ainv;
+                    let [b0, b1] = tlin.to_limbs();
+                    tl0[j] = b0;
+                    tl1[j] = b1;
+                    tls[j] = b0 ^ b1;
+                }
+                for c in 0..5 {
+                    debug_assert_eq!(a[(c + 1) % 5] * a[(c + 2) % 5], w[c]);
+                }
+            }
+        } else {
+            for ky in 0..5 {
+                for c in 0..5 {
+                    let lane = 5 * ky + c;
+                    let prev2_lane = 5 * ky + (c + 3) % 5;
+                    for z in 0..64 {
+                        let j = 64 * lane + z;
+                        let j_m2 = 64 * prev2_lane + z;
+                        let [a0, a1] = weights[j].to_limbs();
+                        w0[j] = a0;
+                        w1[j] = a1;
+                        ws[j] = a0 ^ a1;
+                        let [b0, b1] = (kappa * (weights[j_m2] + weights[j])).to_limbs();
+                        l0[j] = b0;
+                        l1[j] = b1;
+                        ls[j] = b0 ^ b1;
+                    }
                 }
             }
         }
-        Self { w0, w1, ws, l0, l1, ls }
+        Self {
+            scaled,
+            w0,
+            w1,
+            ws,
+            l0,
+            l1,
+            ls,
+            alpha0,
+            alpha1,
+            alphas,
+            alpha_inv,
+            tl0,
+            tl1,
+            tls,
+        }
     }
 
-    /// Zero-spill 3-cofactor `quad_sums`:
-    /// Processes 5 Keccak rows using three dedicated zero-spill functions:
-    ///   1. `build_row_cofactors`: computes 3 reduced cofactors (`12 KiB` L1d buffer, ~14 ZMMs -> 0 spills)
-    ///   2. `acc_slots_0123`: accumulates slots `0..4` (`12` acc ZMMs + `10` live temps = `22` ZMMs -> 0 spills!)
-    ///   3. `acc_slots_4567`: accumulates slots `4..8` (`12` acc ZMMs + `10` live temps = `22` ZMMs -> 0 spills!)
+    /// Unscale factor `alpha[j]^{-1}` applied ONCE to the single final row after `Tail` (`2 us`).
+    #[inline(always)]
+    pub fn unscale_factor(&self, j: usize) -> F128 {
+        if self.scaled {
+            self.alpha_inv[j]
+        } else {
+            F128::ONE
+        }
+    }
+
+    /// Zero-spill `quad_sums`: dispatches to Cyclic-5 unweighted `quad_sums_scaled` (180 VPCLMULQDQ,
+    /// ZERO `cof` buffer!) when all weights are nonzero, with exact 3-cofactor fallback otherwise.
     #[inline]
     pub fn quad_sums(&self, rows: [&[u64]; 4]) -> [F128; 8] {
+        if self.scaled {
+            return unsafe { self.quad_sums_scaled(rows) };
+        }
         unsafe {
             let zero = _mm512_setzero_si512();
             let mut acc_lo = [[zero; 3]; 4];
@@ -243,6 +423,200 @@ impl RoundF128 {
                 finish_acc(acc_hi[2]),
                 finish_acc(acc_hi[3]),
             ]
+        }
+    }
+
+    /// Cyclic-5 unweighted `quad_sums` on `alpha`-scaled rows: ZERO `build_row_cofactors`,
+    /// ZERO `12 KiB` stack buffer, 180 VPCLMULQDQ per 8 slices (-48.3% vs unscaled!).
+    #[inline]
+    unsafe fn quad_sums_scaled(&self, rows: [&[u64]; 4]) -> [F128; 8] {
+        unsafe {
+            let zero = _mm512_setzero_si512();
+            let mut acc_lo = [[zero; 3]; 4];
+            let mut acc_hi = [[zero; 3]; 4];
+            for ky in 0..5 {
+                let base = 5 * 64 * ky;
+                let r_c0 = rows.map(|r| r.as_ptr().add(base));
+                let r_c1 = rows.map(|r| r.as_ptr().add(BITS + base));
+                self.acc_scaled_0123(base, r_c0, r_c1, &mut acc_lo);
+                self.acc_scaled_4567(base, r_c0, r_c1, &mut acc_hi);
+            }
+            [
+                finish_acc(acc_lo[0]),
+                finish_acc(acc_lo[1]),
+                finish_acc(acc_lo[2]),
+                finish_acc(acc_lo[3]),
+                finish_acc(acc_hi[0]),
+                finish_acc(acc_hi[1]),
+                finish_acc(acc_hi[2]),
+                finish_acc(acc_hi[3]),
+            ]
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn acc_scaled_0123(
+        &self,
+        base: usize,
+        r_c0: [*const u64; 4],
+        r_c1: [*const u64; 4],
+        acc_in: &mut [[__m512i; 3]; 4],
+    ) {
+        unsafe {
+            let mut a0 = acc_in[0];
+            let mut a1 = acc_in[1];
+            let mut a2 = acc_in[2];
+            let mut a3 = acc_in[3];
+
+            for z in (0..64).step_by(8) {
+                let ld_l = |c: usize| {
+                    let off = base + 64 * c + z;
+                    [
+                        _mm512_loadu_si512(self.tl0.as_ptr().add(off).cast()),
+                        _mm512_loadu_si512(self.tl1.as_ptr().add(off).cast()),
+                    ]
+                };
+                let ld_t = |r: usize, c: usize| {
+                    [
+                        _mm512_loadu_si512(r_c0[r].add(64 * c + z).cast()),
+                        _mm512_loadu_si512(r_c1[r].add(64 * c + z).cast()),
+                    ]
+                };
+
+                let ld_ls = |c: usize| {
+                    let off = base + 64 * c + z;
+                    _mm512_loadu_si512(self.tls.as_ptr().add(off).cast())
+                };
+                // Rows (0, 1) -> a0 = F(r0), a1 = Q(r0 + r1)
+                let t0_0 = ld_t(0, 0);
+                let t1_0 = ld_t(0, 1);
+                let t2_0 = ld_t(0, 2);
+                let t3_0 = ld_t(0, 3);
+                let t4_0 = ld_t(0, 4);
+                mul_acc_pair(&mut a0, xor3(t1_0, t3_0, ld_l(2)), t2_0);
+                mul_acc_pair(&mut a0, xor3(t3_0, t0_0, ld_l(4)), t4_0);
+                mul_acc_pair(&mut a0, xor2(t1_0, ld_l(0)), t0_0);
+                mul_acc(&mut a0, ld_l(1), ld_ls(1), t1_0);
+                mul_acc(&mut a0, ld_l(3), ld_ls(3), t3_0);
+
+                let d0 = xor2(t0_0, ld_t(1, 0));
+                let d1 = xor2(t1_0, ld_t(1, 1));
+                let d2 = xor2(t2_0, ld_t(1, 2));
+                let d3 = xor2(t3_0, ld_t(1, 3));
+                let d4 = xor2(t4_0, ld_t(1, 4));
+                mul_acc_pair(&mut a1, xor2(d1, d3), d2);
+                mul_acc_pair(&mut a1, xor2(d3, d0), d4);
+                mul_acc_pair(&mut a1, d1, d0);
+
+                // Rows (2, 3) -> a2 = F(r2), a3 = Q(r2 + r3)
+                let t0_2 = ld_t(2, 0);
+                let t1_2 = ld_t(2, 1);
+                let t2_2 = ld_t(2, 2);
+                let t3_2 = ld_t(2, 3);
+                let t4_2 = ld_t(2, 4);
+                mul_acc_pair(&mut a2, xor3(t1_2, t3_2, ld_l(2)), t2_2);
+                mul_acc_pair(&mut a2, xor3(t3_2, t0_2, ld_l(4)), t4_2);
+                mul_acc_pair(&mut a2, xor2(t1_2, ld_l(0)), t0_2);
+                mul_acc(&mut a2, ld_l(1), ld_ls(1), t1_2);
+                mul_acc(&mut a2, ld_l(3), ld_ls(3), t3_2);
+
+                let e0 = xor2(t0_2, ld_t(3, 0));
+                let e1 = xor2(t1_2, ld_t(3, 1));
+                let e2 = xor2(t2_2, ld_t(3, 2));
+                let e3 = xor2(t3_2, ld_t(3, 3));
+                let e4 = xor2(t4_2, ld_t(3, 4));
+                mul_acc_pair(&mut a3, xor2(e1, e3), e2);
+                mul_acc_pair(&mut a3, xor2(e3, e0), e4);
+                mul_acc_pair(&mut a3, e1, e0);
+            }
+
+            acc_in[0] = a0;
+            acc_in[1] = a1;
+            acc_in[2] = a2;
+            acc_in[3] = a3;
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn acc_scaled_4567(
+        &self,
+        base: usize,
+        r_c0: [*const u64; 4],
+        r_c1: [*const u64; 4],
+        acc_in: &mut [[__m512i; 3]; 4],
+    ) {
+        unsafe {
+            let mut a4 = acc_in[0];
+            let mut a5 = acc_in[1];
+            let mut a6 = acc_in[2];
+            let mut a7 = acc_in[3];
+
+            for z in (0..64).step_by(8) {
+                let ld_l = |c: usize| {
+                    let off = base + 64 * c + z;
+                    [
+                        _mm512_loadu_si512(self.tl0.as_ptr().add(off).cast()),
+                        _mm512_loadu_si512(self.tl1.as_ptr().add(off).cast()),
+                    ]
+                };
+                let ld_t = |r: usize, c: usize| {
+                    [
+                        _mm512_loadu_si512(r_c0[r].add(64 * c + z).cast()),
+                        _mm512_loadu_si512(r_c1[r].add(64 * c + z).cast()),
+                    ]
+                };
+
+                let ld_ls = |c: usize| {
+                    let off = base + 64 * c + z;
+                    _mm512_loadu_si512(self.tls.as_ptr().add(off).cast())
+                };
+                // a4 = F(r1)
+                let t0_1 = ld_t(1, 0);
+                let t1_1 = ld_t(1, 1);
+                let t2_1 = ld_t(1, 2);
+                let t3_1 = ld_t(1, 3);
+                let t4_1 = ld_t(1, 4);
+                mul_acc_pair(&mut a4, xor3(t1_1, t3_1, ld_l(2)), t2_1);
+                mul_acc_pair(&mut a4, xor3(t3_1, t0_1, ld_l(4)), t4_1);
+                mul_acc_pair(&mut a4, xor2(t1_1, ld_l(0)), t0_1);
+                mul_acc(&mut a4, ld_l(1), ld_ls(1), t1_1);
+                mul_acc(&mut a4, ld_l(3), ld_ls(3), t3_1);
+
+                // a6 = Q(r1 + r3)
+                let v0 = xor2(t0_1, ld_t(3, 0));
+                let v1 = xor2(t1_1, ld_t(3, 1));
+                let v2 = xor2(t2_1, ld_t(3, 2));
+                let v3 = xor2(t3_1, ld_t(3, 3));
+                let v4 = xor2(t4_1, ld_t(3, 4));
+                mul_acc_pair(&mut a6, xor2(v1, v3), v2);
+                mul_acc_pair(&mut a6, xor2(v3, v0), v4);
+                mul_acc_pair(&mut a6, v1, v0);
+
+                // a5 = Q(r0 + r2)
+                let u0 = xor2(ld_t(0, 0), ld_t(2, 0));
+                let u1 = xor2(ld_t(0, 1), ld_t(2, 1));
+                let u2 = xor2(ld_t(0, 2), ld_t(2, 2));
+                let u3 = xor2(ld_t(0, 3), ld_t(2, 3));
+                let u4 = xor2(ld_t(0, 4), ld_t(2, 4));
+                mul_acc_pair(&mut a5, xor2(u1, u3), u2);
+                mul_acc_pair(&mut a5, xor2(u3, u0), u4);
+                mul_acc_pair(&mut a5, u1, u0);
+
+                // a7 = Q(r0 + r1 + r2 + r3)
+                let w0 = xor2(u0, v0);
+                let w1 = xor2(u1, v1);
+                let w2 = xor2(u2, v2);
+                let w3 = xor2(u3, v3);
+                let w4 = xor2(u4, v4);
+                mul_acc_pair(&mut a7, xor2(w1, w3), w2);
+                mul_acc_pair(&mut a7, xor2(w3, w0), w4);
+                mul_acc_pair(&mut a7, w1, w0);
+            }
+
+            acc_in[0] = a4;
+            acc_in[1] = a5;
+            acc_in[2] = a6;
+            acc_in[3] = a7;
         }
     }
 
@@ -463,6 +837,16 @@ impl RoundF128 {
 #[inline(always)]
 fn xor2(u: [__m512i; 2], v: [__m512i; 2]) -> [__m512i; 2] {
     unsafe { [_mm512_xor_si512(u[0], v[0]), _mm512_xor_si512(u[1], v[1])] }
+}
+
+#[inline(always)]
+fn xor3(u: [__m512i; 2], v: [__m512i; 2], w: [__m512i; 2]) -> [__m512i; 2] {
+    unsafe {
+        [
+            _mm512_ternarylogic_epi64::<0x96>(u[0], v[0], w[0]),
+            _mm512_ternarylogic_epi64::<0x96>(u[1], v[1], w[1]),
+        ]
+    }
 }
 
 #[inline(always)]

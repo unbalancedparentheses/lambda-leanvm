@@ -12,8 +12,11 @@
 //! 3. Vectorized AVX-512 `folded.block` (`F128x8::from(F64x8)` instead of scalar loop + precomputed
 //!    constant `cx` lanes).
 
+use core::arch::x86_64::*;
+use std::cell::RefCell;
 use std::mem::MaybeUninit;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use fiat_shamir::merkle::Hash;
 use keccak_gkr::{Openings, Shape};
@@ -59,6 +62,11 @@ pub struct TurboProverData {
     merkle_tree: TurboCutTree,
 }
 
+fn profile_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PROFILE").ok().as_deref() == Some("1"))
+}
+
 /// Commit to `stack` (`50 * n` active words -> `row_words = 56`, THP-backed!) and sample OOD (`50` lanes!).
 pub fn commit_and_ood_turbo(
     ps: &mut ProverState,
@@ -66,6 +74,8 @@ pub fn commit_and_ood_turbo(
     stack: &[F64],
     log_inv_rate: usize,
 ) -> (TurboProverData, StackClaim) {
+    let prof = profile_enabled();
+    let t0 = Instant::now();
     let log_n = shape.stack_log();
     let log_batch_size = INITIAL_FOLDING_FACTOR;
     let log_rows = log_n - log_batch_size;
@@ -81,9 +91,15 @@ pub fn commit_and_ood_turbo(
     let codeword = encode_lane_major_thp(&ntt, stack, n_lanes, row_words, log_inv_rate, &on_rows);
     let merkle_tree = tree.finish();
     let root = merkle_tree.root();
+    let t_ntt_merkle = t0.elapsed().as_secs_f64() * 1e3;
 
+    let t1 = Instant::now();
     ps.add_root(&root);
     let ood = pcs::ood::ood_sample(ps, stack, log_n);
+    let t_ood = t1.elapsed().as_secs_f64() * 1e3;
+    if prof {
+        println!("    [PROF commit] ntt+merkle={t_ntt_merkle:.1} ms | ood={t_ood:.1} ms");
+    }
 
     (
         TurboProverData {
@@ -849,6 +865,79 @@ struct LaneRoundsTurbo {
     round: usize,
 }
 
+/// Thread-local L2-hot scratch for `LaneRoundsTurbo::write_pairs`, avoiding ~250 MiB of per-round
+/// heap allocation & zero-initialization across parallel tasks!
+struct WritePairsScratch {
+    sa: Vec<MaybeUninit<F128>>,
+    sb: Vec<MaybeUninit<F128>>,
+    xf: Vec<F128>,
+    zeros: Vec<F128>,
+    limbs: [[Vec<F64>; 2]; 3],
+}
+
+impl WritePairsScratch {
+    fn new() -> Self {
+        Self {
+            sa: Vec::new(),
+            sb: Vec::new(),
+            xf: Vec::new(),
+            zeros: Vec::new(),
+            limbs: std::array::from_fn(|_| [Vec::new(), Vec::new()]),
+        }
+    }
+
+    fn prepare(&mut self, block: usize, limb_len: usize, active: [bool; 3], need_zeros: bool) {
+        if self.sa.len() < block {
+            self.sa.resize(block, MaybeUninit::uninit());
+            self.sb.resize(block, MaybeUninit::uninit());
+            self.xf.resize(block, F128::ZERO);
+        }
+        if need_zeros && self.zeros.len() < block {
+            self.zeros.resize(block, F128::ZERO);
+        }
+        for (i, &on) in active.iter().enumerate() {
+            if on && self.limbs[i][0].len() < limb_len {
+                self.limbs[i][0].resize(limb_len, F64::ZERO);
+                self.limbs[i][1].resize(limb_len, F64::ZERO);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static TLS_WRITE_PAIRS: RefCell<WritePairsScratch> = RefCell::new(WritePairsScratch::new());
+}
+
+/// Vectorized AVX-512 `[lo, hi]` deinterleave of `F128` slices into two `F64` slices (`8 × F128` per iter).
+#[inline(always)]
+fn unpack_f128_limbs_avx512(values: &[F128], lo_out: &mut [F64], hi_out: &mut [F64]) {
+    let n = values.len();
+    debug_assert!(lo_out.len() >= n && hi_out.len() >= n);
+    let mut i = 0usize;
+    unsafe {
+        let idx_lo = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+        let idx_hi = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+        let src = values.as_ptr().cast::<u64>();
+        let d_lo = lo_out.as_mut_ptr().cast::<u64>();
+        let d_hi = hi_out.as_mut_ptr().cast::<u64>();
+        while i + 8 <= n {
+            let v0 = _mm512_loadu_si512(src.add(2 * i).cast());
+            let v1 = _mm512_loadu_si512(src.add(2 * i + 8).cast());
+            let lo = _mm512_permutex2var_epi64(v0, idx_lo, v1);
+            let hi = _mm512_permutex2var_epi64(v0, idx_hi, v1);
+            _mm512_storeu_si512(d_lo.add(i).cast(), lo);
+            _mm512_storeu_si512(d_hi.add(i).cast(), hi);
+            i += 8;
+        }
+    }
+    while i < n {
+        let [l, h] = values[i].to_limbs();
+        lo_out[i] = F64(l);
+        hi_out[i] = F64(h);
+        i += 1;
+    }
+}
+
 impl LaneRoundsTurbo {
     fn new(stack: Vec<F64>, a: Vec<F128>, n_terms: usize, terms: Terms, lane_block: usize) -> Self {
         let n_lanes = stack.len() / lane_block;
@@ -922,8 +1011,9 @@ impl LaneRoundsTurbo {
         let n_pairs = count.div_ceil(2);
         let (low, block) = (terms.low_vars, 1usize << terms.low_vars);
         let (group, head) = (1usize << (self.round - 1), self.round);
-        // THP-backed `f, g` buffers eliminate 4 KiB minor page faults on 400+ MiB allocations!
+        // THP-backed `f, g` buffers; use temporal stores when `f + g <= 32 MiB` so L3-resident rounds stay hot!
         let (mut f, mut g) = (uninit_huge_vec::<F128>(n_pairs * len), uninit_huge_vec::<F128>(n_pairs * len));
+        let use_stream = 2 * n_pairs * len * std::mem::size_of::<F128>() > (32 << 20);
         let (fp, gp) = (parallel::SendPtr(f.as_mut_ptr()), parallel::SendPtr(g.as_mut_ptr()));
         let live = |m: usize, slot: usize| match slot {
             0 | 1 => &needs[m * nt..][..nt],
@@ -931,62 +1021,75 @@ impl LaneRoundsTurbo {
         };
         let rows = terms.project_rows(n_pairs, SLOTS, live, |m, blocks, feed| {
             let stream = Stream::new();
-            let (mut sa, mut sb) = (primitives::uninit_vec(block), primitives::uninit_vec(block));
-            let mut xf = vec![F128::ZERO; block];
-            let zeros = (2 * m + 1 >= count).then(|| vec![F128::ZERO; block]);
-            let mut limbs = [0, 2, 4].map(|slot| {
-                live(m, slot)
-                    .contains(&true)
-                    .then(|| [0; 2].map(|_| vec![F64::ZERO; SWEEP << low]))
-            });
-            let mut tags = [false; SWEEP];
-            let stacked = 2 * m * group..((2 * m + 1) * group).min(self.n_stack);
-            let repeats = |b: usize| {
-                head <= HEAD
-                    && stacked
-                        .clone()
-                        .all(|l| terms.lane_repeats(l, b..b + 1).first() == Some(&true))
-            };
-            let mut last: Option<(F128, [F128; HEAD])> = None;
-            for start in blocks.clone().step_by(SWEEP) {
-                let sweep = start..(start + SWEEP).min(blocks.end);
-                for (k, b) in sweep.clone().enumerate() {
-                    let first = b << low;
-                    let pa = folded.block(2 * m, first, &mut sa);
-                    let pb: &[F128] = match &zeros {
-                        Some(z) => z,
-                        None => folded.block(2 * m + 1, first, &mut sb),
-                    };
-                    unsafe {
-                        stream.copy(fp.slice(m * len + first, block), pa);
-                        stream.copy(gp.slice(m * len + first, block), pb);
-                    }
-                    let out_fn = |c: usize| match last {
-                        Some((before, _)) if c + 1 == first => before,
-                        _ => folded.at(2 * m, c),
-                    };
-                    mul_x_block(pa, first, out_fn, &mut xf);
-                    let words: [F128; HEAD] = xf[..HEAD].try_into().unwrap();
-                    tags[k] = last.is_some_and(|(_, w)| w == words) && repeats(b);
-                    last = Some((pa[block - 1], words));
-                    for (limbs, values) in limbs.iter_mut().zip([&*xf, &*pa, pb]) {
-                        if let Some([lo, hi]) = limbs {
-                            for ((lo, hi), v) in lo[k << low..].iter_mut().zip(&mut hi[k << low..]).zip(values) {
-                                let [l, h] = v.to_limbs();
-                                (*lo, *hi) = (F64(l), F64(h));
+            let active = [0, 2, 4].map(|slot| live(m, slot).contains(&true));
+            let need_zeros = 2 * m + 1 >= count;
+            TLS_WRITE_PAIRS.with(|cell| {
+                let mut sc = cell.borrow_mut();
+                sc.prepare(block, SWEEP << low, active, need_zeros);
+                let mut tags = [false; SWEEP];
+                let stacked = 2 * m * group..((2 * m + 1) * group).min(self.n_stack);
+                let repeats = |b: usize| {
+                    head <= HEAD
+                        && stacked
+                            .clone()
+                            .all(|l| terms.lane_repeats(l, b..b + 1).first() == Some(&true))
+                };
+                let mut last: Option<(F128, [F128; HEAD])> = None;
+                for start in blocks.clone().step_by(SWEEP) {
+                    let sweep = start..(start + SWEEP).min(blocks.end);
+                    for (k, b) in sweep.clone().enumerate() {
+                        let first = b << low;
+                        let WritePairsScratch { sa, sb, xf, zeros, limbs } = &mut *sc;
+                        let pa = folded.block(2 * m, first, &mut sa[..block]);
+                        let pb: &[F128] = if need_zeros {
+                            &zeros[..block]
+                        } else {
+                            folded.block(2 * m + 1, first, &mut sb[..block])
+                        };
+                        unsafe {
+                            let fd = fp.slice(m * len + first, block);
+                            let gd = gp.slice(m * len + first, block);
+                            if use_stream {
+                                stream.copy(fd, pa);
+                                stream.copy(gd, pb);
+                            } else {
+                                fd.write_copy_of_slice(pa);
+                                gd.write_copy_of_slice(pb);
                             }
+                        }
+                        let out_fn = |c: usize| match last {
+                            Some((before, _)) if c + 1 == first => before,
+                            _ => folded.at(2 * m, c),
+                        };
+                        mul_x_block(pa, first, out_fn, &mut xf[..block]);
+                        let words: [F128; HEAD] = xf[..HEAD].try_into().unwrap();
+                        tags[k] = last.is_some_and(|(_, w)| w == words) && repeats(b);
+                        last = Some((pa[block - 1], words));
+                        let off = k << low;
+                        if active[0] {
+                            let [lo, hi] = &mut limbs[0];
+                            unpack_f128_limbs_avx512(&xf[..block], &mut lo[off..], &mut hi[off..]);
+                        }
+                        if active[1] {
+                            let [lo, hi] = &mut limbs[1];
+                            unpack_f128_limbs_avx512(pa, &mut lo[off..], &mut hi[off..]);
+                        }
+                        if active[2] {
+                            let [lo, hi] = &mut limbs[2];
+                            unpack_f128_limbs_avx512(pb, &mut lo[off..], &mut hi[off..]);
+                        }
+                    }
+                    let words = sweep.len() << low;
+                    for (idx, &on) in active.iter().enumerate() {
+                        if on {
+                            let slot = 2 * idx;
+                            let t = if slot == 0 { &tags[..sweep.len()] } else { &[] };
+                            feed(slot, start, &sc.limbs[idx][0][..words], t);
+                            feed(slot + 1, start, &sc.limbs[idx][1][..words], t);
                         }
                     }
                 }
-                let words = sweep.len() << low;
-                for (slot, limbs) in (0..).step_by(2).zip(&limbs) {
-                    if let Some([lo, hi]) = limbs {
-                        let t = if slot == 0 { &tags[..sweep.len()] } else { &[] };
-                        feed(slot, start, &lo[..words], t);
-                        feed(slot + 1, start, &hi[..words], t);
-                    }
-                }
-            }
+            });
         });
         for m in 0..n_pairs {
             for c in lb..len {
@@ -1131,21 +1234,49 @@ impl Dense {
         let per = self.cols_per_task();
         let sums = parallel::map_reduce(
             low.div_ceil(per),
-            || [F128Unreduced::ZERO; 4],
+            || [Acc8::ZERO; 4],
             |t| {
                 let cols = t * per..((t + 1) * per).min(low);
                 let mut xf = primitives::uninit_vec(cols.len() * pairs);
                 let xf = mul_x_strided(f, s, 2, cols.start, &mut xf);
-                let mut acc = [F128Unreduced::ZERO; 4];
-                for (i, xf) in xf.chunks_exact(pairs).enumerate() {
-                    let c = cols.start + i;
-                    let (lanes, w) = (&f[c * s..][..s], &w[c * s..][..s]);
-                    for m in 0..pairs {
-                        let (w0, w1, fm, gm, xfm) = (w[2 * m], w[2 * m + 1], lanes[2 * m], lanes[2 * m + 1], xf[m]);
+                let mut acc = [Acc8::ZERO; 4];
+                if pairs == 8 {
+                    for (i, xf8) in xf.as_chunks::<8>().0.iter().enumerate() {
+                        let c = cols.start + i;
+                        let f16 = &f[c * 16..][..16];
+                        let w16 = &w[c * 16..][..16];
+                        let (fl, fh) = f16.split_at(8);
+                        let (wl, wh) = w16.split_at(8);
+                        let (fm, gm) = F128x8::even_odd(
+                            F128x8::from_array(fl.try_into().unwrap()),
+                            F128x8::from_array(fh.try_into().unwrap()),
+                        );
+                        let (w0, w1) = F128x8::even_odd(
+                            F128x8::from_array(wl.try_into().unwrap()),
+                            F128x8::from_array(wh.try_into().unwrap()),
+                        );
+                        let xfm = F128x8::from_array(xf8);
                         acc[0] ^= w0.mul_unreduced(gm);
                         acc[1] ^= (w0 + w1).mul_unreduced(fm);
                         acc[2] ^= w0.mul_unreduced(xfm);
                         acc[3] ^= w1.mul_unreduced(xfm);
+                    }
+                } else {
+                    let mut sc = [F128Unreduced::ZERO; 4];
+                    for (i, xf) in xf.chunks_exact(pairs).enumerate() {
+                        let c = cols.start + i;
+                        let (lanes, w) = (&f[c * s..][..s], &w[c * s..][..s]);
+                        for m in 0..pairs {
+                            let (w0, w1, fm, gm, xfm) =
+                                (w[2 * m], w[2 * m + 1], lanes[2 * m], lanes[2 * m + 1], xf[m]);
+                            sc[0] ^= w0.mul_unreduced(gm);
+                            sc[1] ^= (w0 + w1).mul_unreduced(fm);
+                            sc[2] ^= w0.mul_unreduced(xfm);
+                            sc[3] ^= w1.mul_unreduced(xfm);
+                        }
+                    }
+                    for k in 0..4 {
+                        acc[k] ^= Acc8::from(sc[k]);
                     }
                 }
                 acc
@@ -1155,7 +1286,7 @@ impl Dense {
                 a
             },
         );
-        sums.map(F128Unreduced::reduce)
+        sums.map(Acc8::reduce)
     }
 
     fn fold(&mut self, ch: &FoldChallenges) {
@@ -1163,20 +1294,41 @@ impl Dense {
         let n_cols = self.f.len() / s;
         let per = self.cols_per_task();
         let FoldChallenges { alpha, beta } = *ch;
+        let alpha8 = F128x8::splat(alpha);
+        let beta8 = F128x8::splat(beta);
         let f = &self.f;
         let mut next = uninit_huge_vec::<F128>((n_cols + 1) * pairs);
         parallel::chunks_mut(&mut next, per * pairs, |t, out| {
             let first = t * per;
             let out = mul_x_strided(f, s, 2, first, out);
-            for (i, out) in out.chunks_exact_mut(pairs).enumerate() {
-                let c = first + i;
-                if c == n_cols {
-                    out.iter_mut().for_each(|o| *o = beta * *o);
-                    continue;
+            if pairs == 8 {
+                for (i, out8) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                    let c = first + i;
+                    let xfm = F128x8::from_array(out8);
+                    if c == n_cols {
+                        *out8 = (beta8 * xfm).to_array();
+                        continue;
+                    }
+                    let f16 = &f[c * 16..][..16];
+                    let (fl, fh) = f16.split_at(8);
+                    let (fm, gm) = F128x8::even_odd(
+                        F128x8::from_array(fl.try_into().unwrap()),
+                        F128x8::from_array(fh.try_into().unwrap()),
+                    );
+                    let sum = alpha8.mul_unreduced(fm) ^ beta8.mul_unreduced(xfm);
+                    *out8 = (gm + sum.reduce_lanes()).to_array();
                 }
-                let lanes = &f[c * s..][..s];
-                for (m, o) in out.iter_mut().enumerate() {
-                    *o = lanes[2 * m + 1] + alpha * lanes[2 * m] + beta * *o;
+            } else {
+                for (i, out) in out.chunks_exact_mut(pairs).enumerate() {
+                    let c = first + i;
+                    if c == n_cols {
+                        out.iter_mut().for_each(|o| *o = beta * *o);
+                        continue;
+                    }
+                    let lanes = &f[c * s..][..s];
+                    for (m, o) in out.iter_mut().enumerate() {
+                        *o = lanes[2 * m + 1] + alpha * lanes[2 * m] + beta * *o;
+                    }
                 }
             }
         });
@@ -1765,18 +1917,29 @@ pub fn open_commitment_turbo(
     }
 
     // 3. Level-0 Turbo Fold Rounds (50 active lanes + THP!)
+    let prof = profile_enabled();
+    let t_l0 = Instant::now();
     let mut claim = target;
     let mut lanes = LaneRoundsTurbo::new(stack, a, n_terms, terms, lane_block);
     let mut rounds = Vec::with_capacity(config.initial_k);
-    for _ in 0..config.initial_k {
+    let mut round_ms = [0.0f64; 8];
+    for r_idx in 0..config.initial_k {
+        let tr = Instant::now();
         let tbl = lanes.table();
         let ch = fold_round(ps, &tbl);
         let [u0, w, c0, c1] = tbl;
         claim = u0 + ch.beta * c0 + ch.alpha * (u0 + claim + ch.alpha * w + ch.beta * (c0 + c1));
         lanes.fold(&ch);
         rounds.push(ch);
+        if r_idx < 8 {
+            round_ms[r_idx] = tr.elapsed().as_secs_f64() * 1e3;
+        }
     }
+    let tf = Instant::now();
     let (mut p, mut w) = lanes.finish();
+    let finish_ms = tf.elapsed().as_secs_f64() * 1e3;
+    let l0_total_ms = t_l0.elapsed().as_secs_f64() * 1e3;
+    let t_levels = Instant::now();
 
     let level_shapes = config.level_shapes(log_n);
     let r_levels = config.level_steps;
@@ -1786,8 +1949,11 @@ pub fn open_commitment_turbo(
     let mut wtns_prev: Option<LigeroWitness> = None;
 
     // 4. Recursive WHIR Levels 0..=r
+    let (mut t_dense, mut t_commit, mut t_ood, mut t_queries, mut t_induce, mut t_tail) =
+        (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
     for level in 0..=r_levels {
         if level > 0 {
+            let td = Instant::now();
             let k_prev = level_shapes.ks[level];
             let mut dense = Dense {
                 f: p,
@@ -1804,11 +1970,13 @@ pub fn open_commitment_turbo(
                 rounds.push(ch);
             }
             (p, w) = (dense.f, dense.w);
+            t_dense += td.elapsed().as_secs_f64() * 1e3;
         }
         let mu = w.len().ilog2() as usize;
         let block_len = wtns_prev.as_ref().map_or(block_len_0, |wt| wt.block_len);
 
         if level == r_levels {
+            let tt = Instant::now();
             ps.add_scalars(&p);
             ps.grind(QUERY_GRINDING_BITS);
             let queries = sample_queries_ordered(ps, block_len, config.queries[level]);
@@ -1829,28 +1997,56 @@ pub fn open_commitment_turbo(
                     w = vec![interp(w[0], w[1], r)];
                 }
             }
+            t_tail += tt.elapsed().as_secs_f64() * 1e3;
+            if prof {
+                let lv_ms = t_levels.elapsed().as_secs_f64() * 1e3;
+                println!(
+                    "    [PROF open] L0={l0_total_ms:.1} ms (r0={:.1} r1={:.1} r2={:.1} r3={:.1} r4={:.1} r5={:.1} finish={finish_ms:.1}) | L0..Lr={lv_ms:.1} ms (commit={t_commit:.1} ood={t_ood:.1} queries={t_queries:.1} induce={t_induce:.1} dense={t_dense:.1} tail={t_tail:.1})",
+                    round_ms[0], round_ms[1], round_ms[2], round_ms[3], round_ms[4], round_ms[5]
+                );
+            }
             return;
         }
 
+        let tc = Instant::now();
         let p_high = p.split_off(1 << mu);
         let k_next = level_shapes.ks[level + 1];
         let wtns_next = ligero_commit_ext(&p, mu - k_next, k_next, config.log_inv_rates[level + 1]);
         ps.add_root(&wtns_next.root());
         ps.add_scalars(&p_high);
+        t_commit += tc.elapsed().as_secs_f64() * 1e3;
 
+        let to = Instant::now();
         ps.grind(OOD_GRINDING_BITS);
         let eq = eq_table(&ps.sample_vec(mu));
         let y = parallel::map_reduce(
             p.len().div_ceil(ROUND_CHUNK),
-            || F128::ZERO,
+            || Acc8::ZERO,
             |t| {
                 let at = t * ROUND_CHUNK..((t + 1) * ROUND_CHUNK).min(p.len());
-                p[at.clone()].iter().zip(&eq[at]).map(|(&a, &b)| a * b).sum()
+                let (p8, pr) = p[at.clone()].as_chunks::<8>();
+                let (e8, er) = eq[at].as_chunks::<8>();
+                let mut acc = Acc8::ZERO;
+                for (a, b) in p8.iter().zip(e8) {
+                    acc ^= F128x8::from_array(a).mul_unreduced(F128x8::from_array(b));
+                }
+                let mut rem = F128Unreduced::ZERO;
+                for (&a, &b) in pr.iter().zip(er) {
+                    rem ^= a.mul_unreduced(b);
+                }
+                acc ^= Acc8::from(rem);
+                acc
             },
-            |a, b| a + b,
-        );
+            |mut a, b| {
+                a ^= b;
+                a
+            },
+        )
+        .reduce();
         ps.add_scalar(y);
+        t_ood += to.elapsed().as_secs_f64() * 1e3;
 
+        let tq = Instant::now();
         ps.grind(QUERY_GRINDING_BITS);
         let queries = sample_queries_ordered(ps, block_len, config.queries[level]);
         let lambda = ps.sample();
@@ -1890,8 +2086,12 @@ pub fn open_commitment_turbo(
             })
             .collect();
         let enforced: F128 = values.iter().zip(&weights).map(|(&v, &wt)| v * wt).sum();
+        t_queries += tq.elapsed().as_secs_f64() * 1e3;
+
+        let ti = Instant::now();
         let basis = induce_basis_auto(mu, block_len.ilog2() as usize - mu, &queries, &weights);
         glue(&mut w, &mut claim, [(eq, y), (basis, enforced)], lambda);
+        t_induce += ti.elapsed().as_secs_f64() * 1e3;
 
         wtns_prev = Some(wtns_next);
     }

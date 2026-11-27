@@ -108,23 +108,38 @@ fn fused_lanes_avx512<const N: usize, const T: usize>(
         lane += CHUNK;
     }
     if lane < len {
-        let reg = lane / 8;
-        let n = |k: usize| (len - lane - 8 * k).min(8);
-        let vectors = (len - lane).div_ceil(8);
-        let mut v: RowVectors<N> = std::array::from_fn(|i| {
-            std::array::from_fn(|k| match &src {
-                _ if k >= vectors => unsafe { _mm512_setzero_si512() },
-                Some(src) => load_prefix(src[i], reg + k, n(k)),
-                None => load_prefix(&*rows[i], reg + k, n(k)),
-            })
-        });
-        match vectors {
-            1 => kernel(&mut v, &tw, 1),
-            _ => kernel(&mut v, &tw, LANE_VECTORS),
-        }
-        for i in 0..N {
-            for k in 0..vectors {
-                store_prefix(rows[i], reg + k, n(k), v[i][k]);
+        let rem = len - lane;
+        if rem == 8 {
+            let mut v: RowVectors<N> = std::array::from_fn(|i| {
+                let v0 = match &src {
+                    Some(src) => load(&src[i][lane..lane + 8], 0),
+                    None => load(&rows[i][lane..lane + 8], 0),
+                };
+                [v0, unsafe { _mm512_setzero_si512() }]
+            });
+            kernel(&mut v, &tw, 1);
+            for i in 0..N {
+                store(&mut rows[i][lane..lane + 8], 0, v[i][0]);
+            }
+        } else {
+            let reg = lane / 8;
+            let n = |k: usize| (rem - 8 * k).min(8);
+            let vectors = rem.div_ceil(8);
+            let mut v: RowVectors<N> = std::array::from_fn(|i| {
+                std::array::from_fn(|k| match &src {
+                    _ if k >= vectors => unsafe { _mm512_setzero_si512() },
+                    Some(src) => load_prefix(src[i], reg + k, n(k)),
+                    None => load_prefix(&*rows[i], reg + k, n(k)),
+                })
+            });
+            match vectors {
+                1 => kernel(&mut v, &tw, 1),
+                _ => kernel(&mut v, &tw, LANE_VECTORS),
+            }
+            for i in 0..N {
+                for k in 0..vectors {
+                    store_prefix(rows[i], reg + k, n(k), v[i][k]);
+                }
             }
         }
     }
@@ -696,6 +711,60 @@ pub fn encode_interleaved_thp(
         let stream_lines = num_ntts.is_multiple_of(8) && total_words >= (1 << 20);
         let piece = if stream_lines { 8 } else { num_ntts };
 
+        // Batch 8 consecutive `t`s (`8 * num_ntts` contiguous writes per `(blk, i)`) when it fits in L2
+        // so streaming stores emit 2 KiB contiguous bursts instead of 256 B 1-MiB-strided scatters!
+        const BATCH_T: usize = 8;
+        if from_msg && step >= BATCH_T && BATCH_T * group_len <= (1 << 15) {
+            let batch_len = BATCH_T * group_len;
+            parallel::for_each_chunk(step / BATCH_T, |lo, hi| {
+                with_scratch(2 * batch_len, |all| {
+                    let (stage, scratch) = all.split_at_mut(batch_len);
+                    let stream = stream_lines.then(Stream::new);
+                    let row_stride = BATCH_T * num_ntts;
+                    for bt in lo..hi {
+                        let t0 = bt * BATCH_T;
+                        for (i, dst_r) in stage.chunks_exact_mut(row_stride).enumerate() {
+                            dst_r.copy_from_slice(&msg[(t0 + i * step) * num_ntts..][..row_stride]);
+                        }
+                        for blk in (0..n_blocks).rev() {
+                            let dst0 = (blk * block_rows + t0) * num_ntts;
+                            run_layers(
+                                ntt,
+                                scratch,
+                                Some(&*stage),
+                                cur_layer + g,
+                                row_stride,
+                                cur_layer,
+                                cur_layer,
+                                blk,
+                                None,
+                            );
+                            for (i, row) in scratch.chunks_exact(row_stride).enumerate() {
+                                let row_dst = dst0 + i * step * num_ntts;
+                                if let Some(ref s) = stream {
+                                    for (k, p) in row.chunks_exact(8).enumerate() {
+                                        unsafe {
+                                            s.copy_lines(
+                                                base.add(row_dst + 8 * k).cast::<Line>(),
+                                                &cast_slice::<F64, Line>(p)[0],
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    unsafe {
+                                        base.add(row_dst).copy_from_nonoverlapping(row.as_ptr(), row_stride);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+            cur_layer += g;
+            from_msg = false;
+            continue;
+        }
+
         parallel::for_each_chunk(step, |lo, hi| {
             with_scratch(group_len + if from_msg { group_len } else { 0 }, |all| {
                 let (stage, scratch) = if from_msg {
@@ -859,21 +928,62 @@ unsafe fn written_bytes(digests: &[MaybeUninit<Hash>]) -> &[u8] {
     unsafe { digests.assume_init_ref() }.as_flattened()
 }
 
-struct Tile([u64; STAGE_TILE_BYTES / 8]);
+struct Tile {
+    buf: [u64; STAGE_TILE_BYTES / 8],
+    last_shape: (usize, usize),
+}
 
 impl Tile {
     fn new() -> Self {
-        Self([0; STAGE_TILE_BYTES / 8])
+        Self {
+            buf: [0; STAGE_TILE_BYTES / 8],
+            last_shape: (0, 0),
+        }
     }
 
     fn extend(&mut self, rows: &[u8], row_bytes: usize, image: usize) -> &[u8] {
-        let tile: &mut [u8] = cast_slice_mut(&mut self.0);
+        let tile: &mut [u8] = cast_slice_mut(&mut self.buf);
         let n = rows.len() / row_bytes;
-        for (slot, row) in tile.chunks_exact_mut(image).zip(rows.chunks_exact(row_bytes)) {
-            slot[image - row_bytes..].copy_from_slice(row);
+        let pad = image - row_bytes;
+        if self.last_shape != (row_bytes, image) {
+            tile.fill(0);
+            self.last_shape = (row_bytes, image);
+        }
+        if row_bytes == 448 && image == 512 {
+            // Fast AVX-512 7-ZMM leaf copy (zeroes stay intact in the leading 64 B of each 512 B slot!).
+            unsafe {
+                let mut src = rows.as_ptr();
+                let mut dst = tile.as_mut_ptr().add(64);
+                for _ in 0..n {
+                    let v0 = _mm512_loadu_si512(src.cast());
+                    let v1 = _mm512_loadu_si512(src.add(64).cast());
+                    let v2 = _mm512_loadu_si512(src.add(128).cast());
+                    let v3 = _mm512_loadu_si512(src.add(192).cast());
+                    let v4 = _mm512_loadu_si512(src.add(256).cast());
+                    let v5 = _mm512_loadu_si512(src.add(320).cast());
+                    let v6 = _mm512_loadu_si512(src.add(384).cast());
+                    _mm512_storeu_si512(dst.cast(), v0);
+                    _mm512_storeu_si512(dst.add(64).cast(), v1);
+                    _mm512_storeu_si512(dst.add(128).cast(), v2);
+                    _mm512_storeu_si512(dst.add(192).cast(), v3);
+                    _mm512_storeu_si512(dst.add(256).cast(), v4);
+                    _mm512_storeu_si512(dst.add(320).cast(), v5);
+                    _mm512_storeu_si512(dst.add(384).cast(), v6);
+                    src = src.add(448);
+                    dst = dst.add(512);
+                }
+            }
+        } else {
+            for (slot, row) in tile.chunks_exact_mut(image).zip(rows.chunks_exact(row_bytes)) {
+                slot[pad..].copy_from_slice(row);
+            }
         }
         &tile[..n * image]
     }
+}
+
+thread_local! {
+    static TLS_LEAF_TILE: RefCell<Tile> = RefCell::new(Tile::new());
 }
 
 enum LeafHasher {
@@ -908,11 +1018,13 @@ impl LeafHasher {
                 let per_tile = STAGE_TILE_BYTES / image;
                 let l = lanes();
                 let per_tile = if per_tile >= l { per_tile / l * l } else { per_tile };
-                let mut tile = Tile::new();
-                for (out, rows) in out.chunks_mut(per_tile).zip(rows.chunks(per_tile * row_bytes)) {
-                    let images = tile.extend(rows, row_bytes, image);
-                    hash_many_from_state_uninit(images, image, &state, digest_bytes(out));
-                }
+                TLS_LEAF_TILE.with(|cell| {
+                    let mut tile = cell.borrow_mut();
+                    for (out, rows) in out.chunks_mut(per_tile).zip(rows.chunks(per_tile * row_bytes)) {
+                        let images = tile.extend(rows, row_bytes, image);
+                        hash_many_from_state_uninit(images, image, &state, digest_bytes(out));
+                    }
+                });
             }
         }
     }
