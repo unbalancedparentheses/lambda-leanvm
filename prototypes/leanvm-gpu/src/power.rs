@@ -158,6 +158,17 @@ impl PolyEval {
         }
         acc
     }
+
+    /// Flatten `n_bytes * 256` `F128` entries to `[u32; 4]` for GPU `round_quad.wgsl`.
+    pub fn to_gpu_table(&self) -> Vec<[u32; 4]> {
+        let mut out = Vec::with_capacity(self.tables.len() * 256);
+        for t in &self.tables {
+            for &v in t {
+                out.push(v.to_u32x4());
+            }
+        }
+        out
+    }
 }
 
 pub struct PowerField {
