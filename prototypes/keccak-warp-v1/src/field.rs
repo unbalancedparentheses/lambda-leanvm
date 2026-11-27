@@ -519,6 +519,306 @@ pub fn powers_e256(base: E256, count: usize) -> Vec<E256> {
     out
 }
 
+// =============================================================================
+// 4-Way AVX-512 VPCLMULQDQ Vectorized `E256` (`E256x4`)
+// =============================================================================
+//
+// Layout: two 512-bit chunks `[E128; 4]` (64-byte aligned for single-cycle AVX-512 loads/stores!):
+//   `c0`: `[e0.c0, e1.c0, e2.c0, e3.c0]` (4 packed 128-bit `E128` elements = 1 `__m512i`!)
+//   `c1`: `[e0.c1, e1.c1, e2.c1, e3.c1]` (4 packed 128-bit `E128` elements = 1 `__m512i`!)
+//
+// Each 4-way `E256` multiplication runs 3 Karatsuba calls to `e128x4_mul`
+// (= 12 `vpclmulqdq` + 3 8-wide GF(2^64) reductions = 3 `vpclmulqdq` per `E256` mul!).
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C, align(64))]
+pub struct E256x4 {
+    pub c0: [E128; 4],
+    pub c1: [E128; 4],
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq",
+    target_feature = "avx512vl"
+))]
+mod e256x4_avx512 {
+    use super::{E128, E256x4};
+    use core::arch::x86_64::{
+        __m512i, _mm512_and_si512, _mm512_clmulepi64_epi128, _mm512_load_si512,
+        _mm512_maskz_mov_epi64, _mm512_set1_epi64, _mm512_setzero_si512, _mm512_shuffle_epi32,
+        _mm512_slli_epi64, _mm512_srli_epi64, _mm512_store_si512, _mm512_sub_epi64,
+        _mm512_ternarylogic_epi64, _mm512_unpackhi_epi64, _mm512_unpacklo_epi64, _mm512_xor_si512,
+    };
+
+    #[inline(always)]
+    pub unsafe fn load4(a: &[E128; 4]) -> __m512i {
+        unsafe { _mm512_load_si512(a.as_ptr() as *const __m512i) }
+    }
+
+    #[inline(always)]
+    pub unsafe fn store4(dst: &mut [E128; 4], v: __m512i) {
+        unsafe { _mm512_store_si512(dst.as_mut_ptr() as *mut __m512i, v) }
+    }
+
+    /// 8-wide `times_x` modulo `x^64 + x^4 + x^3 + x + 1` on 4 packed `E128` elements.
+    #[inline(always)]
+    pub unsafe fn e128x4_times_x(v: __m512i) -> __m512i {
+        unsafe {
+            let shl1 = _mm512_slli_epi64::<1>(v);
+            let top = _mm512_srli_epi64::<63>(v);
+            let mask = _mm512_sub_epi64(_mm512_setzero_si512(), top);
+            let poly = _mm512_and_si512(mask, _mm512_set1_epi64(0x1B));
+            _mm512_xor_si512(shl1, poly)
+        }
+    }
+
+    /// 4-wide `E128::times_y`: `(c0, c1) -> (c1, c0 ^ times_x(c1))`.
+    #[inline(always)]
+    pub unsafe fn e128x4_times_y(v: __m512i) -> __m512i {
+        unsafe {
+            let swapped = _mm512_shuffle_epi32::<0x4E>(v);
+            let tx = e128x4_times_x(v);
+            let tx_hi = _mm512_maskz_mov_epi64(0xAA, tx);
+            _mm512_xor_si512(swapped, tx_hi)
+        }
+    }
+
+    /// 4-wide `E128 * E128` using 4 `vpclmulqdq` + 1 single 8-wide GF(2^64) reduction!
+    #[inline(always)]
+    pub unsafe fn e128x4_mul(a: __m512i, b: __m512i) -> __m512i {
+        unsafe {
+            let p0 = _mm512_clmulepi64_epi128::<0x00>(a, b);
+            let p1 = _mm512_clmulepi64_epi128::<0x11>(a, b);
+            let p01 = _mm512_clmulepi64_epi128::<0x01>(a, b);
+            let p10 = _mm512_clmulepi64_epi128::<0x10>(a, b);
+
+            let lo_bit63 = _mm512_srli_epi64::<63>(p1);
+            let carry_hi = _mm512_maskz_mov_epi64(0xAA, _mm512_shuffle_epi32::<0x4E>(lo_bit63));
+            let p1_shl1 = _mm512_xor_si512(_mm512_slli_epi64::<1>(p1), carry_hi);
+
+            let lo_128 = _mm512_xor_si512(p0, p1);
+            let hi_128 = _mm512_ternarylogic_epi64(p01, p10, p1_shl1, 0x96);
+
+            let lo_vec = _mm512_unpacklo_epi64(lo_128, hi_128);
+            let hi_vec = _mm512_unpackhi_epi64(lo_128, hi_128);
+
+            let s63 = _mm512_srli_epi64::<63>(hi_vec);
+            let s61 = _mm512_srli_epi64::<61>(hi_vec);
+            let s60 = _mm512_srli_epi64::<60>(hi_vec);
+            let v = _mm512_ternarylogic_epi64(hi_vec, s63, _mm512_xor_si512(s61, s60), 0x96);
+            let v1 = _mm512_slli_epi64::<1>(v);
+            let v3 = _mm512_slli_epi64::<3>(v);
+            let v4 = _mm512_slli_epi64::<4>(v);
+            let t = _mm512_ternarylogic_epi64(lo_vec, v, v1, 0x96);
+            _mm512_ternarylogic_epi64(t, v3, v4, 0x96)
+        }
+    }
+
+    #[inline(always)]
+    pub unsafe fn e256x4_add(a: E256x4, b: E256x4) -> E256x4 {
+        let mut out = E256x4::ZERO;
+        unsafe {
+            store4(&mut out.c0, _mm512_xor_si512(load4(&a.c0), load4(&b.c0)));
+            store4(&mut out.c1, _mm512_xor_si512(load4(&a.c1), load4(&b.c1)));
+        }
+        out
+    }
+
+    #[inline(always)]
+    pub unsafe fn e256x4_times_x(a: E256x4) -> E256x4 {
+        let mut out = E256x4::ZERO;
+        unsafe {
+            store4(&mut out.c0, e128x4_times_x(load4(&a.c0)));
+            store4(&mut out.c1, e128x4_times_x(load4(&a.c1)));
+        }
+        out
+    }
+
+    #[inline(always)]
+    pub unsafe fn e256x4_mul(a: E256x4, b: E256x4) -> E256x4 {
+        let mut out = E256x4::ZERO;
+        unsafe {
+            let a0 = load4(&a.c0);
+            let a1 = load4(&a.c1);
+            let b0 = load4(&b.c0);
+            let b1 = load4(&b.c1);
+            let p0 = e128x4_mul(a0, b0);
+            let p1 = e128x4_mul(a1, b1);
+            let mid = _mm512_ternarylogic_epi64(
+                e128x4_mul(_mm512_xor_si512(a0, a1), _mm512_xor_si512(b0, b1)),
+                p0,
+                p1,
+                0x96,
+            );
+            store4(&mut out.c0, _mm512_xor_si512(p0, e128x4_times_y(p1)));
+            store4(&mut out.c1, _mm512_xor_si512(mid, e128x4_times_x(p1)));
+        }
+        out
+    }
+}
+
+impl E256x4 {
+    pub const ZERO: Self = Self {
+        c0: [E128::ZERO; 4],
+        c1: [E128::ZERO; 4],
+    };
+
+    #[inline(always)]
+    pub const fn splat(v: E256) -> Self {
+        Self {
+            c0: [v.c0; 4],
+            c1: [v.c1; 4],
+        }
+    }
+
+    #[inline(always)]
+    pub const fn from_array(vals: [E256; 4]) -> Self {
+        Self {
+            c0: [vals[0].c0, vals[1].c0, vals[2].c0, vals[3].c0],
+            c1: [vals[0].c1, vals[1].c1, vals[2].c1, vals[3].c1],
+        }
+    }
+
+    #[inline(always)]
+    pub fn from_slice(s: &[E256]) -> Self {
+        Self::from_array([s[0], s[1], s[2], s[3]])
+    }
+
+    #[inline(always)]
+    pub const fn to_array(self) -> [E256; 4] {
+        [
+            E256::new(self.c0[0], self.c1[0]),
+            E256::new(self.c0[1], self.c1[1]),
+            E256::new(self.c0[2], self.c1[2]),
+            E256::new(self.c0[3], self.c1[3]),
+        ]
+    }
+
+    #[inline(always)]
+    pub fn write_slice(self, dst: &mut [E256]) {
+        let a = self.to_array();
+        dst[0] = a[0];
+        dst[1] = a[1];
+        dst[2] = a[2];
+        dst[3] = a[3];
+    }
+
+    /// Horizontal XOR sum of all 4 lanes into a single `E256`.
+    #[inline(always)]
+    pub fn hsum(self) -> E256 {
+        E256::new(
+            self.c0[0] + self.c0[1] + self.c0[2] + self.c0[3],
+            self.c1[0] + self.c1[1] + self.c1[2] + self.c1[3],
+        )
+    }
+
+    #[inline(always)]
+    pub fn add(self, rhs: Self) -> Self {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq",
+            target_feature = "avx512vl"
+        ))]
+        unsafe {
+            e256x4_avx512::e256x4_add(self, rhs)
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq",
+            target_feature = "avx512vl"
+        )))]
+        {
+            Self {
+                c0: [
+                    self.c0[0] + rhs.c0[0],
+                    self.c0[1] + rhs.c0[1],
+                    self.c0[2] + rhs.c0[2],
+                    self.c0[3] + rhs.c0[3],
+                ],
+                c1: [
+                    self.c1[0] + rhs.c1[0],
+                    self.c1[1] + rhs.c1[1],
+                    self.c1[2] + rhs.c1[2],
+                    self.c1[3] + rhs.c1[3],
+                ],
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn times_x(self) -> Self {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq",
+            target_feature = "avx512vl"
+        ))]
+        unsafe {
+            e256x4_avx512::e256x4_times_x(self)
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq",
+            target_feature = "avx512vl"
+        )))]
+        {
+            Self {
+                c0: [
+                    self.c0[0].times_x(),
+                    self.c0[1].times_x(),
+                    self.c0[2].times_x(),
+                    self.c0[3].times_x(),
+                ],
+                c1: [
+                    self.c1[0].times_x(),
+                    self.c1[1].times_x(),
+                    self.c1[2].times_x(),
+                    self.c1[3].times_x(),
+                ],
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn times_x2(self) -> Self {
+        self.times_x().times_x()
+    }
+
+    #[inline(always)]
+    pub fn mul(self, rhs: Self) -> Self {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq",
+            target_feature = "avx512vl"
+        ))]
+        unsafe {
+            e256x4_avx512::e256x4_mul(self, rhs)
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq",
+            target_feature = "avx512vl"
+        )))]
+        {
+            let a = self.to_array();
+            let b = rhs.to_array();
+            Self::from_array([a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]])
+        }
+    }
+
+    #[inline(always)]
+    pub fn mul_acc(self, a: Self, b: Self) -> Self {
+        self.add(a.mul(b))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -626,5 +926,63 @@ mod tests {
             assert_eq!(E256::from_le_bytes(&a.to_le_bytes()), a);
         }
         assert_eq!(E256::ZERO.inv(), E256::ZERO);
+    }
+
+    #[test]
+    fn e256x4_avx512_vpclmulqdq_matches_scalar_bit_exact() {
+        let mut state = 0x2026_1127_dead_beef_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut rand_e256 = || E256::from_limbs([next(), next(), next(), next()]);
+
+        // Include edge cases (0, 1, MSB set in every limb) + 256 random 4-wide vectors!
+        let edges = [
+            E256::ZERO,
+            E256::ONE,
+            E256::Z,
+            E256::from_limbs([u64::MAX, u64::MAX, u64::MAX, u64::MAX]),
+        ];
+        let ea = E256x4::from_array(edges);
+        let eb = E256x4::from_array([
+            E256::from_limbs([1 << 63, 1 << 63, 1 << 63, 1 << 63]),
+            E256::from_limbs([0x8000_0000_0000_0001, 0x1b, 0xdead, 0xbeef]),
+            E256::ONE,
+            E256::from_limbs([u64::MAX, 0, u64::MAX, 1 << 63]),
+        ]);
+        let prod_e = ea.mul(eb).to_array();
+        let sum_e = ea.add(eb).to_array();
+        let tx_e = eb.times_x().to_array();
+        for i in 0..4 {
+            assert_eq!(prod_e[i], edges[i] * eb.to_array()[i]);
+            assert_eq!(sum_e[i], edges[i] + eb.to_array()[i]);
+            assert_eq!(tx_e[i], eb.to_array()[i].times_x());
+        }
+
+        for _ in 0..256 {
+            let a = [rand_e256(), rand_e256(), rand_e256(), rand_e256()];
+            let b = [rand_e256(), rand_e256(), rand_e256(), rand_e256()];
+            let c = [rand_e256(), rand_e256(), rand_e256(), rand_e256()];
+            let va = E256x4::from_array(a);
+            let vb = E256x4::from_array(b);
+            let vc = E256x4::from_array(c);
+
+            let got_add = va.add(vb).to_array();
+            let got_mul = va.mul(vb).to_array();
+            let got_mac = vc.mul_acc(va, vb).to_array();
+            let got_tx = va.times_x().to_array();
+            let got_tx2 = va.times_x2().to_array();
+            for i in 0..4 {
+                assert_eq!(got_add[i], a[i] + b[i]);
+                assert_eq!(got_mul[i], a[i] * b[i]);
+                assert_eq!(got_mac[i], c[i] + a[i] * b[i]);
+                assert_eq!(got_tx[i], a[i].times_x());
+                assert_eq!(got_tx2[i], a[i].times_x2());
+            }
+            assert_eq!(va.hsum(), a[0] + a[1] + a[2] + a[3]);
+        }
     }
 }

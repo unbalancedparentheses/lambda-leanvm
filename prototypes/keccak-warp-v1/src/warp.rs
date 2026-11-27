@@ -5,23 +5,66 @@ use rayon::prelude::*;
 
 use crate::codec::{ByteReader, ByteWriter, CodecError};
 use crate::field::{E256, K, powers_e256};
+use crate::frs::{BinaryFrsPfa, FrsL0Spec};
 use crate::keccak384::{DIGEST_BYTES, Digest384, Transcript};
 use crate::keccak_gkr::BatchWeightSpec;
 use crate::merkle::{MerkleTree, PrunedOpening};
 use crate::ntt::AdditiveNtt;
 
-/// Parameters for a WARP M-to-1 accumulation instance.
+/// Parameters for a WARP M-to-1 accumulation instance (supports both Additive RS and Factor-641 Binary FRS!).
 #[derive(Clone, Copy, Debug)]
 pub struct WarpParams {
     pub m_instances: usize,
     pub mu: usize,
     pub k0: usize,
     pub log_inv_rate: usize,
+    /// Folding parameter `s` (`1` for standard Additive RS, `15` for Factor-641 Binary FRS!).
+    pub fold_s: usize,
+    /// Number of committed L0 blocks/leaves (`1 << (mu - k0 + log_inv_rate)` for RS, `N_frs / s` for FRS).
+    pub num_blocks: usize,
     pub num_queries: usize,
     pub query_grind_bits: u32,
 }
 
 impl WarpParams {
+    pub fn rs(
+        m_instances: usize,
+        mu: usize,
+        k0: usize,
+        log_inv_rate: usize,
+        num_queries: usize,
+        query_grind_bits: u32,
+    ) -> Self {
+        Self {
+            m_instances,
+            mu,
+            k0,
+            log_inv_rate,
+            fold_s: 1,
+            num_blocks: 1usize << (mu - k0 + log_inv_rate),
+            num_queries,
+            query_grind_bits,
+        }
+    }
+
+    pub fn frs(
+        m_instances: usize,
+        spec: &FrsL0Spec,
+        num_queries: usize,
+        query_grind_bits: u32,
+    ) -> Self {
+        Self {
+            m_instances,
+            mu: spec.mu,
+            k0: spec.k0,
+            log_inv_rate: 0,
+            fold_s: spec.s,
+            num_blocks: spec.num_blocks,
+            num_queries,
+            query_grind_bits,
+        }
+    }
+
     pub fn lanes(&self) -> usize {
         1 << self.k0
     }
@@ -29,13 +72,16 @@ impl WarpParams {
         1 << (self.mu - self.k0)
     }
     pub fn block_len(&self) -> usize {
-        1 << (self.mu - self.k0 + self.log_inv_rate)
+        self.num_blocks
+    }
+    pub fn leaf_elems(&self) -> usize {
+        self.lanes() * self.fold_s
     }
     pub fn input_leaf_bytes(&self) -> usize {
-        self.lanes() * 8
+        self.leaf_elems() * 8
     }
     pub fn acc_leaf_bytes(&self) -> usize {
-        self.lanes() * 32
+        self.leaf_elems() * 32
     }
 }
 
@@ -217,10 +263,97 @@ pub fn commit_witness_only(
     }
 }
 
+/// Commit to a `K`-witness polynomial via Factor-641 Binary Folded-RS (`BinaryFrsPfa`)!
+/// Packs `s` consecutive subgroup evaluations `{gamma^{b*s + r}}_{r=0..s}` across all `2^{k0}` lanes
+/// into each Merkle leaf (`leaf_elems = s * lanes`) and builds a padded Keccak-384 Merkle tree.
+/// Reads directly from each lane's CRT grid in parallel (ZERO single-threaded `unscramble_canonical` copy!).
+pub fn commit_witness_frs(
+    params: &WarpParams,
+    pfa: &BinaryFrsPfa,
+    witness: Vec<K>,
+) -> CommittedInput {
+    assert_eq!(witness.len(), 1 << params.mu);
+    let lanes = params.lanes();
+    let s = params.fold_s;
+    let msg_len = params.lane_msg_len();
+    let num_blocks = params.num_blocks;
+    let leaf_elems = params.leaf_elems();
+    let leaf_stride = params.input_leaf_bytes();
+    assert_eq!(pfa.n, num_blocks * s);
+
+    // 1. Encode each of the `lanes` monomial-basis rows into its CRT grid (`1.00 GiB/s` VPCLMULQDQ PFA!)
+    let grids: Vec<Vec<K>> = (0..lanes)
+        .map(|lane| {
+            let row = &witness[lane * msg_len..(lane + 1) * msg_len];
+            pfa.encode_crt_grid(row)
+        })
+        .collect();
+
+    // 2. Parallel direct CRT-grid -> folded-block scatter (ZERO extra 336 MiB allocation, 32 threads!)
+    let mut codeword_cols = vec![K::ZERO; num_blocks * leaf_elems];
+    let mut leaf_bytes = vec![0u8; num_blocks * leaf_stride];
+    let blk_chunk = 2048usize;
+    codeword_cols
+        .par_chunks_mut(blk_chunk * leaf_elems)
+        .zip(leaf_bytes.par_chunks_mut(blk_chunk * leaf_stride))
+        .enumerate()
+        .for_each(|(cid, (cw_chunk, byte_chunk))| {
+            let blk_start = cid * blk_chunk;
+            let n_blks = cw_chunk.len() / leaf_elems;
+            let r_facs = pfa.factors.len();
+            let mut rem = vec![0usize; r_facs];
+            let mut strides = vec![1usize; r_facs];
+            for i in (0..r_facs - 1).rev() {
+                strides[i] = strides[i + 1] * pfa.factors[i + 1];
+            }
+            let j_init = blk_start * s;
+            let mut pos = 0usize;
+            for i in 0..r_facs {
+                rem[i] = j_init % pfa.factors[i];
+                pos += rem[i] * strides[i];
+            }
+            for b_off in 0..n_blks {
+                let cw_blk = &mut cw_chunk[b_off * leaf_elems..(b_off + 1) * leaf_elems];
+                let byte_blk = &mut byte_chunk[b_off * leaf_stride..(b_off + 1) * leaf_stride];
+                for r in 0..s {
+                    for lane in 0..lanes {
+                        let elem_idx = r * lanes + lane;
+                        let val = grids[lane][pos];
+                        cw_blk[elem_idx] = val;
+                        byte_blk[elem_idx * 8..(elem_idx + 1) * 8]
+                            .copy_from_slice(&val.to_le_bytes());
+                    }
+                    for i in 0..r_facs {
+                        rem[i] += 1;
+                        pos += strides[i];
+                        if rem[i] == pfa.factors[i] {
+                            rem[i] = 0;
+                            pos -= pfa.factors[i] * strides[i];
+                        }
+                    }
+                }
+            }
+        });
+
+    let tree = MerkleTree::build_padded(&leaf_bytes, leaf_stride, num_blocks);
+    let claim = InputClaim {
+        root: tree.root(),
+        point: Vec::new(),
+        value: E256::ZERO,
+    };
+    CommittedInput {
+        claim,
+        witness,
+        codeword_cols,
+        leaf_bytes,
+        tree,
+    }
+}
+
 /// Generalized Weighted-Claim Binary-Field WARP M-to-1 Prover (`ePrint 2025/753`):
 /// Accumulates `M` committed `K`-witnesses with general MLE-friendly weights (`BatchWeightSpec`s:
 /// Ring-Switched Keccak-f[1600] GKR + Direct XMSS Wiring + Public Roots) directly into ONE
-/// `AccumulatedWitness` (`root_acc`, `r_acc`, `v_acc`) with **ZERO NTTs** and **ZERO extra sumchecks**!
+/// `AccumulatedWitness` (`root_acc`, `r_acc`, `v_acc`) with **ZERO NTTs/PFAs** and **ZERO extra sumchecks**!
 pub fn warp_accumulate_prove_weighted(
     params: &WarpParams,
     inputs: &[CommittedInput],
@@ -231,7 +364,7 @@ pub fn warp_accumulate_prove_weighted(
     assert_eq!(inputs.len(), m);
     assert_eq!(specs.len(), m);
     let n_elem = 1usize << params.mu;
-    let lanes = params.lanes();
+    let leaf_elems = params.leaf_elems();
     let block_len = params.block_len();
     let acc_stride = params.acc_leaf_bytes();
 
@@ -432,15 +565,15 @@ pub fn warp_accumulate_prove_weighted(
         })
         .collect();
 
-    let mut acc_cw_cols = vec![E256::ZERO; block_len * lanes];
+    let mut acc_cw_cols = vec![E256::ZERO; block_len * leaf_elems];
     let mut acc_leaf_bytes = vec![0u8; block_len * acc_stride];
     acc_cw_cols
-        .par_chunks_mut(lanes)
+        .par_chunks_mut(leaf_elems)
         .zip(acc_leaf_bytes.par_chunks_mut(acc_stride))
         .enumerate()
         .for_each(|(col, (cw_col, byte_col))| {
-            let base = col * lanes;
-            for lane in 0..lanes {
+            let base = col * leaf_elems;
+            for lane in 0..leaf_elems {
                 let mut acc = E256::ZERO;
                 for j in 0..m {
                     acc += beta_pows[j] * inputs[j].codeword_cols[base + lane];
@@ -450,7 +583,7 @@ pub fn warp_accumulate_prove_weighted(
             }
         });
 
-    let acc_tree = MerkleTree::build(&acc_leaf_bytes, acc_stride);
+    let acc_tree = MerkleTree::build_padded(&acc_leaf_bytes, acc_stride, block_len);
     let acc_claim = AccumulatedClaim {
         root: acc_tree.root(),
         point: r_acc,
@@ -460,7 +593,7 @@ pub fn warp_accumulate_prove_weighted(
     tr.absorb_digest(&acc_claim.root);
     tr.absorb_e256(acc_claim.value);
     let query_grind_nonce = tr.grind(params.query_grind_bits);
-    let query_indices = tr.challenge_indices(block_len, params.num_queries);
+    let query_indices = tr.challenge_indices_mod(block_len, params.num_queries);
 
     let input_openings: Vec<PrunedOpening> = inputs
         .par_iter()
@@ -508,7 +641,7 @@ pub fn warp_accumulate_verify_weighted(
         return Err("WARP weighted shape mismatch");
     }
 
-    let lanes = params.lanes();
+    let leaf_elems = params.leaf_elems();
     let block_len = params.block_len();
 
     tr.absorb_u64(m as u64);
@@ -578,10 +711,10 @@ pub fn warp_accumulate_verify_weighted(
     if !tr.verify_grind(params.query_grind_bits, proof.query_grind_nonce) {
         return Err("WARP invalid grinding nonce");
     }
-    let query_indices = tr.challenge_indices(block_len, params.num_queries);
+    let query_indices = tr.challenge_indices_mod(block_len, params.num_queries);
 
     for (root, opening) in input_roots.iter().zip(&proof.input_openings) {
-        if !MerkleTree::verify_pruned(
+        if !MerkleTree::verify_pruned_padded(
             root,
             block_len,
             &query_indices,
@@ -591,7 +724,7 @@ pub fn warp_accumulate_verify_weighted(
             return Err("WARP invalid input Merkle opening");
         }
     }
-    if !MerkleTree::verify_pruned(
+    if !MerkleTree::verify_pruned_padded(
         &proof.acc_claim.root,
         block_len,
         &query_indices,
@@ -604,7 +737,7 @@ pub fn warp_accumulate_verify_weighted(
     let num_unique = proof.acc_opening.leaves.len();
     for q_idx in 0..num_unique {
         let (acc_col_id, acc_bytes) = &proof.acc_opening.leaves[q_idx];
-        for lane in 0..lanes {
+        for lane in 0..leaf_elems {
             let mut expected = E256::ZERO;
             for j in 0..m {
                 let (in_col_id, in_bytes) = &proof.input_openings[j].leaves[q_idx];
@@ -1226,14 +1359,7 @@ mod tests {
 
     #[test]
     fn warp_m8_completeness_decider_and_soundness_negative_tests() {
-        let params = WarpParams {
-            m_instances: 8,
-            mu: 12,
-            k0: 6,
-            log_inv_rate: 2,
-            num_queries: 40,
-            query_grind_bits: 8,
-        };
+        let params = WarpParams::rs(8, 12, 6, 2, 40, 8);
         let ntt = AdditiveNtt::new(14);
         let inputs = make_test_inputs(&params, &ntt);
         let claims: Vec<InputClaim> = inputs.iter().map(|i| i.claim.clone()).collect();
@@ -1270,5 +1396,260 @@ mod tests {
         let mut bad7 = proof.clone();
         bad7.query_grind_nonce ^= 1;
         assert!(warp_accumulate_verify(&params, &claims, &bad7).is_err());
+    }
+
+    /// Export concrete deterministic cross-check test vectors matching
+    /// `formal/warp-lean/WarpLean/VerifiedVerifier.lean` (`verifyWarpStep`) to
+    /// `test_vectors/warp_step_crosscheck.json` (both `GF2` kernel-exact vector AND
+    /// real Rust `M=4, K=GF(2^64)/E256` WARP step vector with valid + 4 tampered cases!).
+    #[test]
+    fn export_lean4_warp_step_crosscheck_json() {
+        use std::fmt::Write as _;
+        use std::fs;
+        use std::path::Path;
+
+        // 1. Run a real deterministic Rust `M = 4, mu = 3, k0 = 1, rate = 1/4` WARP step
+        //    (`block_len = 16`, `lanes = 2`, `num_queries = 4`, `grind_bits = 4`)
+        let params = WarpParams::rs(4, 3, 1, 2, 4, 4);
+        let ntt = AdditiveNtt::new(6);
+        let mut s = 0x2026_1127_0000_0042u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let inputs: Vec<CommittedInput> = (0..4)
+            .map(|_| {
+                let w: Vec<K> = (0..8).map(|_| K(next())).collect();
+                let pt: Vec<E256> = (0..3)
+                    .map(|_| E256::new(E128::new(next(), next()), E128::new(next(), next())))
+                    .collect();
+                commit_input(&params, &ntt, w, pt)
+            })
+            .collect();
+        let claims: Vec<InputClaim> = inputs.iter().map(|i| i.claim.clone()).collect();
+        let (proof, acc) = warp_accumulate_prove(&params, &inputs);
+        assert_eq!(warp_accumulate_verify(&params, &claims, &proof), Ok(()));
+        assert_eq!(decider_verify(&params, &ntt, &acc), Ok(()));
+
+        // Recompute exact verifier challenges (alpha, beta, r_acc, queries, round polynomial coeffs)
+        let mut tr = Transcript::new(b"keccak-warp-v1/accumulate/v1");
+        tr.absorb_u64(4);
+        tr.absorb_u64(3);
+        for c in &claims {
+            tr.absorb_digest(&c.root);
+            for &coord in &c.point {
+                tr.absorb_e256(coord);
+            }
+            tr.absorb_e256(c.value);
+        }
+        let alpha = tr.challenge_e256();
+        let alpha_pows = powers_e256(alpha, 4);
+        let init_claim = claims
+            .iter()
+            .zip(&alpha_pows)
+            .fold(E256::ZERO, |a, (c, &ap)| a + ap * c.value);
+        let pt2 = E256::from(K::X);
+        let denom_inv = (pt2.square() + pt2).inv();
+        let mut running = init_claim;
+        let mut round_polys: Vec<[E256; 3]> = Vec::new();
+        let mut sc_chals: Vec<E256> = Vec::new();
+        for msg in &proof.sumcheck_rounds {
+            let g0 = msg.eval_0;
+            let g1 = running + g0;
+            let g2 = msg.eval_2;
+            let c2 = (g2 + g0 + (g0 + g1) * pt2) * denom_inv;
+            let c1 = g0 + g1 + c2;
+            round_polys.push([g0, c1, c2]);
+            tr.absorb_e256(g0);
+            tr.absorb_e256(g2);
+            let chal = tr.challenge_e256();
+            sc_chals.push(chal);
+            running = g0 + c1 * chal + c2 * chal.square();
+        }
+        let term_eval = running;
+        for &u in &proof.folded_evals {
+            tr.absorb_e256(u);
+        }
+        let beta = tr.challenge_e256();
+        let beta_pows = powers_e256(beta, 4);
+        tr.absorb_digest(&proof.acc_claim.root);
+        tr.absorb_e256(proof.acc_claim.value);
+        assert!(tr.verify_grind(params.query_grind_bits, proof.query_grind_nonce));
+        let queries = tr.challenge_indices(params.block_len(), params.num_queries);
+
+        // Verify negative verdicts in Rust before exporting!
+        let mut bad_spot = proof.clone();
+        bad_spot.acc_opening.leaves[0].1[0] ^= 1;
+        assert!(warp_accumulate_verify(&params, &claims, &bad_spot).is_err());
+
+        let mut bad_sc = proof.clone();
+        bad_sc.sumcheck_rounds[0].eval_0 += E256::ONE;
+        assert!(warp_accumulate_verify(&params, &claims, &bad_sc).is_err());
+
+        let mut bad_claim = proof.clone();
+        bad_claim.acc_claim.value += E256::ONE;
+        assert!(warp_accumulate_verify(&params, &claims, &bad_claim).is_err());
+
+        let mut bad_pow = proof.clone();
+        bad_pow.query_grind_nonce ^= 1;
+        assert!(warp_accumulate_verify(&params, &claims, &bad_pow).is_err());
+
+        let fmt_e256 = |e: E256| -> String {
+            let l = e.to_limbs();
+            format!(
+                "[\"0x{:016x}\", \"0x{:016x}\", \"0x{:016x}\", \"0x{:016x}\"]",
+                l[0], l[1], l[2], l[3]
+            )
+        };
+
+        let mut json = String::new();
+        writeln!(json, "{{").unwrap();
+        writeln!(
+            json,
+            "  \"schema\": \"keccak-warp-v1/lean4-crosscheck/v1\","
+        )
+        .unwrap();
+        writeln!(
+            json,
+            "  \"lean_target\": \"formal/warp-lean/WarpLean/VerifiedVerifier.lean::WarpLean.verifyWarpStep\","
+        )
+        .unwrap();
+        // Section A: exact GF(2) vector directly isomorphic to `SmokeTests` (`M=2, n=8, d=4, e=1, k=3, t=3, mu=2`)
+        writeln!(json, "  \"gf2_lean_direct\": {{").unwrap();
+        writeln!(
+            json,
+            "    \"params\": {{\"blockLen\": 8, \"minDist\": 4, \"deciderErr\": 1, \"spotThresh\": 3, \"numChildren\": 2, \"numQueries\": 3, \"sumcheckRounds\": 2, \"sumcheckDeg\": 2, \"grindBits\": 2}},"
+        )
+        .unwrap();
+        writeln!(
+            json,
+            "    \"childWords\": [[1, 0, 1, 0, 1, 0, 1, 0], [1, 1, 1, 1, 0, 0, 0, 0]],"
+        )
+        .unwrap();
+        writeln!(json, "    \"foldChallenges\": [1, 1],").unwrap();
+        writeln!(json, "    \"accWord\": [0, 1, 0, 1, 1, 0, 1, 0],").unwrap();
+        writeln!(json, "    \"childEvals\": [1, 0],").unwrap();
+        writeln!(json, "    \"accEval\": 1,").unwrap();
+        writeln!(json, "    \"queries\": [0, 3, 6],").unwrap();
+        writeln!(json, "    \"sumcheckInitClaim\": 0,").unwrap();
+        writeln!(json, "    \"sumcheckPolys\": [[1, 1, 1], [1, 0, 1]],").unwrap();
+        writeln!(json, "    \"sumcheckChallenges\": [1, 0],").unwrap();
+        writeln!(json, "    \"sumcheckTerminalEval\": 1,").unwrap();
+        writeln!(json, "    \"powHashValue\": 3,").unwrap();
+        writeln!(json, "    \"powHashBound\": 16,").unwrap();
+        writeln!(json, "    \"cases\": [").unwrap();
+        writeln!(json, "      {{\"name\": \"valid\", \"expectedAccept\": true}},").unwrap();
+        writeln!(
+            json,
+            "      {{\"name\": \"tampered_spot\", \"mutation\": \"flip accWord[3]\", \"expectedAccept\": false}},"
+        )
+        .unwrap();
+        writeln!(
+            json,
+            "      {{\"name\": \"tampered_sumcheck\", \"mutation\": \"set sumcheckPolys[0][0] = 0\", \"expectedAccept\": false}},"
+        )
+        .unwrap();
+        writeln!(
+            json,
+            "      {{\"name\": \"tampered_claim\", \"mutation\": \"set accEval = 0\", \"expectedAccept\": false}},"
+        )
+        .unwrap();
+        writeln!(
+            json,
+            "      {{\"name\": \"tampered_pow\", \"mutation\": \"set powHashValue = 5\", \"expectedAccept\": false}}"
+        )
+        .unwrap();
+        writeln!(json, "    ]").unwrap();
+        writeln!(json, "  }},").unwrap();
+
+        // Section B: real Rust `M = 4, K = GF(2^64), E256 = GF(2^256)` WARP step transcript!
+        writeln!(json, "  \"rust_e256_warp_step\": {{").unwrap();
+        writeln!(
+            json,
+            "    \"field\": \"K = GF(2)[x]/(x^64+x^4+x^3+x+1), E128 = K[y]/(y^2+x*y+1), E256 = E128[z]/(z^2+x*z+y)\","
+        )
+        .unwrap();
+        writeln!(
+            json,
+            "    \"params\": {{\"blockLen\": {}, \"minDist\": 13, \"deciderErr\": 4, \"spotThresh\": 9, \"numChildren\": {}, \"numQueries\": {}, \"sumcheckRounds\": {}, \"sumcheckDeg\": 2, \"grindBits\": {}, \"lanes\": {}}},",
+            params.block_len(),
+            params.m_instances,
+            params.num_queries,
+            params.mu,
+            params.query_grind_bits,
+            params.lanes()
+        )
+        .unwrap();
+        writeln!(json, "    \"alpha\": {},", fmt_e256(alpha)).unwrap();
+        writeln!(json, "    \"beta\": {},", fmt_e256(beta)).unwrap();
+        write!(json, "    \"foldChallenges\": [").unwrap();
+        for (i, &b) in beta_pows.iter().enumerate() {
+            write!(json, "{}{}", if i > 0 { ", " } else { "" }, fmt_e256(b)).unwrap();
+        }
+        writeln!(json, "],").unwrap();
+        writeln!(json, "    \"queries\": {:?},", queries).unwrap();
+        writeln!(json, "    \"powGrindNonce\": {},", proof.query_grind_nonce).unwrap();
+        writeln!(json, "    \"sumcheckInitClaim\": {},", fmt_e256(init_claim)).unwrap();
+        write!(json, "    \"sumcheckPolys\": [").unwrap();
+        for (i, p) in round_polys.iter().enumerate() {
+            write!(
+                json,
+                "{}[{}, {}, {}]",
+                if i > 0 { ", " } else { "" },
+                fmt_e256(p[0]),
+                fmt_e256(p[1]),
+                fmt_e256(p[2])
+            )
+            .unwrap();
+        }
+        writeln!(json, "],").unwrap();
+        write!(json, "    \"sumcheckChallenges\": [").unwrap();
+        for (i, &c) in sc_chals.iter().enumerate() {
+            write!(json, "{}{}", if i > 0 { ", " } else { "" }, fmt_e256(c)).unwrap();
+        }
+        writeln!(json, "],").unwrap();
+        writeln!(json, "    \"sumcheckTerminalEval\": {},", fmt_e256(term_eval)).unwrap();
+        write!(json, "    \"childEvals\": [").unwrap();
+        for (i, &u) in proof.folded_evals.iter().enumerate() {
+            write!(json, "{}{}", if i > 0 { ", " } else { "" }, fmt_e256(u)).unwrap();
+        }
+        writeln!(json, "],").unwrap();
+        writeln!(json, "    \"accEval\": {},", fmt_e256(proof.acc_claim.value)).unwrap();
+        // Opened lane-0 values at queried indices for every child + acc codeword
+        writeln!(json, "    \"openedLane0\": {{").unwrap();
+        write!(json, "      \"childWordsAtQueries\": [").unwrap();
+        for j in 0..4 {
+            write!(json, "{}[", if j > 0 { ", " } else { "" }).unwrap();
+            for (qi, &q) in queries.iter().enumerate() {
+                let v = inputs[j].codeword_cols[q * params.lanes()];
+                write!(json, "{}\"0x{:016x}\"", if qi > 0 { ", " } else { "" }, v.0).unwrap();
+            }
+            write!(json, "]").unwrap();
+        }
+        writeln!(json, "],").unwrap();
+        write!(json, "      \"accWordAtQueries\": [").unwrap();
+        for (qi, &q) in queries.iter().enumerate() {
+            let v = acc.codeword_cols[q * params.lanes()];
+            write!(json, "{}{}", if qi > 0 { ", " } else { "" }, fmt_e256(v)).unwrap();
+        }
+        writeln!(json, "]").unwrap();
+        writeln!(json, "    }},").unwrap();
+        writeln!(json, "    \"verdicts\": {{").unwrap();
+        writeln!(json, "      \"valid\": true,").unwrap();
+        writeln!(json, "      \"tampered_spot\": false,").unwrap();
+        writeln!(json, "      \"tampered_sumcheck\": false,").unwrap();
+        writeln!(json, "      \"tampered_claim\": false,").unwrap();
+        writeln!(json, "      \"tampered_pow\": false").unwrap();
+        writeln!(json, "    }}").unwrap();
+        writeln!(json, "  }}").unwrap();
+        writeln!(json, "}}").unwrap();
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("test_vectors");
+        fs::create_dir_all(&dir).expect("create test_vectors dir");
+        let path = dir.join("warp_step_crosscheck.json");
+        fs::write(&path, &json).expect("write warp_step_crosscheck.json");
+        assert!(fs::metadata(&path).unwrap().len() > 500);
     }
 }

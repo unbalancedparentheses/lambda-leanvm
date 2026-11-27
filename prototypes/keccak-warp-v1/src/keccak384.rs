@@ -588,6 +588,38 @@ impl Transcript {
         out
     }
 
+    /// Unbiased rejection-sampled indices in `0..domain_size` for arbitrary (possibly non-power-of-two)
+    /// domains such as Factor-641 Binary FRS folded block counts (`N / s`).
+    /// Falls back identically to `challenge_indices` when `domain_size` is a power of two.
+    pub fn challenge_indices_mod(&mut self, domain_size: usize, count: usize) -> Vec<usize> {
+        assert!(domain_size >= 2);
+        if domain_size.is_power_of_two() {
+            return self.challenge_indices(domain_size, count);
+        }
+        let mask = (domain_size.next_power_of_two() - 1) as u64;
+        let mut out = Vec::with_capacity(count);
+        while out.len() < count {
+            self.permute();
+            for lane in 0..13 {
+                if out.len() == count {
+                    break;
+                }
+                let w = self.state[lane];
+                let c0 = (w & mask) as usize;
+                if c0 < domain_size {
+                    out.push(c0);
+                }
+                if out.len() < count {
+                    let c1 = ((w >> 32) & mask) as usize;
+                    if c1 < domain_size {
+                        out.push(c1);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Find PoW nonce `n` such that absorbing `n` and permuting leaves low `bits` of lane 0 zero.
     /// Uses 8-way AVX-512 Keccak-f[1600] across all Rayon worker threads!
     pub fn grind(&mut self, bits: u32) -> u64 {

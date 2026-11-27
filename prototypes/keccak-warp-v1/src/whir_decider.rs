@@ -8,11 +8,47 @@ use rayon::prelude::*;
 
 use crate::codec::{ByteReader, ByteWriter, CodecError};
 use crate::field::{E256, K, powers_e256};
+use crate::frs::FrsL0Spec;
 use crate::keccak384::{Digest384, Transcript};
 use crate::keccak_gkr::Deg2Msg;
 use crate::merkle::{MerkleTree, PrunedOpening};
 use crate::ntt::{AdditiveNtt, subspace_roots};
 use crate::warp::{AccumulatedClaim, AccumulatedWitness, eq_eval_e256, eq_table_e256};
+
+/// L0 Polynomial Commitment Code Mode (`BinaryRsJohnson` vs. `Factor641BinaryFrsCapacity`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum L0CodeMode {
+    /// Additive-NTT Binary Reed-Solomon at proven Johnson bound (`1 - sqrt(rho)`, rate 1/4).
+    BinaryRsJohnson,
+    /// Factor-641 Binary Folded Reed-Solomon (`N | 42,007,935`, `s = 15`) at Chen-Zhang STOC 2025
+    /// capacity list-decoding radius `eta = (s / (s + 1)) * (1 - rho)` (~2.0x fewer L0 queries &
+    /// ~2.4x smaller WARP L0 proof!).
+    Factor641BinaryFrsCapacity,
+}
+
+impl L0CodeMode {
+    pub fn to_u8(self) -> u8 {
+        match self {
+            L0CodeMode::BinaryRsJohnson => 0,
+            L0CodeMode::Factor641BinaryFrsCapacity => 1,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Result<Self, CodecError> {
+        match v {
+            0 => Ok(L0CodeMode::BinaryRsJohnson),
+            1 => Ok(L0CodeMode::Factor641BinaryFrsCapacity),
+            _ => Err(CodecError::InvalidLength),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            L0CodeMode::BinaryRsJohnson => "Binary-RS (Johnson)",
+            L0CodeMode::Factor641BinaryFrsCapacity => "Factor-641 Binary-FRS (Capacity)",
+        }
+    }
+}
 
 /// Target QROM security level (verified via `compare_pcs.py` exact `CWYZ26` MCA solver).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +60,13 @@ pub enum SecurityLevel {
 }
 
 impl SecurityLevel {
+    pub fn rbr_bits(self) -> usize {
+        match self {
+            SecurityLevel::Qrom100 => 200,
+            SecurityLevel::Qrom128 => 256,
+        }
+    }
+
     pub fn to_u8(self) -> u8 {
         match self {
             SecurityLevel::Qrom100 => 100,
@@ -46,7 +89,7 @@ impl SecurityLevel {
         }
     }
 
-    /// WARP L0 query count & grinding bits at starting rate `1/4` (`log_inv_rate = 2`).
+    /// WARP L0 query count & grinding bits at starting rate `1/4` (`log_inv_rate = 2`) for Binary-RS Johnson.
     pub fn warp_l0_params(self) -> (usize, u32) {
         match self {
             SecurityLevel::Qrom100 => (181, 20),
@@ -55,11 +98,13 @@ impl SecurityLevel {
     }
 }
 
-/// Multi-level Affine-Combiner WHIR parameter schedule.
+/// Multi-level Affine-Combiner WHIR parameter schedule (supports Additive-RS or Factor-641 Binary-FRS at L0!).
 #[derive(Clone, Debug)]
 pub struct WhirConfig {
     pub mu: usize,
     pub security: SecurityLevel,
+    pub l0_mode: L0CodeMode,
+    pub l0_frs: Option<FrsL0Spec>,
     pub folds: Vec<usize>,
     pub log_inv_rates: Vec<usize>,
     pub queries: Vec<usize>,
@@ -95,7 +140,6 @@ impl WhirConfig {
             };
             rem_mu -= k;
 
-            // Exact proven Johnson query count: `ceil(2 * (rbr - query_grind) / cur_rate)` + safety margin
             let eff_bits = rbr_bits - (query_grind_bits as usize);
             let margin = match security {
                 SecurityLevel::Qrom100 => 1,
@@ -117,6 +161,8 @@ impl WhirConfig {
         Self {
             mu,
             security,
+            l0_mode: L0CodeMode::BinaryRsJohnson,
+            l0_frs: None,
             folds,
             log_inv_rates,
             queries,
@@ -125,6 +171,64 @@ impl WhirConfig {
             batch_grind_bits,
             query_grind_bits,
         }
+    }
+
+    /// Derive WHIR schedule for either `BinaryRsJohnson` or `Factor641BinaryFrsCapacity` at L0!
+    pub fn derive_with_mode(mu: usize, security: SecurityLevel, l0_mode: L0CodeMode) -> Self {
+        match l0_mode {
+            L0CodeMode::BinaryRsJohnson => Self::derive(mu, 6, 2, security),
+            L0CodeMode::Factor641BinaryFrsCapacity => {
+                let frs = FrsL0Spec::for_mu(mu);
+                let (rbr_bits, fold_grind_bits, batch_grind_bits, query_grind_bits, ood_samples) =
+                    match security {
+                        SecurityLevel::Qrom100 => (200usize, 0u32, 0u32, 20u32, 2usize),
+                        SecurityLevel::Qrom128 => (256usize, 10u32, 17u32, 20u32, 2usize),
+                    };
+                let mut folds = vec![frs.k0];
+                let mut log_inv_rates = vec![0usize]; // unused at L0 in FRS mode
+                let mut queries = vec![frs.capacity_queries(rbr_bits, query_grind_bits)];
+
+                let mut rem_mu = mu - frs.k0;
+                // Level 1+: Additive-NTT WHIR starting at rate 1/4 (`log_inv_rate = 2`) if `rem_mu >= 20`,
+                // or rate 1/8 (`3`) for smaller `rem_mu`, stepping `+3` per level!
+                let mut cur_rate = if rem_mu >= 20 { 2usize } else { 3usize };
+                let eff_bits = rbr_bits - (query_grind_bits as usize);
+                let margin = match security {
+                    SecurityLevel::Qrom100 => 1,
+                    SecurityLevel::Qrom128 => 2,
+                };
+                while rem_mu > 6 {
+                    let k = 4.min(rem_mu.saturating_sub(4)).max(1);
+                    rem_mu -= k;
+                    let q = (2 * eff_bits + cur_rate - 1) / cur_rate + margin;
+                    folds.push(k);
+                    log_inv_rates.push(cur_rate);
+                    queries.push(q);
+                    cur_rate += 3;
+                }
+                // Ensure at least 2 levels so L0 FRS always hands off to a committed/final level cleanly
+                assert!(folds.len() >= 2);
+                Self {
+                    mu,
+                    security,
+                    l0_mode,
+                    l0_frs: Some(frs),
+                    folds,
+                    log_inv_rates,
+                    queries,
+                    ood_samples,
+                    fold_grind_bits,
+                    batch_grind_bits,
+                    query_grind_bits,
+                }
+            }
+        }
+    }
+
+    pub fn l0_leaf_stride(&self) -> usize {
+        let k0 = self.folds[0];
+        let s = self.l0_frs.as_ref().map(|f| f.s).unwrap_or(1);
+        (1usize << k0) * s * 32
     }
 }
 
@@ -226,6 +330,38 @@ fn times_x_novel(coeffs: &[E256], roots: &[K]) -> Vec<E256> {
         out[c + 1] += h * prod;
     }
     out
+}
+
+/// `X * H` in the monomial basis (`sum_c h_c X^c`): exact 1-slot right shift (ZERO field muls!).
+fn times_x_mono(coeffs: &[E256]) -> Vec<E256> {
+    let mut out = vec![E256::ZERO; coeffs.len() + 1];
+    out[1..].copy_from_slice(coeffs);
+    out
+}
+
+/// Horner evaluation of `coeffs` (`E256`) at a base-field point `x in K`.
+fn horner_eval_e256_at_k(coeffs: &[E256], x: K) -> E256 {
+    let mut acc = E256::ZERO;
+    for &c in coeffs.iter().rev() {
+        acc = acc * x + c;
+    }
+    acc
+}
+
+/// Exact induced multilinear weight of monomial evaluation points `x_i in K` (`c -> x_i^c`):
+/// `sum_i qw_i * prod_{d=0}^{mu-1} (1 + point[d] * (1 + x_i^{2^d}))`!
+fn monomial_induced_weight(points: &[K], query_weights: &[E256], point: &[E256]) -> E256 {
+    let mut total = E256::ZERO;
+    for (&x, &qw) in points.iter().zip(query_weights) {
+        let mut x_pow = x;
+        let mut prod = qw;
+        for &pk in point {
+            prod *= E256::ONE + pk * (K::ONE + x_pow);
+            x_pow = x_pow.square();
+        }
+        total += prod;
+    }
+    total
 }
 
 /// Fold an opened column of `2^k` `E256` lanes at domain point `x` through `k` affine rounds:
@@ -408,7 +544,11 @@ impl WhirProof {
             let ood_vals = r.read_e256_vec(cfg.ood_samples)?;
             let query_grind_nonce = r.read_u64()?;
             let batch_grind_nonce = if has_batch_grind { r.read_u64()? } else { 0 };
-            let leaf_stride = (1usize << k) * 32;
+            let leaf_stride = if lvl_idx == 0 {
+                cfg.l0_leaf_stride()
+            } else {
+                (1usize << k) * 32
+            };
             let opening = r.read_pruned_opening(None, cfg.queries[lvl_idx], leaf_stride, 65536)?;
             intermediate.push(WhirIntermediateLevel {
                 fold_msgs,
@@ -507,8 +647,17 @@ pub fn prove_whir_decider(
         let rate = cfg.log_inv_rates[level];
         let mu_next = cur_mu - k;
         let msg_len = 1usize << mu_next;
-        let block_len = 1usize << (mu_next + rate);
-        let leaf_stride = (1usize << k) * 32;
+        let is_l0_frs = level == 0 && cfg.l0_mode == L0CodeMode::Factor641BinaryFrsCapacity;
+        let frs_spec = if is_l0_frs { cfg.l0_frs.as_ref() } else { None };
+        let block_len = match frs_spec {
+            Some(frs) => frs.num_blocks,
+            None => 1usize << (mu_next + rate),
+        };
+        let leaf_stride = if level == 0 {
+            cfg.l0_leaf_stride()
+        } else {
+            (1usize << k) * 32
+        };
         let subspace = Subspace::new(mu_next + 1); // need `What_{mu_next}` and `roots[..=mu_next+1]` for `times_x`
 
         // 1. Run `k` affine fold rounds: `P = G + (alpha + beta * X) * F`
@@ -525,7 +674,11 @@ pub fn prove_whir_decider(
                     let g = &cur_lanes[2 * m + 1];
                     let w0 = &cur_weights[2 * m];
                     let w1 = &cur_weights[2 * m + 1];
-                    let xf = times_x_novel(f, &subspace.roots);
+                    let xf = if is_l0_frs {
+                        times_x_mono(f)
+                    } else {
+                        times_x_novel(f, &subspace.roots)
+                    };
 
                     let mut lu0 = E256::ZERO;
                     let mut lw = E256::ZERO;
@@ -569,7 +722,11 @@ pub fn prove_whir_decider(
                 .map(|m| {
                     let f = &cur_lanes[2 * m];
                     let g = &cur_lanes[2 * m + 1];
-                    let xf = times_x_novel(f, &subspace.roots);
+                    let xf = if is_l0_frs {
+                        times_x_mono(f)
+                    } else {
+                        times_x_novel(f, &subspace.roots)
+                    };
                     let mut p = vec![E256::ZERO; xf.len()];
                     for j in 0..f.len() {
                         p[j] = g[j] + alpha * f[j] + beta * xf[j];
@@ -712,7 +869,7 @@ pub fn prove_whir_decider(
 
         // Grind query PoW, draw queries, grind batch PoW, draw lambda
         let query_grind_nonce = tr.grind(cfg.query_grind_bits);
-        let queries = tr.challenge_indices(block_len, cfg.queries[level]);
+        let queries = tr.challenge_indices_mod(block_len, cfg.queries[level]);
         let batch_grind_nonce = tr.grind(cfg.batch_grind_bits);
         let lambda = tr.challenge_e256();
         let opening = tree_ref.open_pruned(bytes_ref, leaf_stride, &queries);
@@ -727,50 +884,114 @@ pub fn prove_whir_decider(
             }
             lam_pow *= lambda;
         }
-        let query_weights = powers_e256(lambda, queries.len());
-        let mut batched_val = E256::ZERO;
-        // Accumulate query column weights onto `w_low`
         let mut leaf_lookup = std::collections::HashMap::with_capacity(opening.leaves.len());
         for (idx, bytes) in &opening.leaves {
             leaf_lookup.insert(*idx, bytes.as_slice());
         }
-        for (&q, &qw) in queries.iter().zip(&query_weights) {
-            let x = K(q as u64);
-            let what = subspace.at_k(x);
-            let row = decode_e256_row(leaf_lookup[&q], 1 << k);
-            let folded_val = fold_row_e256(row, x, &rounds);
-            let corr = novel_eval_k(&high_vec, &what) * what[mu_next];
-            batched_val += qw * (folded_val + corr);
-        }
-        cur_claim += lam_pow * batched_val;
 
-        // Add `lam_pow * sum_q qw * novel_basis_k(what_q)` to `w_low` in parallel!
-        let q_whats: Vec<Vec<K>> = queries.iter().map(|&q| subspace.at_k(K(q as u64))).collect();
-        let scaled_qw: Vec<E256> = query_weights.iter().map(|&qw| lam_pow * qw).collect();
-        let q_weight_delta: Vec<E256> = (0..queries.len())
-            .into_par_iter()
-            .fold(
-                || vec![E256::ZERO; msg_len],
-                |mut acc, qi| {
-                    let b_k = novel_basis_k(&q_whats[qi], msg_len);
-                    let sc = scaled_qw[qi];
-                    for c in 0..msg_len {
-                        acc[c] += sc * b_k[c];
+        if let Some(frs) = frs_spec {
+            // Factor-641 Binary FRS L0: each queried block `blk` opens `s` consecutive points
+            // `x_{blk,r} = x_{blk,0} * gamma^r` (`r = 0..s`) in the monomial basis!
+            // Using factored 2D batching `qw(blk, r) = lam_b^blk * lam_r^r` gives identical
+            // Schwartz-Zippel soundness (`<= (t + s)/2^256`) while factoring `w_low[c]` into
+            // `F(c) * G(c)` (15x faster prover, ZERO extra 256 MiB allocations!).
+            let lam_r = tr.challenge_e256();
+            let s = frs.s;
+            let lanes_cnt = 1usize << k;
+            let lam_b_pows = powers_e256(lambda, queries.len());
+            let lam_r_pows = powers_e256(lam_r, s);
+            let mut batched_val = E256::ZERO;
+            let x_bases: Vec<K> = queries.iter().map(|&blk| frs.point_at(blk, 0)).collect();
+            let gamma_pows: Vec<K> = {
+                let mut v = Vec::with_capacity(s);
+                let mut g = K::ONE;
+                for _ in 0..s {
+                    v.push(g);
+                    g *= frs.gamma;
+                }
+                v
+            };
+            for (bi, &blk) in queries.iter().enumerate() {
+                let full_row = decode_e256_row(leaf_lookup[&blk], s * lanes_cnt);
+                let mut blk_acc = E256::ZERO;
+                let mut x = x_bases[bi];
+                for r in 0..s {
+                    let row_r = full_row[r * lanes_cnt..(r + 1) * lanes_cnt].to_vec();
+                    let folded_val = fold_row_e256(row_r, x, &rounds);
+                    let corr = horner_eval_e256_at_k(&high_vec, x) * x.pow(msg_len as u64);
+                    blk_acc += lam_r_pows[r] * (folded_val + corr);
+                    x *= frs.gamma;
+                }
+                batched_val += lam_b_pows[bi] * blk_acc;
+            }
+            cur_claim += lam_pow * batched_val;
+
+            // Update `w_low[c] += lam_pow * (sum_r lam_r^r * (gamma^r)^c) * (sum_bi lam_b^bi * x_bases[bi]^c)`
+            // in-place in L1-friendly chunks of 2048 (ZERO extra RAM, 15x fewer K-muls!).
+            let scaled_b: Vec<E256> = lam_b_pows.iter().map(|&lb| lam_pow * lb).collect();
+            let chunk_sz = 2048usize;
+            w_low
+                .par_chunks_mut(chunk_sz)
+                .enumerate()
+                .for_each(|(cid, chunk)| {
+                    let c_start = (cid * chunk_sz) as u64;
+                    let mut cur_g: Vec<K> = gamma_pows.iter().map(|&gp| gp.pow(c_start)).collect();
+                    let mut cur_x: Vec<K> = x_bases.iter().map(|&xb| xb.pow(c_start)).collect();
+                    for dst in chunk.iter_mut() {
+                        let mut f_val = E256::ZERO;
+                        for r in 0..s {
+                            f_val += lam_r_pows[r] * cur_g[r];
+                            cur_g[r] *= gamma_pows[r];
+                        }
+                        let mut g_val = E256::ZERO;
+                        for bi in 0..scaled_b.len() {
+                            g_val += scaled_b[bi] * cur_x[bi];
+                            cur_x[bi] *= x_bases[bi];
+                        }
+                        *dst += f_val * g_val;
                     }
-                    acc
-                },
-            )
-            .reduce(
-                || vec![E256::ZERO; msg_len],
-                |mut a, b| {
-                    for c in 0..msg_len {
-                        a[c] += b[c];
-                    }
-                    a
-                },
-            );
-        for c in 0..msg_len {
-            w_low[c] += q_weight_delta[c];
+                });
+        } else {
+            let query_weights = powers_e256(lambda, queries.len());
+            let mut batched_val = E256::ZERO;
+            for (&q, &qw) in queries.iter().zip(&query_weights) {
+                let x = K(q as u64);
+                let what = subspace.at_k(x);
+                let row = decode_e256_row(leaf_lookup[&q], 1 << k);
+                let folded_val = fold_row_e256(row, x, &rounds);
+                let corr = novel_eval_k(&high_vec, &what) * what[mu_next];
+                batched_val += qw * (folded_val + corr);
+            }
+            cur_claim += lam_pow * batched_val;
+
+            // Add `lam_pow * sum_q qw * novel_basis_k(what_q)` to `w_low` in parallel!
+            let q_whats: Vec<Vec<K>> = queries.iter().map(|&q| subspace.at_k(K(q as u64))).collect();
+            let scaled_qw: Vec<E256> = query_weights.iter().map(|&qw| lam_pow * qw).collect();
+            let q_weight_delta: Vec<E256> = (0..queries.len())
+                .into_par_iter()
+                .fold(
+                    || vec![E256::ZERO; msg_len],
+                    |mut acc, qi| {
+                        let b_k = novel_basis_k(&q_whats[qi], msg_len);
+                        let sc = scaled_qw[qi];
+                        for c in 0..msg_len {
+                            acc[c] += sc * b_k[c];
+                        }
+                        acc
+                    },
+                )
+                .reduce(
+                    || vec![E256::ZERO; msg_len],
+                    |mut a, b| {
+                        for c in 0..msg_len {
+                            a[c] += b[c];
+                        }
+                        a
+                    },
+                );
+            for c in 0..msg_len {
+                w_low[c] += q_weight_delta[c];
+            }
         }
 
         // Reshape `w_low` into `next_weights[m][j] = w_low[(j << k_next) | m]`!
@@ -811,6 +1032,7 @@ struct GluedEntry {
 enum GluedKind {
     Ood { what: Vec<E256> },
     Queries { mu: usize, queries: Vec<usize>, query_weights: Vec<E256> },
+    FrsMonomialQueries { points: Vec<K>, query_weights: Vec<E256> },
 }
 
 pub fn verify_whir_decider(
@@ -846,8 +1068,17 @@ pub fn verify_whir_decider(
             return Err("WHIR intermediate level shape mismatch");
         }
         let mu_next = cur_mu - k;
-        let block_len = 1usize << (mu_next + rate);
-        let leaf_stride = (1usize << k) * 32;
+        let is_l0_frs = level == 0 && cfg.l0_mode == L0CodeMode::Factor641BinaryFrsCapacity;
+        let frs_spec = if is_l0_frs { cfg.l0_frs.as_ref() } else { None };
+        let block_len = match frs_spec {
+            Some(frs) => frs.num_blocks,
+            None => 1usize << (mu_next + rate),
+        };
+        let leaf_stride = if level == 0 {
+            cfg.l0_leaf_stride()
+        } else {
+            (1usize << k) * 32
+        };
         let subspace = Subspace::new(mu_next + 1);
 
         let mut rounds = Vec::with_capacity(k);
@@ -883,13 +1114,19 @@ pub fn verify_whir_decider(
         if !tr.verify_grind(cfg.query_grind_bits, lvl.query_grind_nonce) {
             return Err("WHIR query grind failed");
         }
-        let queries = tr.challenge_indices(block_len, cfg.queries[level]);
+        let queries = tr.challenge_indices_mod(block_len, cfg.queries[level]);
         if !tr.verify_grind(cfg.batch_grind_bits, lvl.batch_grind_nonce) {
             return Err("WHIR batch grind failed");
         }
         let lambda = tr.challenge_e256();
 
-        if !MerkleTree::verify_pruned(&cur_root, block_len, &queries, leaf_stride, &lvl.opening) {
+        if !MerkleTree::verify_pruned_padded(
+            &cur_root,
+            block_len,
+            &queries,
+            leaf_stride,
+            &lvl.opening,
+        ) {
             return Err("WHIR intermediate Merkle opening failed");
         }
         let mut leaf_lookup = std::collections::HashMap::with_capacity(lvl.opening.leaves.len());
@@ -909,26 +1146,63 @@ pub fn verify_whir_decider(
             lam_pow *= lambda;
         }
 
-        let query_weights = powers_e256(lambda, queries.len());
-        let mut batched = E256::ZERO;
-        for (&q, &qw) in queries.iter().zip(&query_weights) {
-            let x = K(q as u64);
-            let what = subspace.at_k(x);
-            let row = decode_e256_row(leaf_lookup[&q], 1 << k);
-            let folded_val = fold_row_e256(row, x, &rounds);
-            let corr = novel_eval_k(&lvl.high, &what) * what[mu_next];
-            batched += qw * (folded_val + corr);
+        if let Some(frs) = frs_spec {
+            let lam_r = tr.challenge_e256();
+            let s = frs.s;
+            let lanes_cnt = 1usize << k;
+            let msg_len = 1usize << mu_next;
+            let total_pts = queries.len() * s;
+            let lam_b_pows = powers_e256(lambda, queries.len());
+            let lam_r_pows = powers_e256(lam_r, s);
+            let mut x_points = Vec::with_capacity(total_pts);
+            let mut query_weights = Vec::with_capacity(total_pts);
+            let mut batched = E256::ZERO;
+            for (bi, &blk) in queries.iter().enumerate() {
+                let full_row = decode_e256_row(leaf_lookup[&blk], s * lanes_cnt);
+                let lb = lam_b_pows[bi];
+                let mut x = frs.point_at(blk, 0);
+                for r in 0..s {
+                    let row_r = full_row[r * lanes_cnt..(r + 1) * lanes_cnt].to_vec();
+                    let folded_val = fold_row_e256(row_r, x, &rounds);
+                    let corr = horner_eval_e256_at_k(&lvl.high, x) * x.pow(msg_len as u64);
+                    let qw = lb * lam_r_pows[r];
+                    batched += qw * (folded_val + corr);
+                    x_points.push(x);
+                    query_weights.push(qw);
+                    x *= frs.gamma;
+                }
+            }
+            cur_claim += lam_pow * batched;
+            glued.push(GluedEntry {
+                scalar: lam_pow,
+                fold_start,
+                kind: GluedKind::FrsMonomialQueries {
+                    points: x_points,
+                    query_weights,
+                },
+            });
+        } else {
+            let query_weights = powers_e256(lambda, queries.len());
+            let mut batched = E256::ZERO;
+            for (&q, &qw) in queries.iter().zip(&query_weights) {
+                let x = K(q as u64);
+                let what = subspace.at_k(x);
+                let row = decode_e256_row(leaf_lookup[&q], 1 << k);
+                let folded_val = fold_row_e256(row, x, &rounds);
+                let corr = novel_eval_k(&lvl.high, &what) * what[mu_next];
+                batched += qw * (folded_val + corr);
+            }
+            cur_claim += lam_pow * batched;
+            glued.push(GluedEntry {
+                scalar: lam_pow,
+                fold_start,
+                kind: GluedKind::Queries {
+                    mu: mu_next,
+                    queries,
+                    query_weights,
+                },
+            });
         }
-        cur_claim += lam_pow * batched;
-        glued.push(GluedEntry {
-            scalar: lam_pow,
-            fold_start,
-            kind: GluedKind::Queries {
-                mu: mu_next,
-                queries,
-                query_weights,
-            },
-        });
 
         cur_root = lvl.next_root;
         cur_mu = mu_next;
@@ -1025,6 +1299,10 @@ pub fn verify_whir_decider(
                 let sub = Subspace::new(*mu);
                 query_induced_weight(&sub, queries, query_weights, sub_pt)
             }
+            GluedKind::FrsMonomialQueries {
+                points,
+                query_weights,
+            } => monomial_induced_weight(points, query_weights, sub_pt),
         };
         total_weight += g.scalar * w_val;
     }
@@ -1047,14 +1325,7 @@ mod tests {
         let mu = 14;
         let k0 = 6;
         let rate = 2;
-        let warp_params = WarpParams {
-            m_instances: 8,
-            mu,
-            k0,
-            log_inv_rate: rate,
-            num_queries: 32,
-            query_grind_bits: 8,
-        };
+        let warp_params = WarpParams::rs(8, mu, k0, rate, 32, 8);
         let ntt = AdditiveNtt::new(16);
         let mut s = 0x55aa_1234_9876_fedcu64;
         let mut next = || {

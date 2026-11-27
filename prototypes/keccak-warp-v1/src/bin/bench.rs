@@ -154,47 +154,19 @@ fn bench_warp() {
     let configs = [
         (
             "WARP M=8, mu=18 (16 MiB), r=1/4, 100b QROM (t=181, g=20)",
-            WarpParams {
-                m_instances: 8,
-                mu: 18,
-                k0: 6,
-                log_inv_rate: 2,
-                num_queries: 181,
-                query_grind_bits: 20,
-            },
+            WarpParams::rs(8, 18, 6, 2, 181, 20),
         ),
         (
             "WARP M=8, mu=18 (16 MiB), r=1/4, 128b QROM (t=238, g=20)",
-            WarpParams {
-                m_instances: 8,
-                mu: 18,
-                k0: 6,
-                log_inv_rate: 2,
-                num_queries: 238,
-                query_grind_bits: 20,
-            },
+            WarpParams::rs(8, 18, 6, 2, 238, 20),
         ),
         (
             "WARP M=8, mu=20 (64 MiB), r=1/4, 100b QROM (t=181, g=20)",
-            WarpParams {
-                m_instances: 8,
-                mu: 20,
-                k0: 6,
-                log_inv_rate: 2,
-                num_queries: 181,
-                query_grind_bits: 20,
-            },
+            WarpParams::rs(8, 20, 6, 2, 181, 20),
         ),
         (
             "WARP M=8, mu=20 (64 MiB), r=1/4, 128b QROM (t=238, g=20)",
-            WarpParams {
-                m_instances: 8,
-                mu: 20,
-                k0: 6,
-                log_inv_rate: 2,
-                num_queries: 238,
-                query_grind_bits: 20,
-            },
+            WarpParams::rs(8, 20, 6, 2, 238, 20),
         ),
     ];
 
@@ -421,14 +393,7 @@ fn bench_direct_xmss() {
     let ntt = AdditiveNtt::new(18);
     let mut s = 0xabcd_2026_1127_9999u64;
     for (qlabel, t_q) in [("100-bit QROM (t=181, g=20)", 181usize), ("128-bit QROM (t=238, g=20)", 238usize)] {
-        let params = WarpParams {
-            m_instances: 8,
-            mu: 20,
-            k0: 6,
-            log_inv_rate: 2,
-            num_queries: t_q,
-            query_grind_bits: 20,
-        };
+        let params = WarpParams::rs(8, 20, 6, 2, t_q, 20);
         let t_all = Instant::now();
         // Build 8 x 1,400 = 11,200 direct XMSS traces + pack + commit
         let t_tr8 = Instant::now();

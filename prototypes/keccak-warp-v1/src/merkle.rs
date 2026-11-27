@@ -109,6 +109,100 @@ impl MerkleTree {
         Self { num_leaves, nodes }
     }
 
+    /// Build a Keccak-384 Merkle tree over `num_real_leaves` fixed-size leaf chunks in `leaf_data`,
+    /// padding remaining leaves up to `num_real_leaves.next_power_of_two().max(2)` with zero digests
+    /// (zero extra hashing or RAM for non-power-of-two Factor-641 FRS block counts!).
+    pub fn build_padded(leaf_data: &[u8], leaf_stride: usize, num_real_leaves: usize) -> Self {
+        assert!(leaf_stride > 0 && num_real_leaves >= 1);
+        assert_eq!(leaf_data.len(), num_real_leaves * leaf_stride);
+        if num_real_leaves.is_power_of_two() && num_real_leaves >= 2 {
+            return Self::build(leaf_data, leaf_stride);
+        }
+        let num_leaves = num_real_leaves.next_power_of_two().max(2);
+        let mut nodes = vec![[0u8; DIGEST_BYTES]; 2 * num_leaves];
+
+        let full_batches = num_real_leaves / 8;
+        if full_batches > 0 {
+            let leaf_digests = &mut nodes[num_leaves..num_leaves + full_batches * 8];
+            let total_perms: u64 = leaf_digests
+                .par_chunks_mut(8)
+                .enumerate()
+                .map(|(batch_idx, out_batch)| {
+                    let base = batch_idx * 8;
+                    let refs: [&[u8]; 8] = core::array::from_fn(|k| {
+                        let off = (base + k) * leaf_stride;
+                        &leaf_data[off..off + leaf_stride]
+                    });
+                    let (digests, perms) = hash_leaf_384_x8_raw(&refs);
+                    out_batch.copy_from_slice(&digests);
+                    perms
+                })
+                .sum();
+            add_keccak_count(total_perms);
+        }
+        let mut tail_perms = 0u64;
+        for i in (full_batches * 8)..num_real_leaves {
+            let (d, p) = hash_leaf_384_raw(&leaf_data[i * leaf_stride..(i + 1) * leaf_stride]);
+            nodes[num_leaves + i] = d;
+            tail_perms += p;
+        }
+        add_keccak_count(tail_perms);
+
+        // Build internal levels bottom-up in parallel batches of 8 (AVX-512 x8!)
+        let mut level_size = num_leaves / 2;
+        while level_size >= 1 {
+            let (upper, lower) = nodes.split_at_mut(2 * level_size);
+            let dst = &mut upper[level_size..2 * level_size];
+            let src = &lower[..2 * level_size];
+            if level_size >= 64 {
+                dst.par_chunks_mut(8)
+                    .enumerate()
+                    .for_each(|(batch_idx, out_batch)| {
+                        let base = batch_idx * 8;
+                        let lefts: [Digest384; 8] = core::array::from_fn(|k| src[2 * (base + k)]);
+                        let rights: [Digest384; 8] =
+                            core::array::from_fn(|k| src[2 * (base + k) + 1]);
+                        let res = compress_384_x8_raw(&lefts, &rights);
+                        out_batch.copy_from_slice(&res);
+                    });
+                add_keccak_count(level_size as u64);
+            } else if level_size >= 8 {
+                for (batch_idx, out_batch) in dst.chunks_mut(8).enumerate() {
+                    let base = batch_idx * 8;
+                    let lefts: [Digest384; 8] = core::array::from_fn(|k| src[2 * (base + k)]);
+                    let rights: [Digest384; 8] = core::array::from_fn(|k| src[2 * (base + k) + 1]);
+                    out_batch.copy_from_slice(&compress_384_x8_raw(&lefts, &rights));
+                }
+                add_keccak_count(level_size as u64);
+            } else {
+                for i in 0..level_size {
+                    dst[i] = compress_384_raw(&src[2 * i], &src[2 * i + 1]);
+                }
+                add_keccak_count(level_size as u64);
+            }
+            level_size /= 2;
+        }
+
+        Self { num_leaves, nodes }
+    }
+
+    pub fn verify_pruned_padded(
+        expected_root: &Digest384,
+        num_real_leaves: usize,
+        expected_indices: &[usize],
+        leaf_stride: usize,
+        opening: &PrunedOpening,
+    ) -> bool {
+        if num_real_leaves == 0 {
+            return false;
+        }
+        if expected_indices.iter().any(|&idx| idx >= num_real_leaves) {
+            return false;
+        }
+        let num_leaves = num_real_leaves.next_power_of_two().max(2);
+        Self::verify_pruned(expected_root, num_leaves, expected_indices, leaf_stride, opening)
+    }
+
     #[inline]
     pub fn root(&self) -> Digest384 {
         self.nodes[1]

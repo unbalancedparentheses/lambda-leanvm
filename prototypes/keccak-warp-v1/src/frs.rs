@@ -802,6 +802,81 @@ impl BinaryFrsPfa {
     }
 }
 
+/// Exact Factor-641 Binary Folded Reed-Solomon (`FRS`) L0 specification for a given witness size `2^mu`.
+///
+/// Uses Chen-Zhang STOC 2025 (`arXiv:2408.15925`, Theorem 1.2) capacity list-decoding radius
+/// `eta = (s / (s + 1)) * (1 - rho)` in characteristic 2 over exact multiplicative subgroups of
+/// `leanVM`'s `K* = GF(2^64)*` dividing `42,007,935 = 3 * 5 * 17 * 257 * 641`.
+#[derive(Clone, Debug)]
+pub struct FrsL0Spec {
+    pub mu: usize,
+    pub k0: usize,
+    pub s: usize,
+    pub factors: Vec<usize>,
+    pub n_frs: usize,
+    pub num_blocks: usize,
+    pub rate: f64,
+    pub radius: f64,
+    pub gamma: K,
+}
+
+impl FrsL0Spec {
+    pub fn for_mu(mu: usize) -> Self {
+        let (k0, s, factors): (usize, usize, Vec<usize>) = if mu <= 16 {
+            // `M_lane <= 16,384`, `N = 65,535 = 3*5*17*257`, `s = 15`, `num_blocks = 4,369`
+            (2, 15, vec![3, 5, 17, 257])
+        } else if mu <= 20 {
+            // `M_lane <= 524,288`, `N = 2,471,055 = 3*5*257*641`, `s = 15`, `num_blocks = 164,737`, `rate <= 0.2122`
+            (1, 15, vec![3, 5, 257, 641])
+        } else if mu == 21 {
+            // `M_lane = 524,288`, `N = 2,471,055 = 3*5*257*641`, `s = 15`, `num_blocks = 164,737`, `rate = 0.2122`
+            (2, 15, vec![3, 5, 257, 641])
+        } else {
+            // `mu in 22..=24`: `M_lane <= 8,388,608`, full Factor-641 `N = 42,007,935`, `s = 15`,
+            // `num_blocks = 2,800,529`, `rate = 0.19969`!
+            assert!(mu <= 24, "Factor-641 subgroup supports up to mu=24 at rate ~1/5");
+            (1, 15, vec![5, 17, 3, 257, 641])
+        };
+        let n_frs: usize = factors.iter().product();
+        assert_eq!(n_frs % s, 0);
+        let num_blocks = n_frs / s;
+        let lane_msg = 1usize << (mu - k0);
+        assert!(lane_msg * 3 < n_frs, "FRS rate must be < 1/3 for capacity gain");
+        let rate = (lane_msg as f64) / (n_frs as f64);
+        let radius = ((s as f64) / ((s + 1) as f64)) * (1.0 - rate);
+        let gamma = GAMMA_42M.pow((42_007_935 / n_frs) as u64);
+        Self {
+            mu,
+            k0,
+            s,
+            factors,
+            n_frs,
+            num_blocks,
+            rate,
+            radius,
+            gamma,
+        }
+    }
+
+    pub fn build_pfa(&self) -> BinaryFrsPfa {
+        BinaryFrsPfa::new(&self.factors)
+    }
+
+    /// Exact capacity-bound L0 query count for `rbr_bits` (200 for 100b QROM, 256 for 128b QROM)
+    /// with `query_grind_bits` (20) PoW grinding and safety margin.
+    pub fn capacity_queries(&self, rbr_bits: usize, query_grind_bits: u32) -> usize {
+        let bits_per_query = -(1.0 - self.radius).log2();
+        let eff_bits = (rbr_bits - query_grind_bits as usize) as f64;
+        let margin = if rbr_bits >= 256 { 2 } else { 1 };
+        (eff_bits / bits_per_query).ceil() as usize + margin
+    }
+
+    #[inline]
+    pub fn point_at(&self, block_idx: usize, fold_offset: usize) -> K {
+        self.gamma.pow((block_idx * self.s + fold_offset) as u64)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

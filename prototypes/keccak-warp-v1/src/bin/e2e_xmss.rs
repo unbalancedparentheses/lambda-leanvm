@@ -1,27 +1,78 @@
-//! Single-Binary End-to-End `leanXMSS` Aggregation Benchmark (`prove` + `to_bytes` + `verify`).
+//! Single-Binary End-to-End `leanXMSS` Aggregation Benchmark (`prove` + `to_bytes` + `verify`)
+//! comparing:
+//!   - `L0CodeMode::BinaryRsJohnson` (Additive-NTT Binary-RS at Johnson bound + AVX-512 `E256x4`)
+//!   - `L0CodeMode::Factor641BinaryFrsCapacity` (Factor-641 Binary Folded-RS at CZ25 capacity + AVX-512 `E256x4`)
+//! across `512`, `1,400`, and `11,200` `leanXMSS` signatures at BOTH 100-bit and 128-bit QROM!
 //! ZERO projections: every wall-clock millisecond, throughput, and proof size is directly measured!
 
+use std::hint::black_box;
 use std::time::Instant;
 
 use rayon::prelude::*;
 
 use keccak_warp_v1::e2e::{
-    WARP_M, XmssWarpPublicInputs, prove_xmss_warp, verify_xmss_warp,
+    WARP_M, XmssWarpPublicInputs, prove_xmss_warp_with_pfa, verify_xmss_warp,
 };
+use keccak_warp_v1::field::{E256, E256x4};
+use keccak_warp_v1::frs::{BinaryFrsPfa, FrsL0Spec};
 use keccak_warp_v1::keccak384::keccak_count;
 use keccak_warp_v1::ntt::AdditiveNtt;
-use keccak_warp_v1::whir_decider::SecurityLevel;
+use keccak_warp_v1::whir_decider::{L0CodeMode, SecurityLevel};
 use keccak_warp_v1::xmss_direct::{
     DirectXmssPublicKey, DirectXmssSignature, VERIFY_PERMS_PER_SIG, generate_valid_lean_xmss_sig,
 };
 
-/// Build a realistic `8 × sigs_per_batch` fixture by generating `unique_pool` genuine WOTS+C
-/// signatures (each ground with standard 24-round AVX-512 Keccak-f[1600]) and cycling them
-/// across batches with distinct batch offsets (the prover & verifier treat EVERY signature
-/// independently and check ALL `8 × sigs_per_batch × 186` standard Keccak-f[1600] perms!).
+fn bench_e256_simd() {
+    let mut s = 0x2026_1127_cafe_5555u64;
+    let mut next = || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s
+    };
+    let iters = 5_000_000usize;
+    let mut a = E256::from_limbs([next(), next(), next(), next()]);
+    let b = E256::from_limbs([next(), next(), next(), next()]);
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        a = black_box(a * b);
+    }
+    let dt_scalar = t0.elapsed();
+
+    let mut a4 = E256x4::from_array([
+        E256::from_limbs([next(), next(), next(), next()]),
+        E256::from_limbs([next(), next(), next(), next()]),
+        E256::from_limbs([next(), next(), next(), next()]),
+        E256::from_limbs([next(), next(), next(), next()]),
+    ]);
+    let b4 = E256x4::from_array([
+        E256::from_limbs([next(), next(), next(), next()]),
+        E256::from_limbs([next(), next(), next(), next()]),
+        E256::from_limbs([next(), next(), next(), next()]),
+        E256::from_limbs([next(), next(), next(), next()]),
+    ]);
+    let t1 = Instant::now();
+    for _ in 0..iters {
+        a4 = black_box(a4.mul(b4));
+    }
+    let dt_simd = t1.elapsed();
+    let ns_scalar = dt_scalar.as_nanos() as f64 / iters as f64;
+    let ns_simd_per_elem = dt_simd.as_nanos() as f64 / (4.0 * iters as f64);
+    println!(
+        "Microbench (1T): E256 scalar = {:.2} ns/mul ({:.1} Mops/s) | E256x4 AVX-512 VPCLMULQDQ = {:.2} ns/mul ({:.1} Mops/s, {:.2}x speedup!) [sink={:x}]",
+        ns_scalar,
+        1e3 / ns_scalar,
+        ns_simd_per_elem,
+        1e3 / ns_simd_per_elem,
+        ns_scalar / ns_simd_per_elem,
+        (a.c0.c0 ^ a4.c0[0].c0) & 0xff
+    );
+}
+
 fn build_fixture(
     sigs_per_batch: usize,
     security: SecurityLevel,
+    l0_mode: L0CodeMode,
     pool: &[(DirectXmssPublicKey, [u64; 4], DirectXmssSignature)],
 ) -> (XmssWarpPublicInputs, Vec<Vec<DirectXmssSignature>>) {
     let mut pks = Vec::with_capacity(WARP_M);
@@ -43,6 +94,7 @@ fn build_fixture(
     }
     let pub_in = XmssWarpPublicInputs {
         security,
+        l0_mode,
         m_batches: WARP_M,
         sigs_per_batch,
         pks,
@@ -54,10 +106,12 @@ fn build_fixture(
 fn run_case(
     sigs_per_batch: usize,
     security: SecurityLevel,
+    l0_mode: L0CodeMode,
     ntt: &AdditiveNtt,
+    pfa: Option<&BinaryFrsPfa>,
     pool: &[(DirectXmssPublicKey, [u64; 4], DirectXmssSignature)],
 ) {
-    let (pub_in, sigs) = build_fixture(sigs_per_batch, security, pool);
+    let (pub_in, sigs) = build_fixture(sigs_per_batch, security, l0_mode, pool);
     let total_sigs = pub_in.total_sigs();
     let active_perms = total_sigs * VERIFY_PERMS_PER_SIG;
     let b = pub_in.perm_log_b();
@@ -65,18 +119,27 @@ fn run_case(
 
     println!("================================================================================");
     println!(
-        "CASE: {} x {} = {} leanXMSS sigs | {} | b={}, mu={} ({} active Keccak perms)",
+        "CASE: {} x {} = {} leanXMSS sigs | {} | {} | b={}, mu={} ({} perms)",
         WARP_M,
         sigs_per_batch,
         total_sigs,
+        l0_mode.name(),
         security.name(),
         b,
         mu,
         active_perms
     );
+    if l0_mode == L0CodeMode::Factor641BinaryFrsCapacity {
+        let frs = FrsL0Spec::for_mu(mu);
+        let t_q = frs.capacity_queries(security.rbr_bits(), 20);
+        println!(
+            "  [FRS L0]  N={}, s={}, blocks={}, k0={}, rho={:.5}, eta={:.5}, t_FRS={} (g=20)",
+            frs.n_frs, frs.s, frs.num_blocks, frs.k0, frs.rate, frs.radius, t_q
+        );
+    }
 
     let (proof, proof_bytes, timings) =
-        prove_xmss_warp(&pub_in, &sigs, ntt).expect("end-to-end prove failed");
+        prove_xmss_warp_with_pfa(&pub_in, &sigs, ntt, pfa).expect("end-to-end prove failed");
     let sz = proof.component_bytes();
     assert_eq!(proof_bytes.len(), sz.total);
 
@@ -96,7 +159,7 @@ fn run_case(
         100.0 * timings.witness_build.as_secs_f64() / prove_s
     );
     println!(
-        "    - 2. Leaf RS+Merkle (x8) : {:8.2} ms ({:5.1}%)",
+        "    - 2. Leaf Encode+Merkle  : {:8.2} ms ({:5.1}%)",
         timings.leaf_commit.as_secs_f64() * 1e3,
         100.0 * timings.leaf_commit.as_secs_f64() / prove_s
     );
@@ -153,32 +216,62 @@ fn run_case(
 }
 
 fn main() {
-    println!("Keccak-WARP-v1 End-to-End CPU Benchmark (Ryzen 9 9950X, Rayon threads = {})", rayon::current_num_threads());
+    println!(
+        "Keccak-WARP-v1 Milestone 6 End-to-End CPU Benchmark (Ryzen 9 9950X, Rayon threads = {})",
+        rayon::current_num_threads()
+    );
     println!("Strictly standard 24-round Ethereum Keccak-f[1600] throughout (ZERO projections!)");
+    bench_e256_simd();
 
-    // Pre-generate 64 genuine 2-layer leanXMSS signatures (real AVX-512 WOTS+C randomizer grinding!)
     let t_gen = Instant::now();
     let pool: Vec<_> = (0..64u64)
         .into_par_iter()
         .map(|i| generate_valid_lean_xmss_sig(2026_1127 + i))
         .collect();
-    println!("Generated {} genuine 2-layer leanXMSS signatures in {:.1} ms", pool.len(), t_gen.elapsed().as_secs_f64() * 1e3);
+    println!(
+        "Generated {} genuine 2-layer leanXMSS signatures in {:.1} ms",
+        pool.len(),
+        t_gen.elapsed().as_secs_f64() * 1e3
+    );
 
-    // Precompute Additive NTT table up to domain `2^20` (sufficient for `mu = 24, k0 = 6, rate = 1/4 -> block_len = 2^20`!)
     let t_ntt = Instant::now();
     let ntt = AdditiveNtt::new(22);
-    println!("Initialized AdditiveNtt(22) in {:.1} ms\n", t_ntt.elapsed().as_secs_f64() * 1e3);
+    let pfa_2m = FrsL0Spec::for_mu(20).build_pfa(); // N = 2,471,055 (used for mu=20 and mu=21)
+    let pfa_42m = FrsL0Spec::for_mu(24).build_pfa(); // N = 42,007,935 (full Factor-641 for mu=24!)
+    println!(
+        "Initialized AdditiveNtt(22) + Factor-641 PFA plans (2.47M & 42.0M) in {:.1} ms\n",
+        t_ntt.elapsed().as_secs_f64() * 1e3
+    );
 
-    let cases: &[(usize, SecurityLevel)] = &[
+    // 1. Run M6 AVX-512 E256x4 with Binary-RS (Johnson) across 512, 1400, 11200 sigs (100b & 128b QROM)
+    for &(sigs_per_batch, sec) in &[
         (64, SecurityLevel::Qrom100),
         (64, SecurityLevel::Qrom128),
         (175, SecurityLevel::Qrom100),
         (175, SecurityLevel::Qrom128),
         (1400, SecurityLevel::Qrom100),
         (1400, SecurityLevel::Qrom128),
-    ];
+    ] {
+        run_case(sigs_per_batch, sec, L0CodeMode::BinaryRsJohnson, &ntt, None, &pool);
+    }
 
-    for &(sigs_per_batch, sec) in cases {
-        run_case(sigs_per_batch, sec, &ntt, &pool);
+    // 2. Run M6 AVX-512 E256x4 with Factor-641 Binary-FRS (Capacity) across 512, 1400, 11200 sigs (100b & 128b QROM)
+    for &(sigs_per_batch, sec) in &[
+        (64, SecurityLevel::Qrom100),
+        (64, SecurityLevel::Qrom128),
+        (175, SecurityLevel::Qrom100),
+        (175, SecurityLevel::Qrom128),
+        (1400, SecurityLevel::Qrom100),
+        (1400, SecurityLevel::Qrom128),
+    ] {
+        let pfa = if sigs_per_batch >= 1400 { &pfa_42m } else { &pfa_2m };
+        run_case(
+            sigs_per_batch,
+            sec,
+            L0CodeMode::Factor641BinaryFrsCapacity,
+            &ntt,
+            Some(pfa),
+            &pool,
+        );
     }
 }

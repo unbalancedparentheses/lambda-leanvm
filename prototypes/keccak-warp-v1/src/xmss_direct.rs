@@ -704,14 +704,7 @@ mod tests {
         assert!(verify_direct_xmss_batch(&bad_row_trace, &pks).is_err());
 
         // End-to-end integration: pack 8 direct XMSS batches into WARP M=8 accumulator!
-        let params = WarpParams {
-            m_instances: 8,
-            mu: 12,
-            k0: 6,
-            log_inv_rate: 2,
-            num_queries: 32,
-            query_grind_bits: 8,
-        };
+        let params = WarpParams::rs(8, 12, 6, 2, 32, 8);
         let ntt = AdditiveNtt::new(14);
         let inputs: Vec<_> = (0..8)
             .map(|j| {

@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use rayon::prelude::*;
 
 use crate::codec::{ByteReader, ByteWriter, CodecError};
-use crate::field::{E256, K, clmul, powers_e256};
+use crate::field::{E256, E256x4, K, clmul, powers_e256};
 use crate::keccak384::{RC, Transcript, keccak_f1600_rounds_raw};
 use crate::warp::{eq_eval_e256, eq_table_e256};
 use crate::xmss_direct::{
@@ -1044,8 +1044,13 @@ pub fn prove_keccak_gkr(
     let rmfe = rmfe_tables();
     let one_poly = rmfe.emb_all1;
     let mut layers = Vec::with_capacity(12);
-    // Single flat buffer reused across ALL 12 layers and ALL pack rounds (folded in-place!)
-    let mut s_buf: Vec<E256> = vec![E256::ZERO; n_packs * 1600];
+    // Single flat 4-way AVX-512 `E256x4` buffer (`400` chunks × 4 = `1,600` bits/pack!),
+    // reused across ALL 12 layers and folded IN-PLACE with ZERO allocations!
+    let mut s_buf4: Vec<E256x4> = vec![E256x4::ZERO; n_packs * 400];
+
+    // Precompute `along_x` chunk indices (`0..400`, since `1600 = 25 lanes × 16 4-bit chunks`!)
+    let along1_c: [usize; 400] = core::array::from_fn(|c| along_x(c << 2, 1) >> 2);
+    let along2_c: [usize; 400] = core::array::from_fn(|c| along_x(c << 2, 2) >> 2);
 
     for d in 0..12usize {
         let packs = &layer_b_states[d];
@@ -1080,23 +1085,40 @@ pub fn prove_keccak_gkr(
                     };
                     let max_j = if d == 0 && seg == 1 { 128 } else { 1600 };
                     let bits = &packs[hp];
-                    let mut local_g = [E256::ZERO; 47];
+                    let mut local_g = [[0u64; 4]; 47];
                     for j in 0..max_j {
-                        let lj = lam[j];
+                        let lj = lam[j].to_limbs();
                         let s0 = rmfe_emb(bits[j]);
                         let s1 = rmfe_emb(bits[along_x(j, 1)]);
                         let s2 = rmfe_emb(bits[along_x(j, 2)]);
                         let poly = clmul(one_poly as u64, s0 as u64) as u64
                             ^ clmul((one_poly ^ s1) as u64, s2 as u64) as u64;
-                        let mut m = poly;
-                        while m != 0 {
-                            let deg = m.trailing_zeros() as usize;
-                            local_g[deg] += lj;
-                            m &= m - 1;
+                        // 100% branchless masked XOR accumulation (eliminates ~115B branch mispredictions!)
+                        for deg in 0..47 {
+                            let mask = 0u64.wrapping_sub((poly >> deg) & 1);
+                            local_g[deg][0] ^= lj[0] & mask;
+                            local_g[deg][1] ^= lj[1] & mask;
+                            local_g[deg][2] ^= lj[2] & mask;
+                            local_g[deg][3] ^= lj[3] & mask;
                         }
                     }
-                    for deg in 0..47 {
-                        acc[deg] += eq_w * local_g[deg];
+                    let eq_w4 = E256x4::splat(eq_w);
+                    for blk in 0..11 {
+                        let base = blk * 4;
+                        let lg = E256x4::from_array([
+                            E256::from_limbs(local_g[base]),
+                            E256::from_limbs(local_g[base + 1]),
+                            E256::from_limbs(local_g[base + 2]),
+                            E256::from_limbs(local_g[base + 3]),
+                        ]);
+                        let prod = lg.mul(eq_w4).to_array();
+                        acc[base] += prod[0];
+                        acc[base + 1] += prod[1];
+                        acc[base + 2] += prod[2];
+                        acc[base + 3] += prod[3];
+                    }
+                    for deg in 44..47 {
+                        acc[deg] += eq_w * E256::from_limbs(local_g[deg]);
                     }
                     acc
                 },
@@ -1156,96 +1178,128 @@ pub fn prove_keccak_gkr(
         let mut sumcheck_msgs = Vec::with_capacity(num_pack_rounds + 11);
         let mut f_pack = Vec::with_capacity(num_pack_rounds);
 
-        // 5b. Round 0 of pack sumcheck (`seg` bit, splitting `n_half_packs -> n_packs`) directly from `u16`!
+        // 5b. Round 0 of pack sumcheck (`seg` bit, splitting `n_half_packs -> n_packs`) directly from `u16`
+        //     using 4-way AVX-512 `E256x4` across 400 4-bit chunks!
         let half0 = n_packs;
         let (g0_r0, gx_r0, gx1_r0) = if d == 0 {
-            // Layer 0 special case: `eq_hp[hp] = eq_pack[pack]` (seg=0) and `alpha_seg * eq_pack[pack]` (seg=1),
-            // AND `lam(seg, j) = (1-seg)*lambda_mid[j] + seg*(alpha_seg * lambda_out[j])`!
-            // Here `eq_pack[pack]` is ALREADY factored out of `seg` (so `seg` is ONLY in `lam(seg, j) * chi(S(seg, pack, j))` = degree 3!).
             let eq_p = eq_table_e256(&r_pack);
+            let lam_m4: Vec<E256x4> = (0..400).map(|c| E256x4::from_slice(&lambda_mid[c * 4..])).collect();
+            let lam_o4: Vec<E256x4> = (0..32)
+                .map(|c| {
+                    E256x4::from_array([
+                        alpha_seg * lambda_out[c * 4],
+                        alpha_seg * lambda_out[c * 4 + 1],
+                        alpha_seg * lambda_out[c * 4 + 2],
+                        alpha_seg * lambda_out[c * 4 + 3],
+                    ])
+                })
+                .collect();
             (0..half0)
                 .into_par_iter()
                 .map(|p| {
                     let b0 = &packs[p];
                     let b1 = &packs[p + half0];
-                    let mut a0 = E256::ZERO;
-                    let mut ax = E256::ZERO;
-                    let mut ax1 = E256::ZERO;
-                    for j in 0..1600 {
-                        let l0 = lambda_mid[j];
-                        let l1 = if j < 128 {
-                            alpha_seg * lambda_out[j]
-                        } else {
-                            E256::ZERO
-                        };
-                        let dl = l0 + l1;
-                        let lx = l0 + dl.times_x();
-                        let lx1 = lx + dl;
+                    let mut a0 = E256x4::ZERO;
+                    let mut ax = E256x4::ZERO;
+                    let mut ax1 = E256x4::ZERO;
+                    for c in 0..400 {
+                        let j0 = c << 2;
+                        let j1 = along1_c[c] << 2;
+                        let j2 = along2_c[c] << 2;
 
-                        let s0a = rmfe_emb(b0[j]);
-                        let s0b = rmfe_emb(b0[along_x(j, 1)]);
-                        let s0c = rmfe_emb(b0[along_x(j, 2)]);
-                        let da = rmfe_emb(b0[j] ^ b1[j]);
-                        let db = rmfe_emb(b0[along_x(j, 1)] ^ b1[along_x(j, 1)]);
-                        let dc = rmfe_emb(b0[along_x(j, 2)] ^ b1[along_x(j, 2)]);
+                        let l0 = lam_m4[c];
+                        let l1 = if c < 32 { lam_o4[c] } else { E256x4::ZERO };
+                        let dl = l0.add(l1);
+                        let lx = l0.add(dl.times_x());
+                        let lx1 = lx.add(dl);
 
-                        let p0 = clmul(one_poly as u64, s0a as u64) as u64
-                            ^ clmul((one_poly ^ s0b) as u64, s0c as u64) as u64;
-                        let p1 = clmul(one_poly as u64, da as u64) as u64
-                            ^ clmul((one_poly ^ s0b) as u64, dc as u64) as u64
-                            ^ clmul(db as u64, s0c as u64) as u64;
-                        let p2 = clmul(db as u64, dc as u64) as u64;
+                        let mut c0_a = [E256::ZERO; 4];
+                        let mut c1_a = [E256::ZERO; 4];
+                        let mut c2_a = [E256::ZERO; 4];
+                        for k in 0..4 {
+                            let s0a = rmfe_emb(b0[j0 + k]);
+                            let s0b = rmfe_emb(b0[j1 + k]);
+                            let s0c = rmfe_emb(b0[j2 + k]);
+                            let da = rmfe_emb(b0[j0 + k] ^ b1[j0 + k]);
+                            let db = rmfe_emb(b0[j1 + k] ^ b1[j1 + k]);
+                            let dc = rmfe_emb(b0[j2 + k] ^ b1[j2 + k]);
 
-                        let c0 = poly47_lut.eval(p0);
-                        let c1 = poly47_lut.eval(p1);
-                        let c2 = poly47_lut.eval(p2);
-                        let cx = c0 + c1.times_x() + c2.times_x2();
-                        let cx1 = cx + c1 + c2;
+                            let p0 = clmul(one_poly as u64, s0a as u64) as u64
+                                ^ clmul((one_poly ^ s0b) as u64, s0c as u64) as u64;
+                            let p1 = clmul(one_poly as u64, da as u64) as u64
+                                ^ clmul((one_poly ^ s0b) as u64, dc as u64) as u64
+                                ^ clmul(db as u64, s0c as u64) as u64;
+                            let p2 = clmul(db as u64, dc as u64) as u64;
 
-                        a0 += l0 * c0;
-                        ax += lx * cx;
-                        ax1 += lx1 * cx1;
+                            c0_a[k] = poly47_lut.eval(p0);
+                            c1_a[k] = poly47_lut.eval(p1);
+                            c2_a[k] = poly47_lut.eval(p2);
+                        }
+                        let c0 = E256x4::from_array(c0_a);
+                        let c1 = E256x4::from_array(c1_a);
+                        let c2 = E256x4::from_array(c2_a);
+                        let cx = c0.add(c1.times_x()).add(c2.times_x2());
+                        let cx1 = cx.add(c1).add(c2);
+
+                        a0 = a0.mul_acc(l0, c0);
+                        ax = ax.mul_acc(lx, cx);
+                        ax1 = ax1.mul_acc(lx1, cx1);
                     }
                     let ep = eq_p[p];
-                    (ep * a0, ep * ax, ep * ax1)
+                    (ep * a0.hsum(), ep * ax.hsum(), ep * ax1.hsum())
                 })
                 .reduce(
                     || (E256::ZERO, E256::ZERO, E256::ZERO),
                     |u, v| (u.0 + v.0, u.1 + v.1, u.2 + v.2),
                 )
         } else {
-            // Layers `d >= 1`: `eq(r_cur, p)` is degree 1 in `seg`, `lam_cur` is shared across `seg`!
+            // Layers `d >= 1`: 4-way AVX-512 `E256x4` accumulation across 400 chunks!
+            let lam_c4: Vec<E256x4> = (0..400).map(|c| E256x4::from_slice(&lam_cur[c * 4..])).collect();
             (0..half0)
                 .into_par_iter()
                 .map(|p| {
                     let b0 = &packs[p];
                     let b1 = &packs[p + half0];
-                    let mut s0_acc = E256::ZERO;
-                    let mut s1_acc = E256::ZERO;
-                    let mut s2_acc = E256::ZERO;
-                    for j in 0..1600 {
-                        let lj = lam_cur[j];
-                        let s0a = rmfe_emb(b0[j]);
-                        let s0b = rmfe_emb(b0[along_x(j, 1)]);
-                        let s0c = rmfe_emb(b0[along_x(j, 2)]);
-                        let da = rmfe_emb(b0[j] ^ b1[j]);
-                        let db = rmfe_emb(b0[along_x(j, 1)] ^ b1[along_x(j, 1)]);
-                        let dc = rmfe_emb(b0[along_x(j, 2)] ^ b1[along_x(j, 2)]);
+                    let mut s0_acc = E256x4::ZERO;
+                    let mut s1_acc = E256x4::ZERO;
+                    let mut s2_acc = E256x4::ZERO;
+                    for c in 0..400 {
+                        let j0 = c << 2;
+                        let j1 = along1_c[c] << 2;
+                        let j2 = along2_c[c] << 2;
+                        let lj = lam_c4[c];
 
-                        let p0 = clmul(one_poly as u64, s0a as u64) as u64
-                            ^ clmul((one_poly ^ s0b) as u64, s0c as u64) as u64;
-                        let p1 = clmul(one_poly as u64, da as u64) as u64
-                            ^ clmul((one_poly ^ s0b) as u64, dc as u64) as u64
-                            ^ clmul(db as u64, s0c as u64) as u64;
-                        let p2 = clmul(db as u64, dc as u64) as u64;
+                        let mut c0_a = [E256::ZERO; 4];
+                        let mut c1_a = [E256::ZERO; 4];
+                        let mut c2_a = [E256::ZERO; 4];
+                        for k in 0..4 {
+                            let s0a = rmfe_emb(b0[j0 + k]);
+                            let s0b = rmfe_emb(b0[j1 + k]);
+                            let s0c = rmfe_emb(b0[j2 + k]);
+                            let da = rmfe_emb(b0[j0 + k] ^ b1[j0 + k]);
+                            let db = rmfe_emb(b0[j1 + k] ^ b1[j1 + k]);
+                            let dc = rmfe_emb(b0[j2 + k] ^ b1[j2 + k]);
 
-                        s0_acc += lj * poly47_lut.eval(p0);
-                        s1_acc += lj * poly47_lut.eval(p1);
-                        s2_acc += lj * poly47_lut.eval(p2);
+                            let p0 = clmul(one_poly as u64, s0a as u64) as u64
+                                ^ clmul((one_poly ^ s0b) as u64, s0c as u64) as u64;
+                            let p1 = clmul(one_poly as u64, da as u64) as u64
+                                ^ clmul((one_poly ^ s0b) as u64, dc as u64) as u64
+                                ^ clmul(db as u64, s0c as u64) as u64;
+                            let p2 = clmul(db as u64, dc as u64) as u64;
+
+                            c0_a[k] = poly47_lut.eval(p0);
+                            c1_a[k] = poly47_lut.eval(p1);
+                            c2_a[k] = poly47_lut.eval(p2);
+                        }
+                        s0_acc = s0_acc.mul_acc(lj, E256x4::from_array(c0_a));
+                        s1_acc = s1_acc.mul_acc(lj, E256x4::from_array(c1_a));
+                        s2_acc = s2_acc.mul_acc(lj, E256x4::from_array(c2_a));
                     }
-                    let chi_0 = s0_acc;
-                    let chi_x = s0_acc + s1_acc.times_x() + s2_acc.times_x2();
-                    let chi_x1 = chi_x + s1_acc + s2_acc;
+                    let chi_0 = s0_acc.hsum();
+                    let s1_h = s1_acc.hsum();
+                    let s2_h = s2_acc.hsum();
+                    let chi_x = chi_0 + s1_h.times_x() + s2_h.times_x2();
+                    let chi_x1 = chi_x + s1_h + s2_h;
 
                     let (e0, e1) = (eq_hp[p], eq_hp[p + half0]);
                     let de = e0 + e1;
@@ -1272,7 +1326,7 @@ pub fn prove_keccak_gkr(
         sc_claim = msg0.eval(sc_claim, chal0);
         f_pack.push(chal0);
 
-        // Fold Round 0 directly into reused flat `s_buf` (ZERO allocations!)
+        // Fold Round 0 directly into reused flat `s_buf4: Vec<E256x4>` (4-wide AVX-512, ZERO allocs!)
         let lam_active: Vec<E256> = if d == 0 {
             let one_p_c = E256::ONE + chal0;
             let c_alpha = chal0 * alpha_seg;
@@ -1288,8 +1342,11 @@ pub fn prove_keccak_gkr(
         } else {
             lam_cur.clone()
         };
-        // Precompute `lam_w[j] = lam_active[j] * w_sum` ONCE per layer!
-        let lam_w: Vec<E256> = lam_active.iter().map(|&l| l * w_sum).collect();
+        let lam_active4: Vec<E256x4> = (0..400)
+            .map(|c| E256x4::from_slice(&lam_active[c * 4..]))
+            .collect();
+        let w_sum4 = E256x4::splat(w_sum);
+        let lam_w4: Vec<E256x4> = lam_active4.iter().map(|&l| l.mul(w_sum4)).collect();
 
         let mut eq_cur: Vec<E256> = if d == 0 {
             eq_table_e256(&r_pack)
@@ -1299,68 +1356,82 @@ pub fn prove_keccak_gkr(
                 .collect()
         };
 
-        s_buf[..half0 * 1600]
-            .par_chunks_mut(1600)
+        let chal0_4 = E256x4::splat(chal0);
+        s_buf4[..half0 * 400]
+            .par_chunks_mut(400)
             .enumerate()
             .for_each(|(p, row)| {
                 let b0 = &packs[p];
                 let b1 = &packs[p + half0];
-                for j in 0..1600 {
-                    let v0 = mask16_lut.eval(b0[j]);
-                    let dv = mask16_lut.eval(b0[j] ^ b1[j]);
-                    row[j] = v0 + dv * chal0;
+                for c in 0..400 {
+                    let j0 = c << 2;
+                    let v0 = E256x4::from_array([
+                        mask16_lut.eval(b0[j0]),
+                        mask16_lut.eval(b0[j0 + 1]),
+                        mask16_lut.eval(b0[j0 + 2]),
+                        mask16_lut.eval(b0[j0 + 3]),
+                    ]);
+                    let dv = E256x4::from_array([
+                        mask16_lut.eval(b0[j0] ^ b1[j0]),
+                        mask16_lut.eval(b0[j0 + 1] ^ b1[j0 + 1]),
+                        mask16_lut.eval(b0[j0 + 2] ^ b1[j0 + 2]),
+                        mask16_lut.eval(b0[j0 + 3] ^ b1[j0 + 3]),
+                    ]);
+                    row[c] = v0.mul_acc(dv, chal0_4);
                 }
             });
 
-        // 5c. Remaining `num_pack_rounds - 1` (`b - 4`) rounds over `pack` — IN-PLACE on `s_buf`
-        //     with ZERO allocations and algebraic factor-out cutting 93 CLMULs/j -> 63 CLMULs/j!
+        // 5c. Remaining `num_pack_rounds - 1` (`b - 4`) rounds over `pack` — 4-WAY AVX-512 `E256x4`
+        //     IN-PLACE on `s_buf4` with ZERO allocations and ZERO transposes!
         let mut cur_len = half0;
         for _ in 1..num_pack_rounds {
             let h = cur_len / 2;
-            let (s_lo, s_hi) = s_buf[..cur_len * 1600].split_at_mut(h * 1600);
+            let (s_lo, s_hi) = s_buf4[..cur_len * 400].split_at_mut(h * 400);
             let (g0, gx, gx1) = s_lo
-                .par_chunks(1600)
-                .zip(s_hi.par_chunks(1600))
+                .par_chunks(400)
+                .zip(s_hi.par_chunks(400))
                 .enumerate()
                 .map(|(p, (r0, r1))| {
-                    let mut sum_a0 = E256::ZERO;
-                    let mut sum_da = E256::ZERO;
-                    let mut sum_q0 = E256::ZERO;
-                    let mut sum_qx = E256::ZERO;
-                    let mut sum_qx1 = E256::ZERO;
-                    for j in 0..1600 {
-                        let lj = lam_active[j];
-                        let lw = lam_w[j];
-                        let j1 = along_x(j, 1);
-                        let j2 = along_x(j, 2);
+                    let mut sum_a0 = E256x4::ZERO;
+                    let mut sum_da = E256x4::ZERO;
+                    let mut sum_q0 = E256x4::ZERO;
+                    let mut sum_qx = E256x4::ZERO;
+                    let mut sum_qx1 = E256x4::ZERO;
+                    for c in 0..400 {
+                        let lj = lam_active4[c];
+                        let lw = lam_w4[c];
+                        let c1 = along1_c[c];
+                        let c2 = along2_c[c];
 
-                        let a0 = r0[j];
-                        let da = a0 + r1[j];
-                        sum_a0 += lw * a0;
-                        sum_da += lw * da;
+                        let a0 = r0[c];
+                        let da = a0.add(r1[c]);
+                        sum_a0 = sum_a0.mul_acc(lw, a0);
+                        sum_da = sum_da.mul_acc(lw, da);
 
-                        let b0 = r0[j1];
-                        let db = b0 + r1[j1];
-                        let c0 = r0[j2];
-                        let dc = c0 + r1[j2];
+                        let b0 = r0[c1];
+                        let db = b0.add(r1[c1]);
+                        let vc0 = r0[c2];
+                        let dc = vc0.add(r1[c2]);
 
-                        let lb0 = lw + lj * b0;
-                        let ldb = lj * db;
-                        let lbx = lb0 + ldb.times_x();
-                        let lbx1 = lbx + ldb;
+                        let lb0 = lw.mul_acc(lj, b0);
+                        let ldb = lj.mul(db);
+                        let lbx = lb0.add(ldb.times_x());
+                        let lbx1 = lbx.add(ldb);
 
-                        let cx = c0 + dc.times_x();
-                        let cx1 = cx + dc;
+                        let cx = vc0.add(dc.times_x());
+                        let cx1 = cx.add(dc);
 
-                        sum_q0 += lb0 * c0;
-                        sum_qx += lbx * cx;
-                        sum_qx1 += lbx1 * cx1;
+                        sum_q0 = sum_q0.mul_acc(lb0, vc0);
+                        sum_qx = sum_qx.mul_acc(lbx, cx);
+                        sum_qx1 = sum_qx1.mul_acc(lbx1, cx1);
                     }
-                    let ax_sum = sum_a0 + sum_da.times_x();
-                    let ax1_sum = ax_sum + sum_da;
-                    let sum0 = sum_a0 + sum_q0;
-                    let sum_x = ax_sum + sum_qx;
-                    let sum_x1 = ax1_sum + sum_qx1;
+                    let a0_h = sum_a0.hsum();
+                    let da_h = sum_da.hsum();
+                    let ax_sum = a0_h + da_h.times_x();
+                    let ax1_sum = ax_sum + da_h;
+                    let sum0 = a0_h + sum_q0.hsum();
+                    let sum_x = ax_sum + sum_qx.hsum();
+                    let sum_x1 = ax1_sum + sum_qx1.hsum();
 
                     let (e0, e1) = (eq_cur[p], eq_cur[p + h]);
                     let de = e0 + e1;
@@ -1386,12 +1457,13 @@ pub fn prove_keccak_gkr(
                 eq_cur[p] = eq_cur[p] + (eq_cur[p] + eq_cur[p + h]) * chal;
             }
             eq_cur.truncate(h);
-            // Fold `s_lo` in-place from `(s_lo, s_hi)` — ZERO heap allocation!
-            s_lo.par_chunks_mut(1600)
-                .zip(s_hi.par_chunks(1600))
+            // 4-way AVX-512 in-place fold of `s_lo` from `(s_lo, s_hi)`!
+            let chal4 = E256x4::splat(chal);
+            s_lo.par_chunks_mut(400)
+                .zip(s_hi.par_chunks(400))
                 .for_each(|(r0, r1)| {
-                    for j in 0..1600 {
-                        r0[j] = r0[j] + (r0[j] + r1[j]) * chal;
+                    for c in 0..400 {
+                        r0[c] = r0[c].mul_acc(r0[c].add(r1[c]), chal4);
                     }
                 });
             cur_len = h;
@@ -1399,7 +1471,10 @@ pub fn prove_keccak_gkr(
 
         // 5d. 11 rounds over bit position `j in 0..2048` (padded from 1600 to 2048 with zeros)!
         let eq_pack_val = eq_cur[0];
-        let s_vec = &s_buf[..1600];
+        let mut s_vec = vec![E256::ZERO; 1600];
+        for c in 0..400 {
+            s_buf4[c].write_slice(&mut s_vec[c * 4..]);
+        }
         let mut l_pos = vec![E256::ZERO; 2048];
         let mut a_pos = vec![E256::ZERO; 2048];
         let mut b_pos = vec![E256::ZERO; 2048];

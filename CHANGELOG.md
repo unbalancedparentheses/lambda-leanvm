@@ -7,17 +7,19 @@ Chronological log of all verified research, engineering, hardware, and formal ve
 ## [In Progress] — 2026-11-27
 
 ### Active Parallel Sprints
-- **Track 2 M6 (Running):** 4-way AVX-512 `VPCLMULQDQ` `E256x4` in Depth-12 Keccak GKR + wiring **Factor-641 Binary Folded-RS** into L0 + exporting Rust↔Lean WARP cross-check vector.
 - **Track 1 M6 (Running):** Porting remaining PCS WHIR opening / folding to `wgpu` on RX 9060 XT + kernel tuning to beat 9950X (`920.8 ms`) end-to-end while staying 100% byte-identical + upstream PR guide.
 - **Track 2 GPU (Running):** Standalone portable **`wgpu` GPU accelerator** for `Keccak-WARP-v1` ([`prototypes/keccak-warp-gpu/`](prototypes/keccak-warp-gpu/)) over `E256` + Keccak-384 + `WARP-8` + Depth-12 Keccak GKR.
-
-### Queued Next (PQ-Safe Phase 2 — 128-bit QROM Preserved)
-- **Merkle-Only "WARP-then-Wrap"** (`prototypes/keccak-warp-v1/src/merkle_wrap.rs`): `N_LOG=16` terminal Keccak-384 / `E256` Keccak-GKR wrap backed by Lean 4 `warp_then_wrap_shared_ro_qrom` (+1 L0 query margin).
-- **Small-Value / Bit-Sliced Early GKR Rounds** (`keccak-warp-v1` + `keccak-warp-gpu`): 100% bit-exact algebraic optimization for early 1-bit/`K` sumcheck rounds.
+- **Track 2 M7 (Phase 2 — Running):** **Merkle-Only "WARP-then-Wrap"** (`src/merkle_wrap.rs`, backed by Lean 4 `+1`-query union bound) + **Bit-Sliced / `M4RI` Early GKR** (`5a` bottleneck).
 
 ---
 
 ## [Committed & Verified] — 2026-11-27
+
+### Track 2 M6: AVX-512 `VPCLMULQDQ` `E256x4` + End-to-End Factor-641 Binary FRS at L0
+- Updated [`prototypes/keccak-warp-v1/`](prototypes/keccak-warp-v1/) + exported [`test_vectors/warp_step_crosscheck.json`](prototypes/keccak-warp-v1/test_vectors/warp_step_crosscheck.json) + [`notes/track2-milestone6-avx512-e256-and-frs.md`](notes/track2-milestone6-avx512-e256-and-frs.md).
+- **21/21 unit tests PASS** (`0` warnings), including full E2E + 7 negative tamper tests for both `BinaryRsJohnson` and `Factor641BinaryFrsCapacity` at 100b & 128b QROM.
+- **4-way AVX-512 `VPCLMULQDQ` `E256x4`:** **`6.26–6.76×` raw mul speedup** (`15.91 → 2.54 ns/mul`, 100% bit-exact vs scalar), cutting `5c` pack sumcheck ~4× and exposing `5a` (`G_d(X)` degree-46 bit-scatter) as the next GKR bottleneck.
+- **End-to-End Factor-641 Binary FRS at L0 (`s = 15`, full `N = 42,007,935`):** **`2.50×` WARP proof compression** (`1,979 → 792 KiB` at 100b; `2,547 → 1,029 KiB` at 128b QROM), shrinking total `11,200`-sig proofs from **`3.06 / 3.84 MiB` → `1.79 / 2.18 MiB`** and standalone verification to **`45.9 / 48.9 ms`** (`-31%` verifier Keccak perms).
 
 ### Track 4 M4 & M5 + Publications & `lambda-hdl` Migration Prep
 - **Track 4 M4** ([`formal/warp-lean/`](formal/warp-lean/), [`notes/track4-milestone4-char2-frs-and-crosscheck.md`](notes/track4-milestone4-char2-frs-and-crosscheck.md)):

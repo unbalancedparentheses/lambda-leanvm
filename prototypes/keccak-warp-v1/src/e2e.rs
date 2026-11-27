@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use rayon::prelude::*;
 
 use crate::codec::{ByteReader, ByteWriter, CodecError};
+use crate::frs::{BinaryFrsPfa, FrsL0Spec};
 use crate::keccak384::{Digest384, Transcript, keccak_count, reset_keccak_count};
 use crate::keccak_gkr::{
     BatchCircuitProof, BatchWeightSpec, SLOTS_LOG, build_batch_witness_k, prove_batch_circuit,
@@ -19,17 +20,17 @@ use crate::keccak_gkr::{
 };
 use crate::ntt::AdditiveNtt;
 use crate::warp::{
-    WarpParams, WarpProof, commit_witness_only, warp_accumulate_prove_weighted,
+    WarpParams, WarpProof, commit_witness_frs, commit_witness_only, warp_accumulate_prove_weighted,
     warp_accumulate_verify_weighted,
 };
 use crate::whir_decider::{
-    SecurityLevel, WhirConfig, WhirProof, prove_whir_decider, verify_whir_decider,
+    L0CodeMode, SecurityLevel, WhirConfig, WhirProof, prove_whir_decider, verify_whir_decider,
 };
 use crate::xmss_direct::{
     DirectXmssPublicKey, DirectXmssSignature, VERIFY_PERMS_PER_SIG, build_direct_xmss_batch,
 };
 
-pub const PROOF_MAGIC: [u8; 8] = *b"KWARP01\0";
+pub const PROOF_MAGIC: [u8; 8] = *b"KWARP02\0";
 pub const WARP_M: usize = 8;
 pub const WARP_K0: usize = 6;
 pub const WARP_LOG_INV_RATE: usize = 2; // Rate 1/4
@@ -50,10 +51,11 @@ impl From<CodecError> for VerifyError {
 }
 
 /// Public statement proved & verified: `M = 8` batches of `sigs_per_batch` `leanXMSS` signatures
-/// (`8 * sigs_per_batch` total signatures) under the chosen QROM security level.
+/// (`8 * sigs_per_batch` total signatures) under the chosen QROM security level & L0 code mode.
 #[derive(Clone, Debug)]
 pub struct XmssWarpPublicInputs {
     pub security: SecurityLevel,
+    pub l0_mode: L0CodeMode,
     pub m_batches: usize,
     pub sigs_per_batch: usize,
     /// `pks[batch][sig]` (`m_batches` × `sigs_per_batch`).
@@ -80,6 +82,7 @@ impl XmssWarpPublicInputs {
     /// Deterministically hash all public inputs into the Fiat-Shamir Keccak-384 transcript!
     pub fn absorb_into(&self, tr: &mut Transcript) {
         tr.absorb_u64(self.security.to_u8() as u64);
+        tr.absorb_u64(self.l0_mode.to_u8() as u64);
         tr.absorb_u64(self.m_batches as u64);
         tr.absorb_u64(self.sigs_per_batch as u64);
         tr.absorb_u64(self.perm_log_b() as u64);
@@ -101,6 +104,7 @@ impl XmssWarpPublicInputs {
 #[derive(Clone, Debug)]
 pub struct XmssWarpProof {
     pub security: SecurityLevel,
+    pub l0_mode: L0CodeMode,
     pub m_batches: usize,
     pub sigs_per_batch: usize,
     pub b: usize,
@@ -110,14 +114,47 @@ pub struct XmssWarpProof {
     pub whir_proof: WhirProof,
 }
 
+fn derive_warp_and_whir(
+    m_batches: usize,
+    mu: usize,
+    security: SecurityLevel,
+    l0_mode: L0CodeMode,
+    override_grind: Option<u32>,
+) -> (WarpParams, WhirConfig) {
+    let mut whir_cfg = WhirConfig::derive_with_mode(mu, security, l0_mode);
+    let mut warp_params = match l0_mode {
+        L0CodeMode::BinaryRsJohnson => {
+            let (q, g) = security.warp_l0_params();
+            WarpParams::rs(m_batches, mu, WARP_K0, WARP_LOG_INV_RATE, q, g)
+        }
+        L0CodeMode::Factor641BinaryFrsCapacity => {
+            let frs = whir_cfg.l0_frs.as_ref().expect("FRS spec present");
+            let q = frs.capacity_queries(security.rbr_bits(), whir_cfg.query_grind_bits);
+            WarpParams::frs(m_batches, frs, q, whir_cfg.query_grind_bits)
+        }
+    };
+    if let Some(g) = override_grind {
+        warp_params.query_grind_bits = g;
+        whir_cfg.query_grind_bits = g;
+        if whir_cfg.fold_grind_bits > 0 {
+            whir_cfg.fold_grind_bits = g.min(whir_cfg.fold_grind_bits);
+        }
+        if whir_cfg.batch_grind_bits > 0 {
+            whir_cfg.batch_grind_bits = g.min(whir_cfg.batch_grind_bits);
+        }
+    }
+    (warp_params, whir_cfg)
+}
+
 impl XmssWarpProof {
     /// Exact serialized binary representation (`to_bytes().len()` is the real proof size in bytes!).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mu = self.b + SLOTS_LOG;
-        let whir_cfg = WhirConfig::derive(mu, WARP_K0, WARP_LOG_INV_RATE, self.security);
+        let whir_cfg = WhirConfig::derive_with_mode(mu, self.security, self.l0_mode);
         let mut w = ByteWriter::new();
         w.write_bytes(&PROOF_MAGIC);
         w.write_u8(self.security.to_u8());
+        w.write_u8(self.l0_mode.to_u8());
         w.write_u32(self.m_batches as u32);
         w.write_u32(self.sigs_per_batch as u32);
         w.write_u32(self.b as u32);
@@ -135,9 +172,9 @@ impl XmssWarpProof {
     /// Exact component byte breakdown (sums to `to_bytes().len()`!).
     pub fn component_bytes(&self) -> ProofSizeBreakdown {
         let mu = self.b + SLOTS_LOG;
-        let whir_cfg = WhirConfig::derive(mu, WARP_K0, WARP_LOG_INV_RATE, self.security);
+        let whir_cfg = WhirConfig::derive_with_mode(mu, self.security, self.l0_mode);
 
-        let header = 8 + 1 + 12 + self.batch_roots.len() * 48;
+        let header = 8 + 2 + 12 + self.batch_roots.len() * 48;
 
         let mut bw_circ = ByteWriter::new();
         for bc in &self.batch_circuits {
@@ -168,6 +205,7 @@ impl XmssWarpProof {
             return Err(CodecError::InvalidMagic);
         }
         let security = SecurityLevel::from_u8(r.read_u8()?)?;
+        let l0_mode = L0CodeMode::from_u8(r.read_u8()?)?;
         let m_batches = r.read_u32()? as usize;
         let sigs_per_batch = r.read_u32()? as usize;
         let b = r.read_u32()? as usize;
@@ -175,16 +213,7 @@ impl XmssWarpProof {
             return Err(CodecError::InvalidLength);
         }
         let mu = b + SLOTS_LOG;
-        let (warp_queries, warp_grind) = security.warp_l0_params();
-        let warp_params = WarpParams {
-            m_instances: m_batches,
-            mu,
-            k0: WARP_K0,
-            log_inv_rate: WARP_LOG_INV_RATE,
-            num_queries: warp_queries,
-            query_grind_bits: warp_grind,
-        };
-        let whir_cfg = WhirConfig::derive(mu, WARP_K0, WARP_LOG_INV_RATE, security);
+        let (warp_params, whir_cfg) = derive_warp_and_whir(m_batches, mu, security, l0_mode, None);
 
         let mut batch_roots = Vec::with_capacity(m_batches);
         for _ in 0..m_batches {
@@ -200,6 +229,7 @@ impl XmssWarpProof {
 
         Ok(Self {
             security,
+            l0_mode,
             m_batches,
             sigs_per_batch,
             b,
@@ -232,11 +262,13 @@ pub struct ProverTimings {
     pub total_keccak_perms: u64,
 }
 
-/// Optional grinding override for fast unit tests (production uses `None`, enforcing exact 100b/128b QROM PoW!).
+/// Optional grinding override & optional prebuilt `BinaryFrsPfa` for fast benchmarks/tests.
+/// Production uses `override_grind = None`, enforcing exact 100b/128b QROM PoW!
 pub fn prove_xmss_warp_with_opt(
     pub_in: &XmssWarpPublicInputs,
     sigs: &[Vec<DirectXmssSignature>],
     ntt: &AdditiveNtt,
+    pfa_opt: Option<&BinaryFrsPfa>,
     override_grind: Option<u32>,
 ) -> Result<(XmssWarpProof, Vec<u8>, ProverTimings), &'static str> {
     if pub_in.pks.len() != pub_in.m_batches
@@ -250,28 +282,13 @@ pub fn prove_xmss_warp_with_opt(
     let t_total = Instant::now();
     let b = pub_in.perm_log_b();
     let mu = b + SLOTS_LOG;
-    let (warp_queries, mut warp_grind) = pub_in.security.warp_l0_params();
-    if let Some(g) = override_grind {
-        warp_grind = g;
-    }
-    let warp_params = WarpParams {
-        m_instances: pub_in.m_batches,
+    let (warp_params, whir_cfg) = derive_warp_and_whir(
+        pub_in.m_batches,
         mu,
-        k0: WARP_K0,
-        log_inv_rate: WARP_LOG_INV_RATE,
-        num_queries: warp_queries,
-        query_grind_bits: warp_grind,
-    };
-    let mut whir_cfg = WhirConfig::derive(mu, WARP_K0, WARP_LOG_INV_RATE, pub_in.security);
-    if let Some(g) = override_grind {
-        whir_cfg.query_grind_bits = g;
-        if whir_cfg.fold_grind_bits > 0 {
-            whir_cfg.fold_grind_bits = g.min(whir_cfg.fold_grind_bits);
-        }
-        if whir_cfg.batch_grind_bits > 0 {
-            whir_cfg.batch_grind_bits = g.min(whir_cfg.batch_grind_bits);
-        }
-    }
+        pub_in.security,
+        pub_in.l0_mode,
+        override_grind,
+    );
 
     // 1. Direct `leanXMSS` Batch Witness Generation (ZERO VM cycles!)
     let t0 = Instant::now();
@@ -284,12 +301,28 @@ pub fn prove_xmss_warp_with_opt(
     }
     let witness_build = t0.elapsed();
 
-    // 2. Commit all `M` batch polynomials `Q_m` via Additive NTT + AVX-512 Keccak-384 Merkle Trees
+    // 2. Commit all `M` batch polynomials `Q_m` via either Additive NTT (Binary-RS) OR Factor-641 Binary FRS!
     let t1 = Instant::now();
-    let committed: Vec<_> = witnesses_k
-        .into_iter()
-        .map(|wk| commit_witness_only(&warp_params, ntt, wk))
-        .collect();
+    let owned_pfa: Option<BinaryFrsPfa> = if pub_in.l0_mode == L0CodeMode::Factor641BinaryFrsCapacity
+        && pfa_opt.is_none()
+    {
+        Some(FrsL0Spec::for_mu(mu).build_pfa())
+    } else {
+        None
+    };
+    let committed: Vec<_> = match pub_in.l0_mode {
+        L0CodeMode::BinaryRsJohnson => witnesses_k
+            .into_iter()
+            .map(|wk| commit_witness_only(&warp_params, ntt, wk))
+            .collect(),
+        L0CodeMode::Factor641BinaryFrsCapacity => {
+            let pfa = pfa_opt.or(owned_pfa.as_ref()).unwrap();
+            witnesses_k
+                .into_iter()
+                .map(|wk| commit_witness_frs(&warp_params, pfa, wk))
+                .collect()
+        }
+    };
     let batch_roots: Vec<Digest384> = committed.iter().map(|c| c.claim.root).collect();
     let leaf_commit = t1.elapsed();
 
@@ -340,6 +373,7 @@ pub fn prove_xmss_warp_with_opt(
 
     let proof = XmssWarpProof {
         security: pub_in.security,
+        l0_mode: pub_in.l0_mode,
         m_batches: pub_in.m_batches,
         sigs_per_batch: pub_in.sigs_per_batch,
         b,
@@ -377,7 +411,17 @@ pub fn prove_xmss_warp(
     sigs: &[Vec<DirectXmssSignature>],
     ntt: &AdditiveNtt,
 ) -> Result<(XmssWarpProof, Vec<u8>, ProverTimings), &'static str> {
-    prove_xmss_warp_with_opt(pub_in, sigs, ntt, None)
+    prove_xmss_warp_with_opt(pub_in, sigs, ntt, None, None)
+}
+
+/// Production end-to-end prover accepting a prebuilt `BinaryFrsPfa` plan (avoids rebuilding PFA across runs).
+pub fn prove_xmss_warp_with_pfa(
+    pub_in: &XmssWarpPublicInputs,
+    sigs: &[Vec<DirectXmssSignature>],
+    ntt: &AdditiveNtt,
+    pfa: Option<&BinaryFrsPfa>,
+) -> Result<(XmssWarpProof, Vec<u8>, ProverTimings), &'static str> {
+    prove_xmss_warp_with_opt(pub_in, sigs, ntt, pfa, None)
 }
 
 /// Standalone end-to-end verifier checking EVERY serialized byte, EVERY Fiat-Shamir challenge,
@@ -390,6 +434,7 @@ pub fn verify_xmss_warp_with_opt(
 ) -> Result<(), VerifyError> {
     let proof = XmssWarpProof::from_bytes(proof_bytes)?;
     if proof.security != pub_in.security
+        || proof.l0_mode != pub_in.l0_mode
         || proof.m_batches != pub_in.m_batches
         || proof.sigs_per_batch != pub_in.sigs_per_batch
         || proof.b != pub_in.perm_log_b()
@@ -404,28 +449,13 @@ pub fn verify_xmss_warp_with_opt(
 
     let b = proof.b;
     let mu = b + SLOTS_LOG;
-    let (warp_queries, mut warp_grind) = pub_in.security.warp_l0_params();
-    if let Some(g) = override_grind {
-        warp_grind = g;
-    }
-    let warp_params = WarpParams {
-        m_instances: pub_in.m_batches,
+    let (warp_params, whir_cfg) = derive_warp_and_whir(
+        pub_in.m_batches,
         mu,
-        k0: WARP_K0,
-        log_inv_rate: WARP_LOG_INV_RATE,
-        num_queries: warp_queries,
-        query_grind_bits: warp_grind,
-    };
-    let mut whir_cfg = WhirConfig::derive(mu, WARP_K0, WARP_LOG_INV_RATE, pub_in.security);
-    if let Some(g) = override_grind {
-        whir_cfg.query_grind_bits = g;
-        if whir_cfg.fold_grind_bits > 0 {
-            whir_cfg.fold_grind_bits = g.min(whir_cfg.fold_grind_bits);
-        }
-        if whir_cfg.batch_grind_bits > 0 {
-            whir_cfg.batch_grind_bits = g.min(whir_cfg.batch_grind_bits);
-        }
-    }
+        pub_in.security,
+        pub_in.l0_mode,
+        override_grind,
+    );
 
     // 1. Reconstruct unified Fiat-Shamir Keccak-384 transcript
     let mut tr = Transcript::new(b"keccak-warp-v1/e2e-xmss/v1");
@@ -486,6 +516,7 @@ mod tests {
         m_batches: usize,
         sigs_per_batch: usize,
         security: SecurityLevel,
+        l0_mode: L0CodeMode,
     ) -> (XmssWarpPublicInputs, Vec<Vec<DirectXmssSignature>>) {
         let total = m_batches * sigs_per_batch;
         let all: Vec<_> = (0..total as u64)
@@ -511,6 +542,7 @@ mod tests {
         }
         let pub_in = XmssWarpPublicInputs {
             security,
+            l0_mode,
             m_batches,
             sigs_per_batch,
             pks,
@@ -521,86 +553,95 @@ mod tests {
 
     #[test]
     fn e2e_xmss_warp_completeness_and_all_soundness_tamper_tests() {
-        // Real 8 batches × 2 valid 2-layer leanXMSS signatures = 16 signatures (`b = 9`, `mu = 15`)
-        let (pub_in, sigs) = make_e2e_fixture(WARP_M, 2, SecurityLevel::Qrom100);
-        let ntt = AdditiveNtt::new(16);
+        // Test BOTH L0 modes: Binary-RS (Johnson) AND Factor-641 Binary-FRS (Capacity)!
+        let ntt = AdditiveNtt::new(18);
+        for l0_mode in [
+            L0CodeMode::BinaryRsJohnson,
+            L0CodeMode::Factor641BinaryFrsCapacity,
+        ] {
+            let (pub_in, sigs) = make_e2e_fixture(WARP_M, 2, SecurityLevel::Qrom100, l0_mode);
 
-        let (proof, proof_bytes, timings) =
-            prove_xmss_warp_with_opt(&pub_in, &sigs, &ntt, Some(6)).expect("e2e prove");
-        assert_eq!(proof_bytes.len(), proof.component_bytes().total);
-        assert!(timings.total.as_secs_f64() > 0.0);
+            let (proof, proof_bytes, timings) =
+                prove_xmss_warp_with_opt(&pub_in, &sigs, &ntt, None, Some(6)).expect("e2e prove");
+            assert_eq!(proof_bytes.len(), proof.component_bytes().total);
+            assert!(timings.total.as_secs_f64() > 0.0);
 
-        // 0. Honest proof MUST verify!
-        assert_eq!(
-            verify_xmss_warp_with_opt(&pub_in, &proof_bytes, Some(6)),
-            Ok(())
-        );
+            // 0. Honest proof MUST verify!
+            assert_eq!(
+                verify_xmss_warp_with_opt(&pub_in, &proof_bytes, Some(6)),
+                Ok(()),
+                "honest proof failed for {l0_mode:?}"
+            );
 
-        // 1. Tamper Winternitz chain output (corrupt a top-layer chain value & re-prove against honest pk!)
-        let mut bad_sigs = sigs.clone();
-        bad_sigs[3][1].top.chain_vals[0][0] ^= 1;
-        let (_, bad_sig_bytes, _) =
-            prove_xmss_warp_with_opt(&pub_in, &bad_sigs, &ntt, Some(6)).expect("tampered witness proves");
-        assert!(
-            verify_xmss_warp_with_opt(&pub_in, &bad_sig_bytes, Some(6)).is_err(),
-            "corrupted Winternitz chain output MUST fail verification!"
-        );
+            // 1. Tamper Winternitz chain output -> MUST fail!
+            let mut bad_sigs = sigs.clone();
+            bad_sigs[3][1].top.chain_vals[0][0] ^= 1;
+            let (_, bad_sig_bytes, _) =
+                prove_xmss_warp_with_opt(&pub_in, &bad_sigs, &ntt, None, Some(6))
+                    .expect("tampered witness proves");
+            assert!(
+                verify_xmss_warp_with_opt(&pub_in, &bad_sig_bytes, Some(6)).is_err(),
+                "corrupted Winternitz chain output MUST fail ({l0_mode:?})"
+            );
 
-        // 2. Tamper public key root in public inputs -> MUST fail!
-        let mut bad_pub = pub_in.clone();
-        bad_pub.pks[5][0].root[1] ^= 0x80;
-        assert!(
-            verify_xmss_warp_with_opt(&bad_pub, &proof_bytes, Some(6)).is_err(),
-            "corrupted public key root MUST fail verification!"
-        );
+            // 2. Tamper public key root -> MUST fail!
+            let mut bad_pub = pub_in.clone();
+            bad_pub.pks[5][0].root[1] ^= 0x80;
+            assert!(
+                verify_xmss_warp_with_opt(&bad_pub, &proof_bytes, Some(6)).is_err(),
+                "corrupted public key root MUST fail ({l0_mode:?})"
+            );
 
-        // 3. Tamper GKR round poly `g_poly` -> MUST fail!
-        let mut bad_gkr = proof.clone();
-        bad_gkr.batch_circuits[2].gkr.layers[4].g_poly[7] += E256::ONE;
-        assert!(
-            verify_xmss_warp_with_opt(&pub_in, &bad_gkr.to_bytes(), Some(6)).is_err(),
-            "corrupted GKR round poly MUST fail verification!"
-        );
+            // 3. Tamper GKR round poly -> MUST fail!
+            let mut bad_gkr = proof.clone();
+            bad_gkr.batch_circuits[2].gkr.layers[4].g_poly[7] += E256::ONE;
+            assert!(
+                verify_xmss_warp_with_opt(&pub_in, &bad_gkr.to_bytes(), Some(6)).is_err(),
+                "corrupted GKR round poly MUST fail ({l0_mode:?})"
+            );
 
-        // 4. Tamper WARP input leaf -> MUST fail!
-        let mut bad_warp_leaf = proof.clone();
-        bad_warp_leaf.warp_proof.input_openings[4].leaves[0].1[3] ^= 1;
-        assert!(
-            verify_xmss_warp_with_opt(&pub_in, &bad_warp_leaf.to_bytes(), Some(6)).is_err(),
-            "corrupted WARP leaf MUST fail verification!"
-        );
+            // 4. Tamper WARP input leaf -> MUST fail!
+            let mut bad_warp_leaf = proof.clone();
+            bad_warp_leaf.warp_proof.input_openings[4].leaves[0].1[3] ^= 1;
+            assert!(
+                verify_xmss_warp_with_opt(&pub_in, &bad_warp_leaf.to_bytes(), Some(6)).is_err(),
+                "corrupted WARP leaf MUST fail ({l0_mode:?})"
+            );
 
-        // 5. Tamper Merkle sibling in WARP -> MUST fail!
-        let mut bad_merkle = proof.clone();
-        bad_merkle.warp_proof.acc_opening.siblings[0][11] ^= 0x40;
-        assert!(
-            verify_xmss_warp_with_opt(&pub_in, &bad_merkle.to_bytes(), Some(6)).is_err(),
-            "corrupted Merkle sibling MUST fail verification!"
-        );
+            // 5. Tamper Merkle sibling -> MUST fail!
+            let mut bad_merkle = proof.clone();
+            bad_merkle.warp_proof.acc_opening.siblings[0][11] ^= 0x40;
+            assert!(
+                verify_xmss_warp_with_opt(&pub_in, &bad_merkle.to_bytes(), Some(6)).is_err(),
+                "corrupted Merkle sibling MUST fail ({l0_mode:?})"
+            );
 
-        // 6. Tamper PoW grinding nonce -> MUST fail!
-        let mut bad_pow = proof.clone();
-        bad_pow.warp_proof.query_grind_nonce ^= 1;
-        assert!(
-            verify_xmss_warp_with_opt(&pub_in, &bad_pow.to_bytes(), Some(6)).is_err(),
-            "corrupted PoW nonce MUST fail verification!"
-        );
+            // 6. Tamper PoW grinding nonce -> MUST fail!
+            let mut bad_pow = proof.clone();
+            bad_pow.warp_proof.query_grind_nonce ^= 1;
+            assert!(
+                verify_xmss_warp_with_opt(&pub_in, &bad_pow.to_bytes(), Some(6)).is_err(),
+                "corrupted PoW nonce MUST fail ({l0_mode:?})"
+            );
 
-        // 7. Tamper terminal WHIR folded evaluation -> MUST fail!
-        let mut bad_whir = proof.clone();
-        bad_whir.whir_proof.final_level.folded[0] += E256::ONE;
-        assert!(
-            verify_xmss_warp_with_opt(&pub_in, &bad_whir.to_bytes(), Some(6)).is_err(),
-            "corrupted terminal WHIR evaluation MUST fail verification!"
-        );
+            // 7. Tamper terminal WHIR folded evaluation -> MUST fail!
+            let mut bad_whir = proof.clone();
+            bad_whir.whir_proof.final_level.folded[0] += E256::ONE;
+            assert!(
+                verify_xmss_warp_with_opt(&pub_in, &bad_whir.to_bytes(), Some(6)).is_err(),
+                "corrupted terminal WHIR evaluation MUST fail ({l0_mode:?})"
+            );
 
-        // 8. Also verify full 128-bit QROM path (with fold & batch grinding active)!
-        let (pub_128, sigs_128) = make_e2e_fixture(WARP_M, 2, SecurityLevel::Qrom128);
-        let (_, bytes_128, _) =
-            prove_xmss_warp_with_opt(&pub_128, &sigs_128, &ntt, Some(6)).expect("e2e 128b prove");
-        assert_eq!(
-            verify_xmss_warp_with_opt(&pub_128, &bytes_128, Some(6)),
-            Ok(())
-        );
+            // 8. Also verify 128-bit QROM path (with fold & batch grinding active)!
+            let (pub_128, sigs_128) = make_e2e_fixture(WARP_M, 2, SecurityLevel::Qrom128, l0_mode);
+            let (_, bytes_128, _) =
+                prove_xmss_warp_with_opt(&pub_128, &sigs_128, &ntt, None, Some(6))
+                    .expect("e2e 128b prove");
+            assert_eq!(
+                verify_xmss_warp_with_opt(&pub_128, &bytes_128, Some(6)),
+                Ok(()),
+                "128-bit QROM failed for {l0_mode:?}"
+            );
+        }
     }
 }
