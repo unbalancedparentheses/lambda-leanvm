@@ -8,7 +8,7 @@ use crate::field::{E256, K, powers_e256};
 use crate::frs::{BinaryFrsPfa, FrsL0Spec};
 use crate::keccak384::{DIGEST_BYTES, Digest384, Transcript};
 use crate::keccak_gkr::BatchWeightSpec;
-use crate::merkle::{MerkleTree, PrunedOpening};
+use crate::merkle::{MerkleTree, PrunedMerklePublic, PrunedOpening};
 use crate::ntt::AdditiveNtt;
 
 /// Parameters for a WARP M-to-1 accumulation instance (supports both Additive RS and Factor-641 Binary FRS!).
@@ -147,6 +147,10 @@ impl WarpProof {
     }
 
     pub fn write(&self, w: &mut ByteWriter) {
+        self.write_ex(w, true);
+    }
+
+    pub fn write_ex(&self, w: &mut ByteWriter, include_siblings: bool) {
         w.write_u32(self.sumcheck_rounds.len() as u32);
         for msg in &self.sumcheck_rounds {
             w.write_e256(msg.eval_0);
@@ -157,14 +161,22 @@ impl WarpProof {
         w.write_e256(self.acc_claim.value);
         w.write_u64(self.query_grind_nonce);
         // Write `acc_opening` WITH indices, and all `M` `input_openings` WITHOUT redundant indices!
-        w.write_pruned_opening(&self.acc_opening, true);
+        w.write_pruned_opening_ex(&self.acc_opening, true, include_siblings);
         w.write_u32(self.input_openings.len() as u32);
         for inp in &self.input_openings {
-            w.write_pruned_opening(inp, false);
+            w.write_pruned_opening_ex(inp, false, include_siblings);
         }
     }
 
     pub fn read(r: &mut ByteReader<'_>, params: &WarpParams) -> Result<Self, CodecError> {
+        Self::read_ex(r, params, true)
+    }
+
+    pub fn read_ex(
+        r: &mut ByteReader<'_>,
+        params: &WarpParams,
+        include_siblings: bool,
+    ) -> Result<Self, CodecError> {
         let sc_len = r.read_u32()? as usize;
         if sc_len != params.mu {
             return Err(CodecError::InvalidLength);
@@ -183,8 +195,13 @@ impl WarpProof {
         let acc_root = r.read_digest()?;
         let acc_value = r.read_e256()?;
         let query_grind_nonce = r.read_u64()?;
-        let acc_opening =
-            r.read_pruned_opening(None, params.num_queries, params.acc_leaf_bytes(), 65536)?;
+        let acc_opening = r.read_pruned_opening_ex(
+            None,
+            params.num_queries,
+            params.acc_leaf_bytes(),
+            65536,
+            include_siblings,
+        )?;
         let shared_indices: Vec<usize> = acc_opening.leaves.iter().map(|(idx, _)| *idx).collect();
         let num_in = r.read_u32()? as usize;
         if num_in != params.m_instances {
@@ -192,11 +209,12 @@ impl WarpProof {
         }
         let mut input_openings = Vec::with_capacity(num_in);
         for _ in 0..num_in {
-            input_openings.push(r.read_pruned_opening(
+            input_openings.push(r.read_pruned_opening_ex(
                 Some(&shared_indices),
                 params.num_queries,
                 params.input_leaf_bytes(),
                 65536,
+                include_siblings,
             )?);
         }
         Ok(Self {
@@ -631,6 +649,20 @@ pub fn warp_accumulate_verify_weighted(
     proof: &WarpProof,
     tr: &mut Transcript,
 ) -> Result<AccumulatedClaim, &'static str> {
+    warp_accumulate_verify_weighted_ex(params, input_roots, specs, proof, tr, None)
+}
+
+/// Extended verifier supporting Merkle-Only "WARP-then-Wrap": when `collect_merkle` is `Some`,
+/// validates all opened leaf indices/lengths, hashes opened leaves with `hash_leaf_384`, checks
+/// linear codeword consistency, and appends the `M + 1` `PrunedMerklePublic` specs for `merkle_wrap`!
+pub fn warp_accumulate_verify_weighted_ex(
+    params: &WarpParams,
+    input_roots: &[Digest384],
+    specs: &[BatchWeightSpec],
+    proof: &WarpProof,
+    tr: &mut Transcript,
+    mut collect_merkle: Option<&mut Vec<PrunedMerklePublic>>,
+) -> Result<AccumulatedClaim, &'static str> {
     let m = params.m_instances;
     if input_roots.len() != m
         || specs.len() != m
@@ -713,25 +745,50 @@ pub fn warp_accumulate_verify_weighted(
     }
     let query_indices = tr.challenge_indices_mod(block_len, params.num_queries);
 
-    for (root, opening) in input_roots.iter().zip(&proof.input_openings) {
-        if !MerkleTree::verify_pruned_padded(
-            root,
+    if let Some(out_trees) = collect_merkle.as_deref_mut() {
+        for (root, opening) in input_roots.iter().zip(&proof.input_openings) {
+            let Some(pub_tree) = MerkleTree::collect_pruned_public_padded(
+                root,
+                block_len,
+                &query_indices,
+                params.input_leaf_bytes(),
+                opening,
+            ) else {
+                return Err("WARP invalid input leaf opening");
+            };
+            out_trees.push(pub_tree);
+        }
+        let Some(acc_pub_tree) = MerkleTree::collect_pruned_public_padded(
+            &proof.acc_claim.root,
             block_len,
             &query_indices,
-            params.input_leaf_bytes(),
-            opening,
-        ) {
-            return Err("WARP invalid input Merkle opening");
+            params.acc_leaf_bytes(),
+            &proof.acc_opening,
+        ) else {
+            return Err("WARP invalid accumulated leaf opening");
+        };
+        out_trees.push(acc_pub_tree);
+    } else {
+        for (root, opening) in input_roots.iter().zip(&proof.input_openings) {
+            if !MerkleTree::verify_pruned_padded(
+                root,
+                block_len,
+                &query_indices,
+                params.input_leaf_bytes(),
+                opening,
+            ) {
+                return Err("WARP invalid input Merkle opening");
+            }
         }
-    }
-    if !MerkleTree::verify_pruned_padded(
-        &proof.acc_claim.root,
-        block_len,
-        &query_indices,
-        params.acc_leaf_bytes(),
-        &proof.acc_opening,
-    ) {
-        return Err("WARP invalid accumulated Merkle opening");
+        if !MerkleTree::verify_pruned_padded(
+            &proof.acc_claim.root,
+            block_len,
+            &query_indices,
+            params.acc_leaf_bytes(),
+            &proof.acc_opening,
+        ) {
+            return Err("WARP invalid accumulated Merkle opening");
+        }
     }
 
     let num_unique = proof.acc_opening.leaves.len();

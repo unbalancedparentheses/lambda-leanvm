@@ -71,6 +71,15 @@ impl ByteWriter {
     }
 
     pub fn write_pruned_opening(&mut self, opening: &PrunedOpening, write_indices: bool) {
+        self.write_pruned_opening_ex(opening, write_indices, true);
+    }
+
+    pub fn write_pruned_opening_ex(
+        &mut self,
+        opening: &PrunedOpening,
+        write_indices: bool,
+        include_siblings: bool,
+    ) {
         self.write_u32(opening.leaves.len() as u32);
         let stride = opening.leaves.first().map(|(_, p)| p.len()).unwrap_or(0);
         self.write_u32(stride as u32);
@@ -81,9 +90,11 @@ impl ByteWriter {
             debug_assert_eq!(payload.len(), stride);
             self.write_bytes(payload);
         }
-        self.write_u32(opening.siblings.len() as u32);
-        for sib in &opening.siblings {
-            self.write_digest(sib);
+        if include_siblings {
+            self.write_u32(opening.siblings.len() as u32);
+            for sib in &opening.siblings {
+                self.write_digest(sib);
+            }
         }
     }
 }
@@ -169,6 +180,17 @@ impl<'a> ByteReader<'a> {
         max_stride: usize,
         max_siblings: usize,
     ) -> Result<PrunedOpening, CodecError> {
+        self.read_pruned_opening_ex(expected_indices, max_leaves, max_stride, max_siblings, true)
+    }
+
+    pub fn read_pruned_opening_ex(
+        &mut self,
+        expected_indices: Option<&[usize]>,
+        max_leaves: usize,
+        max_stride: usize,
+        max_siblings: usize,
+        include_siblings: bool,
+    ) -> Result<PrunedOpening, CodecError> {
         let num_leaves = self.read_u32()? as usize;
         let stride = self.read_u32()? as usize;
         if num_leaves > max_leaves || stride > max_stride {
@@ -188,14 +210,19 @@ impl<'a> ByteReader<'a> {
             let payload = self.read_bytes(stride)?.to_vec();
             leaves.push((idx, payload));
         }
-        let num_sibs = self.read_u32()? as usize;
-        if num_sibs > max_siblings {
-            return Err(CodecError::InvalidLength);
-        }
-        let mut siblings = Vec::with_capacity(num_sibs);
-        for _ in 0..num_sibs {
-            siblings.push(self.read_digest()?);
-        }
+        let siblings = if include_siblings {
+            let num_sibs = self.read_u32()? as usize;
+            if num_sibs > max_siblings {
+                return Err(CodecError::InvalidLength);
+            }
+            let mut s = Vec::with_capacity(num_sibs);
+            for _ in 0..num_sibs {
+                s.push(self.read_digest()?);
+            }
+            s
+        } else {
+            Vec::new()
+        };
         Ok(PrunedOpening { leaves, siblings })
     }
 }

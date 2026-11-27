@@ -20,6 +20,23 @@ pub struct PrunedOpening {
     pub siblings: Vec<Digest384>,
 }
 
+/// Public statement of a single pruned Keccak-384 Merkle tree opening (used by `merkle_wrap`!).
+/// Every `leaf_digests` entry is `(leaf_idx, hash_leaf_384(opened_leaf_bytes))` computed directly
+/// by the outer verifier from the opened leaves and bound into the unified Fiat-Shamir transcript.
+#[derive(Clone, Debug)]
+pub struct PrunedMerklePublic {
+    pub expected_root: Digest384,
+    pub num_leaves_pow2: usize,
+    pub leaf_digests: Vec<(usize, Digest384)>,
+}
+
+/// Prover-only witness for a single pruned Keccak-384 Merkle tree opening (public spec + private siblings).
+#[derive(Clone, Debug)]
+pub struct PrunedMerkleWitness {
+    pub public: PrunedMerklePublic,
+    pub siblings: Vec<Digest384>,
+}
+
 impl PrunedOpening {
     pub fn byte_size(&self, include_indices: bool) -> usize {
         let leaf_bytes: usize = self.leaves.iter().map(|(_, p)| p.len()).sum();
@@ -201,6 +218,64 @@ impl MerkleTree {
         }
         let num_leaves = num_real_leaves.next_power_of_two().max(2);
         Self::verify_pruned(expected_root, num_leaves, expected_indices, leaf_stride, opening)
+    }
+
+    /// Validate leaf indices & payload lengths for a pruned opening, hash each opened leaf via
+    /// standard `hash_leaf_384`, and return the public `PrunedMerklePublic` statement (deferring
+    /// internal Merkle sibling compressions to `merkle_wrap`!).
+    pub fn collect_pruned_public_padded(
+        expected_root: &Digest384,
+        num_real_leaves: usize,
+        expected_indices: &[usize],
+        leaf_stride: usize,
+        opening: &PrunedOpening,
+    ) -> Option<PrunedMerklePublic> {
+        if num_real_leaves == 0 {
+            return None;
+        }
+        if expected_indices.iter().any(|&idx| idx >= num_real_leaves) {
+            return None;
+        }
+        let num_leaves_pow2 = num_real_leaves.next_power_of_two().max(2);
+        let expected_unique: BTreeSet<usize> = expected_indices.iter().copied().collect();
+        if opening.leaves.len() != expected_unique.len() {
+            return None;
+        }
+        let mut leaf_digests = Vec::with_capacity(opening.leaves.len());
+        for ((idx, payload), &exp_idx) in opening.leaves.iter().zip(expected_unique.iter()) {
+            if *idx != exp_idx || payload.len() != leaf_stride || *idx >= num_leaves_pow2 {
+                return None;
+            }
+            leaf_digests.push((*idx, hash_leaf_384(payload)));
+        }
+        Some(PrunedMerklePublic {
+            expected_root: *expected_root,
+            num_leaves_pow2,
+            leaf_digests,
+        })
+    }
+
+    /// Build a `PrunedMerkleWitness` (public leaf digests + private sibling digests) directly from
+    /// an already-generated `PrunedOpening` (used by the wrapped prover to feed `merkle_wrap`).
+    pub fn witness_from_opening_padded(
+        expected_root: &Digest384,
+        num_real_leaves: usize,
+        opening: &PrunedOpening,
+    ) -> PrunedMerkleWitness {
+        let num_leaves_pow2 = num_real_leaves.next_power_of_two().max(2);
+        let leaf_digests: Vec<(usize, Digest384)> = opening
+            .leaves
+            .iter()
+            .map(|(idx, payload)| (*idx, hash_leaf_384(payload)))
+            .collect();
+        PrunedMerkleWitness {
+            public: PrunedMerklePublic {
+                expected_root: *expected_root,
+                num_leaves_pow2,
+                leaf_digests,
+            },
+            siblings: opening.siblings.clone(),
+        }
     }
 
     #[inline]

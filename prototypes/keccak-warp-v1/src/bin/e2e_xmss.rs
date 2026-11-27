@@ -1,9 +1,12 @@
 //! Single-Binary End-to-End `leanXMSS` Aggregation Benchmark (`prove` + `to_bytes` + `verify`)
-//! comparing:
-//!   - `L0CodeMode::BinaryRsJohnson` (Additive-NTT Binary-RS at Johnson bound + AVX-512 `E256x4`)
-//!   - `L0CodeMode::Factor641BinaryFrsCapacity` (Factor-641 Binary Folded-RS at CZ25 capacity + AVX-512 `E256x4`)
+//! Milestone 7 (PQ-Safe Phase 2) comparing side-by-side:
+//!   1. M7 Fast `5a`/`5b` Unwrapped — `Binary-RS (Johnson)`
+//!   2. M7 Fast `5a`/`5b` Unwrapped — `Factor-641 Binary-FRS (Capacity)`
+//!   3. M7 Fast `5a`/`5b` + **Merkle-Only "WARP-then-Wrap"** (`Factor-641 Binary-FRS` outer +
+//!      PQ-safe `E256` + `Keccak-384` `K`-L0 Factor-641 wrap, `+1` union-bound query margin!)
 //! across `512`, `1,400`, and `11,200` `leanXMSS` signatures at BOTH 100-bit and 128-bit QROM!
-//! ZERO projections: every wall-clock millisecond, throughput, and proof size is directly measured!
+//! ZERO projections: every wall-clock millisecond, throughput, verifier perm count, and exact
+//! `.to_bytes().len()` proof size is directly measured with full 20-bit PoW grinding!
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -11,7 +14,8 @@ use std::time::Instant;
 use rayon::prelude::*;
 
 use keccak_warp_v1::e2e::{
-    WARP_M, XmssWarpPublicInputs, prove_xmss_warp_with_pfa, verify_xmss_warp,
+    WARP_M, XmssWarpPublicInputs, prove_xmss_warp_with_pfa, prove_xmss_warp_wrapped,
+    verify_xmss_warp, verify_xmss_warp_wrapped,
 };
 use keccak_warp_v1::field::{E256, E256x4};
 use keccak_warp_v1::frs::{BinaryFrsPfa, FrsL0Spec};
@@ -103,7 +107,7 @@ fn build_fixture(
     (pub_in, sigs)
 }
 
-fn run_case(
+fn run_unwrapped_case(
     sigs_per_batch: usize,
     security: SecurityLevel,
     l0_mode: L0CodeMode,
@@ -119,7 +123,7 @@ fn run_case(
 
     println!("================================================================================");
     println!(
-        "CASE: {} x {} = {} leanXMSS sigs | {} | {} | b={}, mu={} ({} perms)",
+        "UNWRAPPED: {} x {} = {} leanXMSS sigs | {} | {} | b={}, mu={} ({} perms)",
         WARP_M,
         sigs_per_batch,
         total_sigs,
@@ -215,12 +219,137 @@ fn run_case(
     );
 }
 
+fn run_wrapped_case(
+    sigs_per_batch: usize,
+    security: SecurityLevel,
+    l0_mode: L0CodeMode,
+    ntt: &AdditiveNtt,
+    outer_pfa: Option<&BinaryFrsPfa>,
+    wrap_pfa: Option<&BinaryFrsPfa>,
+    pool: &[(DirectXmssPublicKey, [u64; 4], DirectXmssSignature)],
+) {
+    let (pub_in, sigs) = build_fixture(sigs_per_batch, security, l0_mode, pool);
+    let total_sigs = pub_in.total_sigs();
+    let active_perms = total_sigs * VERIFY_PERMS_PER_SIG;
+    let b = pub_in.perm_log_b();
+    let mu = pub_in.mu();
+
+    println!("================================================================================");
+    println!(
+        "WRAPPED (+1 Q margin): {} x {} = {} leanXMSS sigs | {} | {} | b={}, mu={} ({} perms)",
+        WARP_M,
+        sigs_per_batch,
+        total_sigs,
+        l0_mode.name(),
+        security.name(),
+        b,
+        mu,
+        active_perms
+    );
+
+    let (proof, proof_bytes, timings) =
+        prove_xmss_warp_wrapped(&pub_in, &sigs, ntt, outer_pfa, wrap_pfa)
+            .expect("wrapped prove failed");
+    let sz = proof.component_bytes();
+    assert_eq!(proof_bytes.len(), sz.total);
+
+    let t_ver = Instant::now();
+    let ver_res = verify_xmss_warp_wrapped(&pub_in, &proof_bytes);
+    let ver_dur = t_ver.elapsed();
+    let ver_perms = keccak_count() - timings.total_keccak_perms;
+    assert_eq!(ver_res, Ok(()), "STANDALONE WRAPPED VERIFICATION FAILED!");
+
+    let prove_s = timings.total.as_secs_f64();
+    let sigs_per_sec = (total_sigs as f64) / prove_s;
+
+    println!(
+        "  [WRAP]    replaced {} outer Keccak-384 siblings ({:.2} KiB!) via b_wrap={} (mu_wrap={}, K-L0 FRS +1 Q)",
+        timings.outer_siblings_replaced,
+        (timings.outer_siblings_replaced * 48) as f64 / 1024.0,
+        timings.wrap_b,
+        timings.wrap_b + 6
+    );
+    println!("  [PROVE]   total = {:8.2} ms  ({:8.1} sigs/s)", prove_s * 1e3, sigs_per_sec);
+    println!(
+        "    - 1. Direct XMSS Witness : {:8.2} ms ({:5.1}%)",
+        timings.witness_build.as_secs_f64() * 1e3,
+        100.0 * timings.witness_build.as_secs_f64() / prove_s
+    );
+    println!(
+        "    - 2. Leaf Encode+Merkle  : {:8.2} ms ({:5.1}%)",
+        timings.leaf_commit.as_secs_f64() * 1e3,
+        100.0 * timings.leaf_commit.as_secs_f64() / prove_s
+    );
+    println!(
+        "    - 3. Keccak GKR + Wiring : {:8.2} ms ({:5.1}%)",
+        timings.keccak_gkr_and_wiring.as_secs_f64() * 1e3,
+        100.0 * timings.keccak_gkr_and_wiring.as_secs_f64() / prove_s
+    );
+    println!(
+        "    - 4. WARP-8 Accumulate   : {:8.2} ms ({:5.1}%)",
+        timings.warp_accumulate.as_secs_f64() * 1e3,
+        100.0 * timings.warp_accumulate.as_secs_f64() / prove_s
+    );
+    println!(
+        "    - 5. Outer WHIR          : {:8.2} ms ({:5.1}%)",
+        timings.whir_decider.as_secs_f64() * 1e3,
+        100.0 * timings.whir_decider.as_secs_f64() / prove_s
+    );
+    println!(
+        "    - 6. PQ Merkle-Wrap      : {:8.2} ms ({:5.1}%)",
+        timings.merkle_wrap.as_secs_f64() * 1e3,
+        100.0 * timings.merkle_wrap.as_secs_f64() / prove_s
+    );
+    println!(
+        "    - 7. Proof Serialize     : {:8.2} ms ({:5.1}%)",
+        timings.serialize.as_secs_f64() * 1e3,
+        100.0 * timings.serialize.as_secs_f64() / prove_s
+    );
+    println!(
+        "  [VERIFY]  total = {:8.2} ms  (standalone from raw proof_bytes, {} Keccak perms)",
+        ver_dur.as_secs_f64() * 1e3,
+        ver_perms
+    );
+    println!(
+        "  [PROOF]   exact = {:8.2} KiB ({} bytes)",
+        (sz.total as f64) / 1024.0,
+        sz.total
+    );
+    println!(
+        "    - Header + 8 Roots       : {:7.2} KiB ({} B)",
+        (sz.header as f64) / 1024.0,
+        sz.header
+    );
+    println!(
+        "    - 8x Keccak GKR + Wiring : {:7.2} KiB ({} B)",
+        (sz.circuits as f64) / 1024.0,
+        sz.circuits
+    );
+    println!(
+        "    - WARP-8 (leaves+SC only): {:7.2} KiB ({} B)",
+        (sz.warp_no_sibs as f64) / 1024.0,
+        sz.warp_no_sibs
+    );
+    println!(
+        "    - WHIR   (leaves+SC only): {:7.2} KiB ({} B)",
+        (sz.whir_no_sibs as f64) / 1024.0,
+        sz.whir_no_sibs
+    );
+    println!(
+        "    - Terminal PQ MerkleWrap : {:7.2} KiB ({} B)",
+        (sz.merkle_wrap as f64) / 1024.0,
+        sz.merkle_wrap
+    );
+}
+
 fn main() {
     println!(
-        "Keccak-WARP-v1 Milestone 6 End-to-End CPU Benchmark (Ryzen 9 9950X, Rayon threads = {})",
+        "Keccak-WARP-v1 Milestone 7 End-to-End CPU Benchmark (Ryzen 9 9950X, Rayon threads = {})",
         rayon::current_num_threads()
     );
-    println!("Strictly standard 24-round Ethereum Keccak-f[1600] throughout (ZERO projections!)");
+    println!(
+        "Strictly standard 24-round Ethereum Keccak-f[1600] + E256 + Keccak-384 everywhere (ZERO projections!)"
+    );
     bench_e256_simd();
 
     let t_gen = Instant::now();
@@ -236,14 +365,14 @@ fn main() {
 
     let t_ntt = Instant::now();
     let ntt = AdditiveNtt::new(22);
-    let pfa_2m = FrsL0Spec::for_mu(20).build_pfa(); // N = 2,471,055 (used for mu=20 and mu=21)
+    let pfa_2m = FrsL0Spec::for_mu(20).build_pfa(); // N = 2,471,055 (used for mu=17..=21 & wrap!)
     let pfa_42m = FrsL0Spec::for_mu(24).build_pfa(); // N = 42,007,935 (full Factor-641 for mu=24!)
     println!(
         "Initialized AdditiveNtt(22) + Factor-641 PFA plans (2.47M & 42.0M) in {:.1} ms\n",
         t_ntt.elapsed().as_secs_f64() * 1e3
     );
 
-    // 1. Run M6 AVX-512 E256x4 with Binary-RS (Johnson) across 512, 1400, 11200 sigs (100b & 128b QROM)
+    // 1. M7 Fast `5a`/`5b` Unwrapped — Binary-RS (Johnson)
     for &(sigs_per_batch, sec) in &[
         (64, SecurityLevel::Qrom100),
         (64, SecurityLevel::Qrom128),
@@ -252,10 +381,17 @@ fn main() {
         (1400, SecurityLevel::Qrom100),
         (1400, SecurityLevel::Qrom128),
     ] {
-        run_case(sigs_per_batch, sec, L0CodeMode::BinaryRsJohnson, &ntt, None, &pool);
+        run_unwrapped_case(
+            sigs_per_batch,
+            sec,
+            L0CodeMode::BinaryRsJohnson,
+            &ntt,
+            None,
+            &pool,
+        );
     }
 
-    // 2. Run M6 AVX-512 E256x4 with Factor-641 Binary-FRS (Capacity) across 512, 1400, 11200 sigs (100b & 128b QROM)
+    // 2. M7 Fast `5a`/`5b` Unwrapped — Factor-641 Binary-FRS (Capacity)
     for &(sigs_per_batch, sec) in &[
         (64, SecurityLevel::Qrom100),
         (64, SecurityLevel::Qrom128),
@@ -264,13 +400,42 @@ fn main() {
         (1400, SecurityLevel::Qrom100),
         (1400, SecurityLevel::Qrom128),
     ] {
-        let pfa = if sigs_per_batch >= 1400 { &pfa_42m } else { &pfa_2m };
-        run_case(
+        let pfa = if sigs_per_batch >= 1400 {
+            &pfa_42m
+        } else {
+            &pfa_2m
+        };
+        run_unwrapped_case(
             sigs_per_batch,
             sec,
             L0CodeMode::Factor641BinaryFrsCapacity,
             &ntt,
             Some(pfa),
+            &pool,
+        );
+    }
+
+    // 3. M7 Fast `5a`/`5b` + PQ-Safe Merkle-Only "WARP-then-Wrap" (`Factor-641 Binary-FRS` outer + `+1` Q margin)
+    for &(sigs_per_batch, sec) in &[
+        (64, SecurityLevel::Qrom100),
+        (64, SecurityLevel::Qrom128),
+        (175, SecurityLevel::Qrom100),
+        (175, SecurityLevel::Qrom128),
+        (1400, SecurityLevel::Qrom100),
+        (1400, SecurityLevel::Qrom128),
+    ] {
+        let outer_pfa = if sigs_per_batch >= 1400 {
+            &pfa_42m
+        } else {
+            &pfa_2m
+        };
+        run_wrapped_case(
+            sigs_per_batch,
+            sec,
+            L0CodeMode::Factor641BinaryFrsCapacity,
+            &ntt,
+            Some(outer_pfa),
+            Some(&pfa_2m),
             &pool,
         );
     }

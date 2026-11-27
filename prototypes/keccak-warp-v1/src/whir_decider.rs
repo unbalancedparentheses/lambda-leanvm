@@ -11,9 +11,9 @@ use crate::field::{E256, K, powers_e256};
 use crate::frs::FrsL0Spec;
 use crate::keccak384::{Digest384, Transcript};
 use crate::keccak_gkr::Deg2Msg;
-use crate::merkle::{MerkleTree, PrunedOpening};
+use crate::merkle::{MerkleTree, PrunedMerklePublic, PrunedOpening};
 use crate::ntt::{AdditiveNtt, subspace_roots};
-use crate::warp::{AccumulatedClaim, AccumulatedWitness, eq_eval_e256, eq_table_e256};
+use crate::warp::{AccumulatedClaim, AccumulatedWitness, CommittedInput, eq_eval_e256, eq_table_e256};
 
 /// L0 Polynomial Commitment Code Mode (`BinaryRsJohnson` vs. `Factor641BinaryFrsCapacity`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,13 +98,19 @@ impl SecurityLevel {
     }
 }
 
-/// Multi-level Affine-Combiner WHIR parameter schedule (supports Additive-RS or Factor-641 Binary-FRS at L0!).
+/// Multi-level Affine-Combiner WHIR parameter schedule (supports Additive-RS or Factor-641 Binary-FRS at L0,
+/// both `E256`-valued WARP L0 and `K`-valued `merkle_wrap` L0, plus `+extra_queries` union-bound margin!).
 #[derive(Clone, Debug)]
 pub struct WhirConfig {
     pub mu: usize,
     pub security: SecurityLevel,
     pub l0_mode: L0CodeMode,
     pub l0_frs: Option<FrsL0Spec>,
+    /// True when L0 leaves store base-field `K` elements (8 B/elem, used by `merkle_wrap`),
+    /// false when L0 leaves store `E256` elements (32 B/elem, used by `WARP-8` accumulated witness).
+    pub l0_base_field: bool,
+    /// Extra query union-bound safety margin (`0` for standalone, `+1` for WARP-then-Wrap per Lean 4 theorem!).
+    pub extra_queries: usize,
     pub folds: Vec<usize>,
     pub log_inv_rates: Vec<usize>,
     pub queries: Vec<usize>,
@@ -117,6 +123,17 @@ pub struct WhirConfig {
 impl WhirConfig {
     /// Derive exact proven Johnson-bound WHIR schedule starting from WARP's L0 (`k0`, `log_inv_rate_0 = 2`).
     pub fn derive(mu: usize, k0: usize, log_inv_rate_0: usize, security: SecurityLevel) -> Self {
+        Self::derive_rs_ex(mu, k0, log_inv_rate_0, security, false, 0)
+    }
+
+    pub fn derive_rs_ex(
+        mu: usize,
+        k0: usize,
+        log_inv_rate_0: usize,
+        security: SecurityLevel,
+        l0_base_field: bool,
+        extra_queries: usize,
+    ) -> Self {
         assert!(mu > k0 && log_inv_rate_0 >= 2);
         let (rbr_bits, fold_grind_bits, batch_grind_bits, query_grind_bits, ood_samples) =
             match security {
@@ -145,7 +162,7 @@ impl WhirConfig {
                 SecurityLevel::Qrom100 => 1,
                 SecurityLevel::Qrom128 => 2,
             };
-            let q = (2 * eff_bits + cur_rate - 1) / cur_rate + margin;
+            let q = (2 * eff_bits + cur_rate - 1) / cur_rate + margin + extra_queries;
 
             folds.push(k);
             log_inv_rates.push(cur_rate);
@@ -163,6 +180,8 @@ impl WhirConfig {
             security,
             l0_mode: L0CodeMode::BinaryRsJohnson,
             l0_frs: None,
+            l0_base_field,
+            extra_queries,
             folds,
             log_inv_rates,
             queries,
@@ -175,8 +194,21 @@ impl WhirConfig {
 
     /// Derive WHIR schedule for either `BinaryRsJohnson` or `Factor641BinaryFrsCapacity` at L0!
     pub fn derive_with_mode(mu: usize, security: SecurityLevel, l0_mode: L0CodeMode) -> Self {
+        Self::derive_with_mode_ex(mu, security, l0_mode, false, 0)
+    }
+
+    /// Extended WHIR schedule supporting `K`-valued L0 (`l0_base_field`) and `+extra_queries` union-bound margin!
+    pub fn derive_with_mode_ex(
+        mu: usize,
+        security: SecurityLevel,
+        l0_mode: L0CodeMode,
+        l0_base_field: bool,
+        extra_queries: usize,
+    ) -> Self {
         match l0_mode {
-            L0CodeMode::BinaryRsJohnson => Self::derive(mu, 6, 2, security),
+            L0CodeMode::BinaryRsJohnson => {
+                Self::derive_rs_ex(mu, 6, 2, security, l0_base_field, extra_queries)
+            }
             L0CodeMode::Factor641BinaryFrsCapacity => {
                 let frs = FrsL0Spec::for_mu(mu);
                 let (rbr_bits, fold_grind_bits, batch_grind_bits, query_grind_bits, ood_samples) =
@@ -186,7 +218,7 @@ impl WhirConfig {
                     };
                 let mut folds = vec![frs.k0];
                 let mut log_inv_rates = vec![0usize]; // unused at L0 in FRS mode
-                let mut queries = vec![frs.capacity_queries(rbr_bits, query_grind_bits)];
+                let mut queries = vec![frs.capacity_queries(rbr_bits, query_grind_bits) + extra_queries];
 
                 let mut rem_mu = mu - frs.k0;
                 // Level 1+: Additive-NTT WHIR starting at rate 1/4 (`log_inv_rate = 2`) if `rem_mu >= 20`,
@@ -200,19 +232,27 @@ impl WhirConfig {
                 while rem_mu > 6 {
                     let k = 4.min(rem_mu.saturating_sub(4)).max(1);
                     rem_mu -= k;
-                    let q = (2 * eff_bits + cur_rate - 1) / cur_rate + margin;
+                    let q = (2 * eff_bits + cur_rate - 1) / cur_rate + margin + extra_queries;
                     folds.push(k);
                     log_inv_rates.push(cur_rate);
                     queries.push(q);
                     cur_rate += 3;
                 }
-                // Ensure at least 2 levels so L0 FRS always hands off to a committed/final level cleanly
-                assert!(folds.len() >= 2);
+                if folds.len() < 2 {
+                    // For tiny test sizes (`mu <= 8`), add 1 final Additive-NTT level cleanly
+                    let k = 1usize;
+                    let q = (2 * eff_bits + cur_rate - 1) / cur_rate + margin + extra_queries;
+                    folds.push(k);
+                    log_inv_rates.push(cur_rate);
+                    queries.push(q);
+                }
                 Self {
                     mu,
                     security,
                     l0_mode,
                     l0_frs: Some(frs),
+                    l0_base_field,
+                    extra_queries,
                     folds,
                     log_inv_rates,
                     queries,
@@ -228,7 +268,8 @@ impl WhirConfig {
     pub fn l0_leaf_stride(&self) -> usize {
         let k0 = self.folds[0];
         let s = self.l0_frs.as_ref().map(|f| f.s).unwrap_or(1);
-        (1usize << k0) * s * 32
+        let elem_bytes = if self.l0_base_field { 8 } else { 32 };
+        (1usize << k0) * s * elem_bytes
     }
 }
 
@@ -386,6 +427,17 @@ fn decode_e256_row(bytes: &[u8], lanes: usize) -> Vec<E256> {
         .collect()
 }
 
+fn decode_row_l0_or_e256(bytes: &[u8], lanes: usize, base_field: bool) -> Vec<E256> {
+    if base_field {
+        debug_assert_eq!(bytes.len(), lanes * 8);
+        (0..lanes)
+            .map(|i| E256::from(K::from_le_bytes(bytes[i * 8..(i + 1) * 8].try_into().unwrap())))
+            .collect()
+    } else {
+        decode_e256_row(bytes, lanes)
+    }
+}
+
 /// Evaluate `sum_c low[c] * prod_{k: c_k=1} tail[k] * prod_{k: c_k=0} (1 + tail[k])` (LSB-first `tail`!).
 fn multilinear_eval_lsb(low: &[E256], tail: &[E256]) -> E256 {
     let mut rev_tail = tail.to_vec();
@@ -491,6 +543,10 @@ pub struct WhirProof {
 
 impl WhirProof {
     pub fn write(&self, w: &mut ByteWriter, cfg: &WhirConfig) {
+        self.write_ex(w, cfg, true);
+    }
+
+    pub fn write_ex(&self, w: &mut ByteWriter, cfg: &WhirConfig, include_siblings: bool) {
         let has_fold_grind = cfg.fold_grind_bits > 0;
         let has_batch_grind = cfg.batch_grind_bits > 0;
         w.write_u32(self.intermediate.len() as u32);
@@ -506,7 +562,7 @@ impl WhirProof {
             if has_batch_grind {
                 w.write_u64(lvl.batch_grind_nonce);
             }
-            w.write_pruned_opening(&lvl.opening, true);
+            w.write_pruned_opening_ex(&lvl.opening, true, include_siblings);
         }
         w.write_u32(self.final_level.fold_msgs.len() as u32);
         for fm in &self.final_level.fold_msgs {
@@ -514,7 +570,7 @@ impl WhirProof {
         }
         w.write_e256_slice(&self.final_level.folded);
         w.write_u64(self.final_level.query_grind_nonce);
-        w.write_pruned_opening(&self.final_level.opening, true);
+        w.write_pruned_opening_ex(&self.final_level.opening, true, include_siblings);
         w.write_u32(self.final_level.tail_sc.len() as u32);
         for msg in &self.final_level.tail_sc {
             msg.write(w);
@@ -522,6 +578,14 @@ impl WhirProof {
     }
 
     pub fn read(r: &mut ByteReader<'_>, cfg: &WhirConfig) -> Result<Self, CodecError> {
+        Self::read_ex(r, cfg, true)
+    }
+
+    pub fn read_ex(
+        r: &mut ByteReader<'_>,
+        cfg: &WhirConfig,
+        include_siblings: bool,
+    ) -> Result<Self, CodecError> {
         let has_fold_grind = cfg.fold_grind_bits > 0;
         let has_batch_grind = cfg.batch_grind_bits > 0;
         let num_inter = r.read_u32()? as usize;
@@ -549,7 +613,13 @@ impl WhirProof {
             } else {
                 (1usize << k) * 32
             };
-            let opening = r.read_pruned_opening(None, cfg.queries[lvl_idx], leaf_stride, 65536)?;
+            let opening = r.read_pruned_opening_ex(
+                None,
+                cfg.queries[lvl_idx],
+                leaf_stride,
+                65536,
+                include_siblings,
+            )?;
             intermediate.push(WhirIntermediateLevel {
                 fold_msgs,
                 next_root,
@@ -573,8 +643,18 @@ impl WhirProof {
         let mu_final = cfg.mu - cfg.folds.iter().sum::<usize>();
         let folded = r.read_e256_vec((1 << mu_final) + k_last)?;
         let query_grind_nonce = r.read_u64()?;
-        let leaf_stride = (1usize << k_last) * 32;
-        let opening = r.read_pruned_opening(None, cfg.queries[last_idx], leaf_stride, 65536)?;
+        let leaf_stride = if last_idx == 0 {
+            cfg.l0_leaf_stride()
+        } else {
+            (1usize << k_last) * 32
+        };
+        let opening = r.read_pruned_opening_ex(
+            None,
+            cfg.queries[last_idx],
+            leaf_stride,
+            65536,
+            include_siblings,
+        )?;
         let tail_len = r.read_u32()? as usize;
         if tail_len != mu_final {
             return Err(CodecError::InvalidLength);
@@ -608,27 +688,91 @@ pub fn prove_whir_decider(
     acc: &AccumulatedWitness,
     tr: &mut Transcript,
 ) -> WhirProof {
-    let levels = cfg.folds.len();
+    assert!(!cfg.l0_base_field);
     let k0 = cfg.folds[0];
     let lanes0 = 1usize << k0;
     let msg_len0 = 1usize << (cfg.mu - k0);
     assert_eq!(acc.witness.len(), 1 << cfg.mu);
-    assert_eq!(acc.claim.point.len(), cfg.mu);
-
-    // Seed transcript with accumulated claim
-    tr.absorb_digest(&acc.claim.root);
-    for &c in &acc.claim.point {
-        tr.absorb_e256(c);
-    }
-    tr.absorb_e256(acc.claim.value);
-
-    // Build Level 0 lanes & initial weight matrix:
-    // `lanes[m][j] = acc.witness[m * msg_len0 + j]`, `weights[m][j] = eq(r_acc[0..k0], m) * eq(r_acc[k0..mu], j)`.
-    let eq_lane0 = eq_table_e256(&acc.claim.point[..k0]);
-    let eq_msg0 = eq_table_e256(&acc.claim.point[k0..]);
-    let mut cur_lanes: Vec<Vec<E256>> = (0..lanes0)
+    let cur_lanes: Vec<Vec<E256>> = (0..lanes0)
         .map(|m| acc.witness[m * msg_len0..(m + 1) * msg_len0].to_vec())
         .collect();
+    prove_whir_decider_core(
+        cfg,
+        ntt,
+        &acc.claim.root,
+        &acc.claim.point,
+        acc.claim.value,
+        cur_lanes,
+        &acc.tree,
+        &acc.leaf_bytes,
+        tr,
+    )
+}
+
+/// Run the terminal multi-level Affine-Combiner WHIR prover directly on a `K`-valued committed
+/// witness (`cfg.l0_base_field == true`, 4× smaller L0 leaves — used by `merkle_wrap`!).
+pub fn prove_whir_decider_k(
+    cfg: &WhirConfig,
+    ntt: &AdditiveNtt,
+    committed_k: &CommittedInput,
+    point: &[E256],
+    value: E256,
+    tr: &mut Transcript,
+) -> WhirProof {
+    assert!(cfg.l0_base_field);
+    let k0 = cfg.folds[0];
+    let lanes0 = 1usize << k0;
+    let msg_len0 = 1usize << (cfg.mu - k0);
+    assert_eq!(committed_k.witness.len(), 1 << cfg.mu);
+    let cur_lanes: Vec<Vec<E256>> = (0..lanes0)
+        .into_par_iter()
+        .map(|m| {
+            committed_k.witness[m * msg_len0..(m + 1) * msg_len0]
+                .iter()
+                .map(|&v| E256::from(v))
+                .collect()
+        })
+        .collect();
+    prove_whir_decider_core(
+        cfg,
+        ntt,
+        &committed_k.claim.root,
+        point,
+        value,
+        cur_lanes,
+        &committed_k.tree,
+        &committed_k.leaf_bytes,
+        tr,
+    )
+}
+
+fn prove_whir_decider_core(
+    cfg: &WhirConfig,
+    ntt: &AdditiveNtt,
+    root0: &Digest384,
+    point0: &[E256],
+    value0: E256,
+    mut cur_lanes: Vec<Vec<E256>>,
+    l0_tree: &MerkleTree,
+    l0_leaf_bytes: &[u8],
+    tr: &mut Transcript,
+) -> WhirProof {
+    let levels = cfg.folds.len();
+    let k0 = cfg.folds[0];
+    let lanes0 = 1usize << k0;
+    assert_eq!(point0.len(), cfg.mu);
+
+    // Seed transcript with accumulated claim
+    tr.absorb_digest(root0);
+    for &c in point0 {
+        tr.absorb_e256(c);
+    }
+    tr.absorb_e256(value0);
+
+    // Build Level 0 initial weight matrix:
+    // `weights[m][j] = eq(point0[0..k0], m) * eq(point0[k0..mu], j)`.
+    let eq_lane0 = eq_table_e256(&point0[..k0]);
+    let eq_msg0 = eq_table_e256(&point0[k0..]);
     let mut cur_weights: Vec<Vec<E256>> = (0..lanes0)
         .into_par_iter()
         .map(|m| {
@@ -636,7 +780,7 @@ pub fn prove_whir_decider(
             eq_msg0.iter().map(|&ej| em * ej).collect()
         })
         .collect();
-    let mut cur_claim = acc.claim.value;
+    let mut cur_claim = value0;
 
     let mut owned_tree: Option<(MerkleTree, Vec<u8>)> = None;
     let mut cur_mu = cfg.mu;
@@ -759,7 +903,7 @@ pub fn prove_whir_decider(
         );
 
         let (tree_ref, bytes_ref): (&MerkleTree, &[u8]) = match &owned_tree {
-            None => (&acc.tree, &acc.leaf_bytes),
+            None => (l0_tree, l0_leaf_bytes),
             Some((t, b)) => (t, b),
         };
 
@@ -912,7 +1056,8 @@ pub fn prove_whir_decider(
                 v
             };
             for (bi, &blk) in queries.iter().enumerate() {
-                let full_row = decode_e256_row(leaf_lookup[&blk], s * lanes_cnt);
+                let full_row =
+                    decode_row_l0_or_e256(leaf_lookup[&blk], s * lanes_cnt, cfg.l0_base_field);
                 let mut blk_acc = E256::ZERO;
                 let mut x = x_bases[bi];
                 for r in 0..s {
@@ -957,7 +1102,11 @@ pub fn prove_whir_decider(
             for (&q, &qw) in queries.iter().zip(&query_weights) {
                 let x = K(q as u64);
                 let what = subspace.at_k(x);
-                let row = decode_e256_row(leaf_lookup[&q], 1 << k);
+                let row = decode_row_l0_or_e256(
+                    leaf_lookup[&q],
+                    1 << k,
+                    level == 0 && cfg.l0_base_field,
+                );
                 let folded_val = fold_row_e256(row, x, &rounds);
                 let corr = novel_eval_k(&high_vec, &what) * what[mu_next];
                 batched_val += qw * (folded_val + corr);
@@ -1041,6 +1190,18 @@ pub fn verify_whir_decider(
     proof: &WhirProof,
     tr: &mut Transcript,
 ) -> Result<(), &'static str> {
+    verify_whir_decider_ex(cfg, claim, proof, tr, None)
+}
+
+/// Extended WHIR verifier supporting `K`-valued L0 (`cfg.l0_base_field`) AND Merkle-Only "WARP-then-Wrap"
+/// (`collect_merkle = Some` collects all WHIR pruned Merkle trees for terminal `merkle_wrap` verification!).
+pub fn verify_whir_decider_ex(
+    cfg: &WhirConfig,
+    claim: &AccumulatedClaim,
+    proof: &WhirProof,
+    tr: &mut Transcript,
+    mut collect_merkle: Option<&mut Vec<PrunedMerklePublic>>,
+) -> Result<(), &'static str> {
     let levels = cfg.folds.len();
     if proof.intermediate.len() + 1 != levels || claim.point.len() != cfg.mu {
         return Err("WHIR shape mismatch");
@@ -1120,7 +1281,18 @@ pub fn verify_whir_decider(
         }
         let lambda = tr.challenge_e256();
 
-        if !MerkleTree::verify_pruned_padded(
+        if let Some(out_trees) = collect_merkle.as_deref_mut() {
+            let Some(pub_tree) = MerkleTree::collect_pruned_public_padded(
+                &cur_root,
+                block_len,
+                &queries,
+                leaf_stride,
+                &lvl.opening,
+            ) else {
+                return Err("WHIR intermediate leaf opening failed");
+            };
+            out_trees.push(pub_tree);
+        } else if !MerkleTree::verify_pruned_padded(
             &cur_root,
             block_len,
             &queries,
@@ -1158,7 +1330,8 @@ pub fn verify_whir_decider(
             let mut query_weights = Vec::with_capacity(total_pts);
             let mut batched = E256::ZERO;
             for (bi, &blk) in queries.iter().enumerate() {
-                let full_row = decode_e256_row(leaf_lookup[&blk], s * lanes_cnt);
+                let full_row =
+                    decode_row_l0_or_e256(leaf_lookup[&blk], s * lanes_cnt, cfg.l0_base_field);
                 let lb = lam_b_pows[bi];
                 let mut x = frs.point_at(blk, 0);
                 for r in 0..s {
@@ -1187,7 +1360,11 @@ pub fn verify_whir_decider(
             for (&q, &qw) in queries.iter().zip(&query_weights) {
                 let x = K(q as u64);
                 let what = subspace.at_k(x);
-                let row = decode_e256_row(leaf_lookup[&q], 1 << k);
+                let row = decode_row_l0_or_e256(
+                    leaf_lookup[&q],
+                    1 << k,
+                    level == 0 && cfg.l0_base_field,
+                );
                 let folded_val = fold_row_e256(row, x, &rounds);
                 let corr = novel_eval_k(&lvl.high, &what) * what[mu_next];
                 batched += qw * (folded_val + corr);
@@ -1246,9 +1423,24 @@ pub fn verify_whir_decider(
         return Err("WHIR final query grind failed");
     }
     let block_len = 1usize << (mu_final + rate_last);
-    let leaf_stride = (1usize << k_last) * 32;
+    let leaf_stride = if last_idx == 0 {
+        cfg.l0_leaf_stride()
+    } else {
+        (1usize << k_last) * 32
+    };
     let queries = tr.challenge_indices(block_len, cfg.queries[last_idx]);
-    if !MerkleTree::verify_pruned(&cur_root, block_len, &queries, leaf_stride, &fl.opening) {
+    if let Some(out_trees) = collect_merkle.as_deref_mut() {
+        let Some(pub_tree) = MerkleTree::collect_pruned_public_padded(
+            &cur_root,
+            block_len,
+            &queries,
+            leaf_stride,
+            &fl.opening,
+        ) else {
+            return Err("WHIR final leaf opening failed");
+        };
+        out_trees.push(pub_tree);
+    } else if !MerkleTree::verify_pruned(&cur_root, block_len, &queries, leaf_stride, &fl.opening) {
         return Err("WHIR final Merkle opening failed");
     }
     let mut leaf_lookup = std::collections::HashMap::with_capacity(fl.opening.leaves.len());
@@ -1259,7 +1451,11 @@ pub fn verify_whir_decider(
     for &q in &queries {
         let x = K(q as u64);
         let what = subspace.at_k(x);
-        let row = decode_e256_row(leaf_lookup[&q], 1 << k_last);
+        let row = decode_row_l0_or_e256(
+            leaf_lookup[&q],
+            1 << k_last,
+            last_idx == 0 && cfg.l0_base_field,
+        );
         let folded_val = fold_row_e256(row, x, &rounds);
         if folded_val != novel_eval_k(&fl.folded, &what) {
             return Err("WHIR final query consistency failed");

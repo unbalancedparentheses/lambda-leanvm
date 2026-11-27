@@ -42,6 +42,8 @@ pub const SLOT_PREV1: usize = 29;
 pub const SLOT_SEL45: usize = 30;
 pub const SLOT_SEL67: usize = 31;
 pub const SLOT_MID_BASE: usize = 32;
+/// Base slot for 6-lane (384-bit) Keccak-384 output digests in `merkle_wrap` (`slots 25..31`).
+pub const SLOT_WRAP_OUT_BASE: usize = 25;
 
 /// Build the exact `2^{b + 6}` `K`-element committed polynomial `Q_batch` from a `DirectXmssBatchTrace`.
 /// Ensures `padded_perms >= 16` (`b >= 4`) so 16-permutation RMFE packs are well-defined.
@@ -317,41 +319,6 @@ fn eval_poly47_e256(coeffs: &[E256; 47], tau: E256) -> E256 {
     acc
 }
 
-/// 6-byte L1/L2 LUT for evaluating any degree-46 binary polynomial `u64` at `tau in E256`
-/// in just 6 XORs (`ZERO` field multiplications!).
-struct Poly47TauLut {
-    bytes: Vec<[E256; 256]>,
-}
-
-impl Poly47TauLut {
-    fn new(tau_pows: &[E256; 47]) -> Self {
-        let mut bytes = vec![[E256::ZERO; 256]; 6];
-        for b in 0..6 {
-            for bit in 0..8 {
-                let deg = b * 8 + bit;
-                if deg < 47 {
-                    let v = tau_pows[deg];
-                    let stride = 1 << bit;
-                    for j in 0..stride {
-                        bytes[b][stride + j] = bytes[b][j] + v;
-                    }
-                }
-            }
-        }
-        Self { bytes }
-    }
-
-    #[inline(always)]
-    fn eval(&self, poly: u64) -> E256 {
-        self.bytes[0][(poly & 0xff) as usize]
-            + self.bytes[1][((poly >> 8) & 0xff) as usize]
-            + self.bytes[2][((poly >> 16) & 0xff) as usize]
-            + self.bytes[3][((poly >> 24) & 0xff) as usize]
-            + self.bytes[4][((poly >> 32) & 0xff) as usize]
-            + self.bytes[5][((poly >> 40) & 0x7f) as usize]
-    }
-}
-
 /// 2-byte LUT for evaluating `phi(u: u16)(tau)` in 2 XORs!
 struct Mask16TauLut {
     lo: Vec<E256>,
@@ -477,22 +444,664 @@ pub fn keccak_linear_transpose_e256(lam_b: &[E256]) -> Vec<E256> {
 
 /// Bit-transpose 16 Keccak states (`[u64; 25]`) into `[u16; 1600]` where bit `i` of `out[64*lane + z]`
 /// is bit `z` of `states[i][lane]`.
+/// Uses branchless SSE2 `_mm_movemask_epi8` (128 instructions/lane, ~10x faster than scalar bit loop!).
 #[inline]
 fn transpose_16_states(states: &[[u64; 25]; 16]) -> [u16; 1600] {
-    let mut out = [0u16; 1600];
-    for lane in 0..25 {
-        let base = lane << 6;
-        for i in 0..16 {
-            let mut w = states[i][lane];
-            let bit_mask = 1u16 << i;
-            while w != 0 {
-                let z = w.trailing_zeros() as usize;
-                out[base + z] |= bit_mask;
-                w &= w - 1;
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use core::arch::x86_64::{_mm_add_epi8, _mm_loadu_si128, _mm_movemask_epi8};
+        let mut out = [0u16; 1600];
+        for lane in 0..25 {
+            let base = lane << 6;
+            for byte_idx in 0..8 {
+                let shift = byte_idx * 8;
+                let bytes: [u8; 16] = core::array::from_fn(|i| ((states[i][lane] >> shift) & 0xff) as u8);
+                let mut v = _mm_loadu_si128(bytes.as_ptr() as *const _);
+                for bit in (0..8).rev() {
+                    out[base + shift + bit] = _mm_movemask_epi8(v) as u16;
+                    v = _mm_add_epi8(v, v);
+                }
+            }
+        }
+        out
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let mut out = [0u16; 1600];
+        for lane in 0..25 {
+            let base = lane << 6;
+            for i in 0..16 {
+                let mut w = states[i][lane];
+                let bit_mask = 1u16 << i;
+                while w != 0 {
+                    let z = w.trailing_zeros() as usize;
+                    out[base + z] |= bit_mask;
+                    w &= w - 1;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Build `M4RI-8` lookup tables (`num_groups` tables of `256` `E256` entries = `8 KiB` per group,
+/// fits 100% inside Zen-5 L1 cache!) for `lam[0..num_groups * 8]`.
+fn build_lam_m4ri8_lut(lam: &[E256], num_groups: usize) -> Vec<[E256; 256]> {
+    let mut luts = vec![[E256::ZERO; 256]; num_groups];
+    for g in 0..num_groups {
+        let base = g * 8;
+        let tab = &mut luts[g];
+        for bit in 0..8 {
+            let v = lam[base + bit];
+            let stride = 1 << bit;
+            for j in 0..stride {
+                tab[stride + j] = tab[j] + v;
             }
         }
     }
-    out
+    luts
+}
+
+/// Fast `8 × 47` bit-matrix transpose: given `polys[0..8]` (8 degree-46 binary polynomials),
+/// writes `masks[deg]` = 8-bit mask whose bit `k` is bit `deg` of `polys[k]`.
+/// Uses SSE2 `_mm_movemask_epi8` extracting 2 degrees per instruction (24 movemasks total!).
+#[inline(always)]
+fn transpose_8x47_polys(polys: &[u64; 8], masks: &mut [u8; 48]) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use core::arch::x86_64::{_mm_add_epi8, _mm_loadu_si128, _mm_movemask_epi8};
+        for pair in 0..3 {
+            let b_lo = pair * 2;
+            let b_hi = b_lo + 1;
+            let sh_lo = b_lo * 8;
+            let sh_hi = b_hi * 8;
+            let buf: [u8; 16] = [
+                (polys[0] >> sh_lo) as u8,
+                (polys[1] >> sh_lo) as u8,
+                (polys[2] >> sh_lo) as u8,
+                (polys[3] >> sh_lo) as u8,
+                (polys[4] >> sh_lo) as u8,
+                (polys[5] >> sh_lo) as u8,
+                (polys[6] >> sh_lo) as u8,
+                (polys[7] >> sh_lo) as u8,
+                (polys[0] >> sh_hi) as u8,
+                (polys[1] >> sh_hi) as u8,
+                (polys[2] >> sh_hi) as u8,
+                (polys[3] >> sh_hi) as u8,
+                (polys[4] >> sh_hi) as u8,
+                (polys[5] >> sh_hi) as u8,
+                (polys[6] >> sh_hi) as u8,
+                (polys[7] >> sh_hi) as u8,
+            ];
+            let mut v = _mm_loadu_si128(buf.as_ptr() as *const _);
+            for bit in (0..8).rev() {
+                let mm = _mm_movemask_epi8(v) as u32;
+                masks[sh_lo + bit] = (mm & 0xff) as u8;
+                masks[sh_hi + bit] = ((mm >> 8) & 0xff) as u8;
+                v = _mm_add_epi8(v, v);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        for deg in 0..47 {
+            let mut m = 0u8;
+            for k in 0..8 {
+                if ((polys[k] >> deg) & 1) != 0 {
+                    m |= 1u8 << k;
+                }
+            }
+            masks[deg] = m;
+        }
+    }
+}
+
+/// Compute 4 RMFE `Chi` polynomials `clmul(one_poly, s0) ^ clmul(one_poly ^ s1, s2)` in parallel
+/// using 2 AVX-512 `vpclmulqdq` instructions (with scalar fallback).
+#[inline(always)]
+fn rmfe_chi_polys_4(one_poly: u32, s0: [u32; 4], s1: [u32; 4], s2: [u32; 4]) -> [u64; 4] {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq"
+    ))]
+    unsafe {
+        use core::arch::x86_64::{
+            _mm512_clmulepi64_epi128, _mm512_set_epi64, _mm512_set1_epi64, _mm512_storeu_si512,
+            _mm512_xor_si512,
+        };
+        let vone = _mm512_set1_epi64(one_poly as i64);
+        let vs0 = _mm512_set_epi64(
+            0, s0[3] as i64, 0, s0[2] as i64, 0, s0[1] as i64, 0, s0[0] as i64,
+        );
+        let vs1 = _mm512_set_epi64(
+            0,
+            (one_poly ^ s1[3]) as i64,
+            0,
+            (one_poly ^ s1[2]) as i64,
+            0,
+            (one_poly ^ s1[1]) as i64,
+            0,
+            (one_poly ^ s1[0]) as i64,
+        );
+        let vs2 = _mm512_set_epi64(
+            0, s2[3] as i64, 0, s2[2] as i64, 0, s2[1] as i64, 0, s2[0] as i64,
+        );
+        let p = _mm512_xor_si512(
+            _mm512_clmulepi64_epi128::<0x00>(vone, vs0),
+            _mm512_clmulepi64_epi128::<0x00>(vs1, vs2),
+        );
+        let mut tmp = [0u64; 8];
+        _mm512_storeu_si512(tmp.as_mut_ptr() as *mut _, p);
+        [tmp[0], tmp[2], tmp[4], tmp[6]]
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq"
+    )))]
+    {
+        core::array::from_fn(|k| {
+            clmul(one_poly as u64, s0[k] as u64) as u64
+                ^ clmul((one_poly ^ s1[k]) as u64, s2[k] as u64) as u64
+        })
+    }
+}
+
+/// Compute 4 quadratic cross-term polynomials `p2[k] = clmul(db[k], dc[k])` in 1 AVX-512 `VPCLMULQDQ`!
+#[inline(always)]
+fn rmfe_p2_polys_4(db: [u32; 4], dc: [u32; 4]) -> [u64; 4] {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq"
+    ))]
+    unsafe {
+        use core::arch::x86_64::{
+            _mm512_clmulepi64_epi128, _mm512_set_epi64, _mm512_storeu_si512,
+        };
+        let vdb = _mm512_set_epi64(
+            0, db[3] as i64, 0, db[2] as i64, 0, db[1] as i64, 0, db[0] as i64,
+        );
+        let vdc = _mm512_set_epi64(
+            0, dc[3] as i64, 0, dc[2] as i64, 0, dc[1] as i64, 0, dc[0] as i64,
+        );
+        let p = _mm512_clmulepi64_epi128::<0x00>(vdb, vdc);
+        let mut tmp = [0u64; 8];
+        _mm512_storeu_si512(tmp.as_mut_ptr() as *mut _, p);
+        [tmp[0], tmp[2], tmp[4], tmp[6]]
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq"
+    )))]
+    {
+        core::array::from_fn(|k| clmul(db[k] as u64, dc[k] as u64) as u64)
+    }
+}
+
+/// Cache-tiled L1-resident `M4RI-8` + `VPCLMULQDQ` computation of `G_d(X)` (`[E256; 47]`):
+/// Processes tiles of 16 half-packs (`24 KiB` tile + `8 KiB` LUT = `32 KiB` < Zen-5 `48 KiB` L1d!)
+/// with `g in 0..num_groups` outer so each `8 KiB` `LAM_LUT[g]` stays pinned in L1 cache.
+/// When `g_pack_out` is `Some`, also writes each pack's degree-46 polynomial `G_pack[p]` for
+/// zero-recompute reuse in Round 0 (`5b`)!
+fn compute_g_poly_m4ri8_ex(
+    packs: &[[u16; 1600]],
+    eq_hp: &[E256],
+    lam_lut: &[[E256; 256]],
+    num_groups: usize,
+    one_poly: u32,
+    mut g_pack_out: Option<&mut [[E256; 47]]>,
+) -> [E256; 47] {
+    let along1_g: Vec<[usize; 8]> = (0..num_groups)
+        .map(|g| core::array::from_fn(|k| along_x(g * 8 + k, 1)))
+        .collect();
+    let along2_g: Vec<[usize; 8]> = (0..num_groups)
+        .map(|g| core::array::from_fn(|k| along_x(g * 8 + k, 2)))
+        .collect();
+
+    const TILE: usize = 16;
+    let n = packs.len();
+
+    if let Some(out_buf) = g_pack_out.as_deref_mut() {
+        debug_assert_eq!(out_buf.len(), n);
+        out_buf
+            .par_chunks_mut(TILE)
+            .enumerate()
+            .fold(
+                || [E256::ZERO; 47],
+                |mut acc, (tid, tile_g)| {
+                    let start = tid * TILE;
+                    let len = tile_g.len();
+                    for dst in tile_g.iter_mut() {
+                        *dst = [E256::ZERO; 47];
+                    }
+                    let mut masks = [0u8; 48];
+
+                    for g in 0..num_groups {
+                        let base = g * 8;
+                        let a1 = &along1_g[g];
+                        let a2 = &along2_g[g];
+                        let lut = &lam_lut[g];
+                        for t in 0..len {
+                            let bits = &packs[start + t];
+                            let s0_lo = [
+                                rmfe_emb(bits[base]),
+                                rmfe_emb(bits[base + 1]),
+                                rmfe_emb(bits[base + 2]),
+                                rmfe_emb(bits[base + 3]),
+                            ];
+                            let s1_lo = [
+                                rmfe_emb(bits[a1[0]]),
+                                rmfe_emb(bits[a1[1]]),
+                                rmfe_emb(bits[a1[2]]),
+                                rmfe_emb(bits[a1[3]]),
+                            ];
+                            let s2_lo = [
+                                rmfe_emb(bits[a2[0]]),
+                                rmfe_emb(bits[a2[1]]),
+                                rmfe_emb(bits[a2[2]]),
+                                rmfe_emb(bits[a2[3]]),
+                            ];
+                            let p_lo = rmfe_chi_polys_4(one_poly, s0_lo, s1_lo, s2_lo);
+
+                            let s0_hi = [
+                                rmfe_emb(bits[base + 4]),
+                                rmfe_emb(bits[base + 5]),
+                                rmfe_emb(bits[base + 6]),
+                                rmfe_emb(bits[base + 7]),
+                            ];
+                            let s1_hi = [
+                                rmfe_emb(bits[a1[4]]),
+                                rmfe_emb(bits[a1[5]]),
+                                rmfe_emb(bits[a1[6]]),
+                                rmfe_emb(bits[a1[7]]),
+                            ];
+                            let s2_hi = [
+                                rmfe_emb(bits[a2[4]]),
+                                rmfe_emb(bits[a2[5]]),
+                                rmfe_emb(bits[a2[6]]),
+                                rmfe_emb(bits[a2[7]]),
+                            ];
+                            let p_hi = rmfe_chi_polys_4(one_poly, s0_hi, s1_hi, s2_hi);
+
+                            let polys = [
+                                p_lo[0], p_lo[1], p_lo[2], p_lo[3], p_hi[0], p_hi[1], p_hi[2],
+                                p_hi[3],
+                            ];
+                            transpose_8x47_polys(&polys, &mut masks);
+
+                            let dst = &mut tile_g[t];
+                            for deg in 0..47 {
+                                dst[deg] += lut[masks[deg] as usize];
+                            }
+                        }
+                    }
+
+                    for t in 0..len {
+                        let eq_w = eq_hp[start + t];
+                        let eq_w4 = E256x4::splat(eq_w);
+                        let src = &tile_g[t];
+                        for blk in 0..11 {
+                            let b0 = blk * 4;
+                            let prod = E256x4::from_slice(&src[b0..]).mul(eq_w4).to_array();
+                            acc[b0] += prod[0];
+                            acc[b0 + 1] += prod[1];
+                            acc[b0 + 2] += prod[2];
+                            acc[b0 + 3] += prod[3];
+                        }
+                        for deg in 44..47 {
+                            acc[deg] += eq_w * src[deg];
+                        }
+                    }
+                    acc
+                },
+            )
+            .reduce(
+                || [E256::ZERO; 47],
+                |mut a, b| {
+                    for deg in 0..47 {
+                        a[deg] += b[deg];
+                    }
+                    a
+                },
+            )
+    } else {
+        let num_tiles = n.div_ceil(TILE);
+        (0..num_tiles)
+            .into_par_iter()
+            .fold(
+                || [E256::ZERO; 47],
+                |mut acc, tid| {
+                    let start = tid * TILE;
+                    let len = (n - start).min(TILE);
+                    let mut tile_g = vec![[E256::ZERO; 47]; len];
+                    let mut masks = [0u8; 48];
+
+                    for g in 0..num_groups {
+                        let base = g * 8;
+                        let a1 = &along1_g[g];
+                        let a2 = &along2_g[g];
+                        let lut = &lam_lut[g];
+                        for t in 0..len {
+                            let bits = &packs[start + t];
+                            let s0_lo = [
+                                rmfe_emb(bits[base]),
+                                rmfe_emb(bits[base + 1]),
+                                rmfe_emb(bits[base + 2]),
+                                rmfe_emb(bits[base + 3]),
+                            ];
+                            let s1_lo = [
+                                rmfe_emb(bits[a1[0]]),
+                                rmfe_emb(bits[a1[1]]),
+                                rmfe_emb(bits[a1[2]]),
+                                rmfe_emb(bits[a1[3]]),
+                            ];
+                            let s2_lo = [
+                                rmfe_emb(bits[a2[0]]),
+                                rmfe_emb(bits[a2[1]]),
+                                rmfe_emb(bits[a2[2]]),
+                                rmfe_emb(bits[a2[3]]),
+                            ];
+                            let p_lo = rmfe_chi_polys_4(one_poly, s0_lo, s1_lo, s2_lo);
+
+                            let s0_hi = [
+                                rmfe_emb(bits[base + 4]),
+                                rmfe_emb(bits[base + 5]),
+                                rmfe_emb(bits[base + 6]),
+                                rmfe_emb(bits[base + 7]),
+                            ];
+                            let s1_hi = [
+                                rmfe_emb(bits[a1[4]]),
+                                rmfe_emb(bits[a1[5]]),
+                                rmfe_emb(bits[a1[6]]),
+                                rmfe_emb(bits[a1[7]]),
+                            ];
+                            let s2_hi = [
+                                rmfe_emb(bits[a2[4]]),
+                                rmfe_emb(bits[a2[5]]),
+                                rmfe_emb(bits[a2[6]]),
+                                rmfe_emb(bits[a2[7]]),
+                            ];
+                            let p_hi = rmfe_chi_polys_4(one_poly, s0_hi, s1_hi, s2_hi);
+
+                            let polys = [
+                                p_lo[0], p_lo[1], p_lo[2], p_lo[3], p_hi[0], p_hi[1], p_hi[2],
+                                p_hi[3],
+                            ];
+                            transpose_8x47_polys(&polys, &mut masks);
+
+                            let dst = &mut tile_g[t];
+                            for deg in 0..47 {
+                                dst[deg] += lut[masks[deg] as usize];
+                            }
+                        }
+                    }
+
+                    for t in 0..len {
+                        let eq_w = eq_hp[start + t];
+                        let eq_w4 = E256x4::splat(eq_w);
+                        let src = &tile_g[t];
+                        for blk in 0..11 {
+                            let b0 = blk * 4;
+                            let prod = E256x4::from_slice(&src[b0..]).mul(eq_w4).to_array();
+                            acc[b0] += prod[0];
+                            acc[b0 + 1] += prod[1];
+                            acc[b0 + 2] += prod[2];
+                            acc[b0 + 3] += prod[3];
+                        }
+                        for deg in 44..47 {
+                            acc[deg] += eq_w * src[deg];
+                        }
+                    }
+                    acc
+                },
+            )
+            .reduce(
+                || [E256::ZERO; 47],
+                |mut a, b| {
+                    for deg in 0..47 {
+                        a[deg] += b[deg];
+                    }
+                    a
+                },
+            )
+    }
+}
+
+fn compute_g_poly_m4ri8(
+    packs: &[[u16; 1600]],
+    eq_hp: &[E256],
+    lam_lut: &[[E256; 256]],
+    num_groups: usize,
+    one_poly: u32,
+) -> [E256; 47] {
+    compute_g_poly_m4ri8_ex(packs, eq_hp, lam_lut, num_groups, one_poly, None)
+}
+
+/// Cache-tiled L1-resident `M4RI-8` + `VPCLMULQDQ` computation of the Round-0 (`5b`) quadratic
+/// cross-term `sum_p w[p] * (sum_j lam[j] * clmul(db[j], dc[j]))` (1 `VPCLMULQDQ` per 4 bits,
+/// ZERO `E256` multiplications inside the `j` loop!).
+fn compute_p2_poly_m4ri8_single(
+    b0_packs: &[[u16; 1600]],
+    b1_packs: &[[u16; 1600]],
+    w_p: &[E256],
+    lam_lut: &[[E256; 256]],
+    num_groups: usize,
+) -> [E256; 47] {
+    let along1_g: Vec<[usize; 8]> = (0..num_groups)
+        .map(|g| core::array::from_fn(|k| along_x(g * 8 + k, 1)))
+        .collect();
+    let along2_g: Vec<[usize; 8]> = (0..num_groups)
+        .map(|g| core::array::from_fn(|k| along_x(g * 8 + k, 2)))
+        .collect();
+
+    const TILE: usize = 16;
+    let n = b0_packs.len();
+    let num_tiles = n.div_ceil(TILE);
+
+    (0..num_tiles)
+        .into_par_iter()
+        .fold(
+            || [E256::ZERO; 47],
+            |mut acc, tid| {
+                let start = tid * TILE;
+                let len = (n - start).min(TILE);
+                let mut tile_p = vec![[E256::ZERO; 47]; len];
+                let mut masks = [0u8; 48];
+
+                for g in 0..num_groups {
+                    let a1 = &along1_g[g];
+                    let a2 = &along2_g[g];
+                    let lut = &lam_lut[g];
+                    for t in 0..len {
+                        let b0 = &b0_packs[start + t];
+                        let b1 = &b1_packs[start + t];
+                        let db_lo = [
+                            rmfe_emb(b0[a1[0]] ^ b1[a1[0]]),
+                            rmfe_emb(b0[a1[1]] ^ b1[a1[1]]),
+                            rmfe_emb(b0[a1[2]] ^ b1[a1[2]]),
+                            rmfe_emb(b0[a1[3]] ^ b1[a1[3]]),
+                        ];
+                        let dc_lo = [
+                            rmfe_emb(b0[a2[0]] ^ b1[a2[0]]),
+                            rmfe_emb(b0[a2[1]] ^ b1[a2[1]]),
+                            rmfe_emb(b0[a2[2]] ^ b1[a2[2]]),
+                            rmfe_emb(b0[a2[3]] ^ b1[a2[3]]),
+                        ];
+                        let p_lo = rmfe_p2_polys_4(db_lo, dc_lo);
+
+                        let db_hi = [
+                            rmfe_emb(b0[a1[4]] ^ b1[a1[4]]),
+                            rmfe_emb(b0[a1[5]] ^ b1[a1[5]]),
+                            rmfe_emb(b0[a1[6]] ^ b1[a1[6]]),
+                            rmfe_emb(b0[a1[7]] ^ b1[a1[7]]),
+                        ];
+                        let dc_hi = [
+                            rmfe_emb(b0[a2[4]] ^ b1[a2[4]]),
+                            rmfe_emb(b0[a2[5]] ^ b1[a2[5]]),
+                            rmfe_emb(b0[a2[6]] ^ b1[a2[6]]),
+                            rmfe_emb(b0[a2[7]] ^ b1[a2[7]]),
+                        ];
+                        let p_hi = rmfe_p2_polys_4(db_hi, dc_hi);
+
+                        let polys = [
+                            p_lo[0], p_lo[1], p_lo[2], p_lo[3], p_hi[0], p_hi[1], p_hi[2], p_hi[3],
+                        ];
+                        transpose_8x47_polys(&polys, &mut masks);
+
+                        let dst = &mut tile_p[t];
+                        for deg in 0..47 {
+                            dst[deg] += lut[masks[deg] as usize];
+                        }
+                    }
+                }
+
+                for t in 0..len {
+                    let w = w_p[start + t];
+                    let w4 = E256x4::splat(w);
+                    let src = &tile_p[t];
+                    for blk in 0..11 {
+                        let b0 = blk * 4;
+                        let prod = E256x4::from_slice(&src[b0..]).mul(w4).to_array();
+                        acc[b0] += prod[0];
+                        acc[b0 + 1] += prod[1];
+                        acc[b0 + 2] += prod[2];
+                        acc[b0 + 3] += prod[3];
+                    }
+                    for deg in 44..47 {
+                        acc[deg] += w * src[deg];
+                    }
+                }
+                acc
+            },
+        )
+        .reduce(
+            || [E256::ZERO; 47],
+            |mut a, b| {
+                for deg in 0..47 {
+                    a[deg] += b[deg];
+                }
+                a
+            },
+        )
+}
+
+/// Dual-weight (`ex`, `ex1`) version of `compute_p2_poly_m4ri8_single` for layers `d >= 1`
+/// (computes both `sum_p ex[p] * p2_poly[p]` and `sum_p ex1[p] * p2_poly[p]` in ONE single pass!).
+fn compute_p2_poly_m4ri8_dual(
+    b0_packs: &[[u16; 1600]],
+    b1_packs: &[[u16; 1600]],
+    eq_hp: &[E256],
+    lam_lut: &[[E256; 256]],
+    num_groups: usize,
+) -> ([E256; 47], [E256; 47]) {
+    let along1_g: Vec<[usize; 8]> = (0..num_groups)
+        .map(|g| core::array::from_fn(|k| along_x(g * 8 + k, 1)))
+        .collect();
+    let along2_g: Vec<[usize; 8]> = (0..num_groups)
+        .map(|g| core::array::from_fn(|k| along_x(g * 8 + k, 2)))
+        .collect();
+
+    const TILE: usize = 16;
+    let half0 = b0_packs.len();
+    let num_tiles = half0.div_ceil(TILE);
+
+    (0..num_tiles)
+        .into_par_iter()
+        .fold(
+            || ([E256::ZERO; 47], [E256::ZERO; 47]),
+            |(mut acc_x, mut acc_x1), tid| {
+                let start = tid * TILE;
+                let len = (half0 - start).min(TILE);
+                let mut tile_p = vec![[E256::ZERO; 47]; len];
+                let mut masks = [0u8; 48];
+
+                for g in 0..num_groups {
+                    let a1 = &along1_g[g];
+                    let a2 = &along2_g[g];
+                    let lut = &lam_lut[g];
+                    for t in 0..len {
+                        let b0 = &b0_packs[start + t];
+                        let b1 = &b1_packs[start + t];
+                        let db_lo = [
+                            rmfe_emb(b0[a1[0]] ^ b1[a1[0]]),
+                            rmfe_emb(b0[a1[1]] ^ b1[a1[1]]),
+                            rmfe_emb(b0[a1[2]] ^ b1[a1[2]]),
+                            rmfe_emb(b0[a1[3]] ^ b1[a1[3]]),
+                        ];
+                        let dc_lo = [
+                            rmfe_emb(b0[a2[0]] ^ b1[a2[0]]),
+                            rmfe_emb(b0[a2[1]] ^ b1[a2[1]]),
+                            rmfe_emb(b0[a2[2]] ^ b1[a2[2]]),
+                            rmfe_emb(b0[a2[3]] ^ b1[a2[3]]),
+                        ];
+                        let p_lo = rmfe_p2_polys_4(db_lo, dc_lo);
+
+                        let db_hi = [
+                            rmfe_emb(b0[a1[4]] ^ b1[a1[4]]),
+                            rmfe_emb(b0[a1[5]] ^ b1[a1[5]]),
+                            rmfe_emb(b0[a1[6]] ^ b1[a1[6]]),
+                            rmfe_emb(b0[a1[7]] ^ b1[a1[7]]),
+                        ];
+                        let dc_hi = [
+                            rmfe_emb(b0[a2[4]] ^ b1[a2[4]]),
+                            rmfe_emb(b0[a2[5]] ^ b1[a2[5]]),
+                            rmfe_emb(b0[a2[6]] ^ b1[a2[6]]),
+                            rmfe_emb(b0[a2[7]] ^ b1[a2[7]]),
+                        ];
+                        let p_hi = rmfe_p2_polys_4(db_hi, dc_hi);
+
+                        let polys = [
+                            p_lo[0], p_lo[1], p_lo[2], p_lo[3], p_hi[0], p_hi[1], p_hi[2], p_hi[3],
+                        ];
+                        transpose_8x47_polys(&polys, &mut masks);
+
+                        let dst = &mut tile_p[t];
+                        for deg in 0..47 {
+                            dst[deg] += lut[masks[deg] as usize];
+                        }
+                    }
+                }
+
+                for t in 0..len {
+                    let p = start + t;
+                    let (e0, e1) = (eq_hp[p], eq_hp[p + half0]);
+                    let de = e0 + e1;
+                    let ex = e0 + de.times_x();
+                    let ex1 = ex + de;
+                    let ex4 = E256x4::splat(ex);
+                    let ex1_4 = E256x4::splat(ex1);
+                    let src = &tile_p[t];
+                    for blk in 0..11 {
+                        let b0 = blk * 4;
+                        let sv = E256x4::from_slice(&src[b0..]);
+                        let px = sv.mul(ex4).to_array();
+                        let px1 = sv.mul(ex1_4).to_array();
+                        for k in 0..4 {
+                            acc_x[b0 + k] += px[k];
+                            acc_x1[b0 + k] += px1[k];
+                        }
+                    }
+                    for deg in 44..47 {
+                        acc_x[deg] += ex * src[deg];
+                        acc_x1[deg] += ex1 * src[deg];
+                    }
+                }
+                (acc_x, acc_x1)
+            },
+        )
+        .reduce(
+            || ([E256::ZERO; 47], [E256::ZERO; 47]),
+            |(mut ax, mut ax1), (bx, bx1)| {
+                for deg in 0..47 {
+                    ax[deg] += bx[deg];
+                    ax1[deg] += bx1[deg];
+                }
+                (ax, ax1)
+            },
+        )
 }
 
 // =============================================================================
@@ -600,6 +1209,15 @@ pub struct GkrLayerProof {
     pub evals: [E256; 3],
 }
 
+/// Output digest width mode for Depth-12 Standard 24-Round Keccak-f[1600] GKR:
+/// - `Xmss2Lanes`: 128-bit digest (`output_state[0..2]` at slots `26..28`, ZERO mask sumcheck)
+/// - `Keccak384_6Lanes`: 384-bit Keccak-384 digest (`output_state[0..6]` at slots `25..31`, 3-round mask sumcheck)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GkrOutMode {
+    Xmss2Lanes,
+    Keccak384_6Lanes,
+}
+
 #[derive(Clone, Debug)]
 pub struct KeccakGkrProof {
     /// Claimed half-0 (`mid_state`) initial value before 5-round mask sumcheck.
@@ -608,7 +1226,11 @@ pub struct KeccakGkrProof {
     pub mid_mask_sc: Vec<Deg2Msg>,
     /// 64 bit-slice evaluations of `mid_state` at `p_mid`.
     pub s_mid: [E256; 64],
-    /// 64 bit-slice evaluations of `output_state[0..2]` at `p_out`.
+    /// Claimed half-1 (`output_state[0..6]`) value before 3-round mask sumcheck (only used in `Keccak384_6Lanes`).
+    pub c_out: E256,
+    /// 3-round degree-2 sumcheck masking `o in 1..=6` in slots `24..32` (empty in `Xmss2Lanes`, len 3 in `Keccak384_6Lanes`).
+    pub out_mask_sc: Vec<Deg2Msg>,
+    /// 64 bit-slice evaluations of `output_state` at `p_out`.
     pub s_out: [E256; 64],
     /// 12 GKR layers (layer `d` proves rounds `11 - d` of half 0 AND `23 - d` of half 1).
     pub layers: Vec<GkrLayerProof>,
@@ -620,6 +1242,10 @@ pub struct KeccakGkrProof {
 
 impl KeccakGkrProof {
     pub fn write(&self, w: &mut ByteWriter) {
+        self.write_with_mode(w, GkrOutMode::Xmss2Lanes);
+    }
+
+    pub fn write_with_mode(&self, w: &mut ByteWriter, mode: GkrOutMode) {
         w.write_e256(self.c_mid);
         w.write_u32(self.mid_mask_sc.len() as u32);
         for m in &self.mid_mask_sc {
@@ -627,6 +1253,13 @@ impl KeccakGkrProof {
         }
         for &v in &self.s_mid {
             w.write_e256(v);
+        }
+        if mode == GkrOutMode::Keccak384_6Lanes {
+            w.write_e256(self.c_out);
+            w.write_u32(self.out_mask_sc.len() as u32);
+            for m in &self.out_mask_sc {
+                m.write(w);
+            }
         }
         for &v in &self.s_out {
             w.write_e256(v);
@@ -654,6 +1287,14 @@ impl KeccakGkrProof {
     }
 
     pub fn read(r: &mut ByteReader<'_>, b: usize) -> Result<Self, CodecError> {
+        Self::read_with_mode(r, b, GkrOutMode::Xmss2Lanes)
+    }
+
+    pub fn read_with_mode(
+        r: &mut ByteReader<'_>,
+        b: usize,
+        mode: GkrOutMode,
+    ) -> Result<Self, CodecError> {
         let c_mid = r.read_e256()?;
         let mid_len = r.read_u32()? as usize;
         if mid_len != 5 {
@@ -667,6 +1308,20 @@ impl KeccakGkrProof {
         for v in &mut s_mid {
             *v = r.read_e256()?;
         }
+        let (c_out, out_mask_sc) = if mode == GkrOutMode::Keccak384_6Lanes {
+            let co = r.read_e256()?;
+            let olen = r.read_u32()? as usize;
+            if olen != 3 {
+                return Err(CodecError::InvalidLength);
+            }
+            let mut osc = Vec::with_capacity(3);
+            for _ in 0..3 {
+                osc.push(Deg2Msg::read(r)?);
+            }
+            (co, osc)
+        } else {
+            (E256::ZERO, Vec::new())
+        };
         let mut s_out = [E256::ZERO; 64];
         for v in &mut s_out {
             *v = r.read_e256()?;
@@ -713,6 +1368,8 @@ impl KeccakGkrProof {
             c_mid,
             mid_mask_sc,
             s_mid,
+            c_out,
+            out_mask_sc,
             s_out,
             layers,
             end_sc,
@@ -734,6 +1391,7 @@ pub struct GkrBitSliceClaims {
 
 /// Evaluate all 64 bit-slices `Q_{0..63}` of `witness_k` at a single `(b + 6)`-coord point `point`.
 /// Uses `u64` bitmask accumulation (zero `E256` multiplications — pure conditional XORs!).
+#[cfg(test)]
 fn eval_64_bit_slices(witness_k: &[K], point: &[E256]) -> [E256; 64] {
     let eq = eq_table_e256(point);
     debug_assert_eq!(witness_k.len(), eq.len());
@@ -843,10 +1501,29 @@ fn fold_pack_bits_1024(witness_k: &[K], eq_pack: &[E256]) -> Vec<[E256; 64]> {
         .collect()
 }
 
-/// Run the full 12-layer Depth-12 Standard 24-Round Keccak-f[1600] GKR Prover!
+/// Run the full 12-layer Depth-12 Standard 24-Round Keccak-f[1600] GKR Prover (XMSS 2-lane 128-bit output)!
 pub fn prove_keccak_gkr(
     witness_k: &[K],
     b: usize,
+    tr: &mut Transcript,
+) -> (KeccakGkrProof, GkrBitSliceClaims) {
+    prove_keccak_gkr_mode(witness_k, b, GkrOutMode::Xmss2Lanes, tr)
+}
+
+/// Run the full 12-layer Depth-12 Standard 24-Round Keccak-f[1600] GKR Prover for Keccak-384
+/// (`output_state[0..6]` at slots `25..31`, 384-bit digests for `merkle_wrap`!).
+pub fn prove_keccak_gkr_384(
+    witness_k: &[K],
+    b: usize,
+    tr: &mut Transcript,
+) -> (KeccakGkrProof, GkrBitSliceClaims) {
+    prove_keccak_gkr_mode(witness_k, b, GkrOutMode::Keccak384_6Lanes, tr)
+}
+
+pub fn prove_keccak_gkr_mode(
+    witness_k: &[K],
+    b: usize,
+    mode: GkrOutMode,
     tr: &mut Transcript,
 ) -> (KeccakGkrProof, GkrBitSliceClaims) {
     assert!(b >= 4);
@@ -854,19 +1531,27 @@ pub fn prove_keccak_gkr(
     let n_packs = 1usize << (b - 4);
     let n_half_packs = 2 * n_packs; // `2^{b - 3}` half-packs (`seg=0` then `seg=1`)
     assert_eq!(witness_k.len(), n_perms * SLOTS_PER_PERM);
+    let (out_lanes, out_bits, out_groups) = match mode {
+        GkrOutMode::Xmss2Lanes => (2usize, 128usize, 16usize),
+        GkrOutMode::Keccak384_6Lanes => (6usize, 384usize, 48usize),
+    };
 
-    // 1. Sample initial query point for Half 0 (`mid_state[0..25]`) and Half 1 (`output_state[0..2]`).
+    // 1. Sample initial query point for Half 0 (`mid_state[0..25]`) and Half 1 (`output_state[0..out_lanes]`).
     let r_pack: Vec<E256> = (0..(b - 4)).map(|_| tr.challenge_e256()).collect();
     let r_inpack: Vec<E256> = (0..4).map(|_| tr.challenge_e256()).collect();
     let r_mid_lane: Vec<E256> = (0..5).map(|_| tr.challenge_e256()).collect();
     let r_mid_bit: Vec<E256> = (0..6).map(|_| tr.challenge_e256()).collect();
-    let r_out_lane0 = tr.challenge_e256();
+    let r_out_lane: Vec<E256> = match mode {
+        GkrOutMode::Xmss2Lanes => vec![tr.challenge_e256()],
+        GkrOutMode::Keccak384_6Lanes => (0..3).map(|_| tr.challenge_e256()).collect(),
+    };
     let r_out_bit: Vec<E256> = (0..6).map(|_| tr.challenge_e256()).collect();
     let alpha_seg = tr.challenge_e256();
 
-    // 2. Build `lambda_mid[0..1600]` and `lambda_out[0..1600]` (zero for `j >= 128`).
+    // 2. Build `lambda_mid[0..1600]` and `lambda_out[0..1600]` (zero for `j >= out_bits`).
     let eq_mid_lane = eq_table_e256(&r_mid_lane);
     let eq_mid_bit = eq_table_e256(&r_mid_bit);
+    let eq_out_lane = eq_table_e256(&r_out_lane);
     let eq_out_bit = eq_table_e256(&r_out_bit);
     let mut lambda_mid = vec![E256::ZERO; 1600];
     for lane in 0..25 {
@@ -876,16 +1561,14 @@ pub fn prove_keccak_gkr(
         }
     }
     let mut lambda_out = vec![E256::ZERO; 1600];
-    let eq_ol = [E256::ONE + r_out_lane0, r_out_lane0];
-    for lane in 0..2 {
-        let el = eq_ol[lane];
+    for lane in 0..out_lanes {
+        let el = eq_out_lane[lane];
         for z in 0..64 {
             lambda_out[(lane << 6) | z] = el * eq_out_bit[z];
         }
     }
 
-    // 3. Initial Half-0 (`mid_state`) claim via exact 5-round degree-2 sumcheck over `lane in 0..32`
-    //    (masks out lanes `25..32` without assuming zero-padding!).
+    // 3. Initial Half-0 (`mid_state`) & Half-1 (`output_state`) claims.
     let mut r_perm_init = r_pack.clone();
     r_perm_init.extend_from_slice(&r_inpack);
     let eq_perm_init = eq_table_e256(&r_perm_init);
@@ -908,26 +1591,100 @@ pub fn prove_keccak_gkr(
 
     // True `c_mid` = sum_{l < 25} a_lane[l] * b_lane[l]
     let c_mid = (0..25).fold(E256::ZERO, |acc, l| acc + a_lane[l] * b_lane[l]);
-    // True `c_out` directly at `p_out = (r_pack, r_inpack, 0, 1, 1, 0, 1, r_out_lane0)`!
-    let mut p_out = r_perm_init.clone();
-    p_out.extend_from_slice(&[
-        E256::ZERO,
-        E256::ONE,
-        E256::ONE,
-        E256::ZERO,
-        E256::ONE,
-        r_out_lane0,
-    ]);
-    let s_out = eval_64_bit_slices(witness_k, &p_out);
-    let c_out = (0..64).fold(E256::ZERO, |acc, z| acc + eq_out_bit[z] * s_out[z]);
-
-    // Absorb `s_out` and run 5-round `mid_mask_sc` (binding `r'_mid_lane`), then absorb `s_mid`!
-    for &v in &s_out {
-        tr.absorb_e256(v);
-    }
-    tr.absorb_e256(c_mid);
 
     let pt2 = E256::from(K::X);
+    let (c_out, out_mask_sc, s_out, p_out) = match mode {
+        GkrOutMode::Xmss2Lanes => {
+            // Direct at `p_out = (r_pack, r_inpack, 0, 1, 1, 0, 1, r_out_lane[0])`!
+            // Evaluates ONLY `SLOT_OUT0` & `SLOT_OUT1` using the already-computed `eq_perm_init`
+            // (64× less work & zero 536 MiB `2^{b+6}` eq table allocation!).
+            let mut p_out = r_perm_init.clone();
+            p_out.extend_from_slice(&[
+                E256::ZERO,
+                E256::ONE,
+                E256::ONE,
+                E256::ZERO,
+                E256::ONE,
+                r_out_lane[0],
+            ]);
+            let out_bits_2 = fold_perm_bits_32(witness_k, &eq_perm_init, SLOT_OUT0, 2);
+            let r_ol = r_out_lane[0];
+            let s_out: [E256; 64] = core::array::from_fn(|z| {
+                out_bits_2[0][z] + (out_bits_2[0][z] + out_bits_2[1][z]) * r_ol
+            });
+            let c_out = (0..64).fold(E256::ZERO, |acc, z| acc + eq_out_bit[z] * s_out[z]);
+            for &v in &s_out {
+                tr.absorb_e256(v);
+            }
+            (c_out, Vec::new(), s_out, p_out)
+        }
+        GkrOutMode::Keccak384_6Lanes => {
+            // 3-round degree-2 mask sumcheck over slots `24..32` (`o in 1..=6` holds `output_state[o-1]`!)
+            let out_bits_8 = fold_perm_bits_32(witness_k, &eq_perm_init, 24, 8);
+            let mut a_out: Vec<E256> = (0..8)
+                .map(|o| {
+                    if (1..=6).contains(&o) {
+                        eq_out_lane[o - 1]
+                    } else {
+                        E256::ZERO
+                    }
+                })
+                .collect();
+            let mut b_out: Vec<E256> = (0..8)
+                .map(|o| {
+                    let mut acc = E256::ZERO;
+                    for z in 0..64 {
+                        acc += eq_out_bit[z] * out_bits_8[o][z];
+                    }
+                    acc
+                })
+                .collect();
+            let mut out_bits_cur: Vec<[E256; 64]> = out_bits_8[..8].to_vec();
+            let c_out = (1..=6).fold(E256::ZERO, |acc, o| acc + a_out[o] * b_out[o]);
+            tr.absorb_e256(c_out);
+
+            let mut out_mask_sc = Vec::with_capacity(3);
+            let mut r_out_lane_prime = Vec::with_capacity(3);
+            let mut ohalf = 4usize;
+            for _ in 0..3 {
+                let mut g0 = E256::ZERO;
+                let mut gx = E256::ZERO;
+                for i in 0..ohalf {
+                    let (a0, a1) = (a_out[i], a_out[i + ohalf]);
+                    let (b0, b1) = (b_out[i], b_out[i + ohalf]);
+                    g0 += a0 * b0;
+                    gx += (a0 + (a0 + a1) * pt2) * (b0 + (b0 + b1) * pt2);
+                }
+                let msg = Deg2Msg { g0, gx };
+                tr.absorb_e256(msg.g0);
+                tr.absorb_e256(msg.gx);
+                out_mask_sc.push(msg);
+                let chal = tr.challenge_e256();
+                r_out_lane_prime.push(chal);
+
+                for i in 0..ohalf {
+                    a_out[i] = a_out[i] + (a_out[i] + a_out[i + ohalf]) * chal;
+                    b_out[i] = b_out[i] + (b_out[i] + b_out[i + ohalf]) * chal;
+                    for z in 0..64 {
+                        out_bits_cur[i][z] = out_bits_cur[i][z]
+                            + (out_bits_cur[i][z] + out_bits_cur[i + ohalf][z]) * chal;
+                    }
+                }
+                ohalf /= 2;
+            }
+            let s_out = out_bits_cur[0];
+            for &v in &s_out {
+                tr.absorb_e256(v);
+            }
+            let mut p_out = r_perm_init.clone();
+            p_out.extend_from_slice(&[E256::ZERO, E256::ONE, E256::ONE]); // slots `24..32`
+            p_out.extend_from_slice(&r_out_lane_prime);
+            (c_out, out_mask_sc, s_out, p_out)
+        }
+    };
+
+    tr.absorb_e256(c_mid);
+
     let mut mid_mask_sc = Vec::with_capacity(5);
     let mut r_mid_lane_prime = Vec::with_capacity(5);
     let mut half = 16usize;
@@ -968,72 +1725,73 @@ pub fn prove_keccak_gkr(
     p_mid.extend_from_slice(&r_mid_lane_prime);
 
     // 4. Precompute the 12 intermediate states (AFTER linear layer `Pi o Rho o Theta`, BEFORE `Chi`+`Iota`)
-    //    for all `2^{b+1}` half-permutations, bit-transposed into packs of 16 (`[u16; 1600]`).
-    //    Stored flat as `layer_b_states[d][hp]` without extra intermediate copy!
+    //    for all `2^{b+1}` half-permutations directly into `layer_b_states` in-place via `rayon::scope`
+    //    (ZERO double-allocation and ZERO 1.26 GiB copy!).
     let mut layer_b_states: Vec<Vec<[u16; 1600]>> = (0..12)
         .map(|_| vec![[0u16; 1600]; n_half_packs])
         .collect();
-    // Compute in parallel chunks of half-packs and scatter into each layer directly
     let chunk_hp = (n_half_packs / (rayon::current_num_threads() * 2)).max(16);
-    let num_chunks = (n_half_packs + chunk_hp - 1) / chunk_hp;
-    let chunk_results: Vec<Vec<Vec<[u16; 1600]>>> = (0..num_chunks)
-        .into_par_iter()
-        .map(|cid| {
-            let start = cid * chunk_hp;
-            let end = (start + chunk_hp).min(n_half_packs);
-            let len = end - start;
-            let mut local: Vec<Vec<[u16; 1600]>> = (0..12).map(|_| vec![[0u16; 1600]; len]).collect();
-            for (off, hp) in (start..end).enumerate() {
-                let seg = hp >> (b - 4);
-                let pack = hp & (n_packs - 1);
-                let slot_base = seg << 5;
-                let mut states = [[0u64; 25]; 16];
-                for i in 0..16 {
-                    let row_base = ((pack << 4) | i) << SLOTS_LOG;
-                    for lane in 0..25 {
-                        states[i][lane] = witness_k[row_base + slot_base + lane].0;
-                    }
+    {
+        let mut layer_iters: Vec<_> = layer_b_states
+            .iter_mut()
+            .map(|v| v.chunks_mut(chunk_hp))
+            .collect();
+        rayon::scope(|scope| {
+            let mut start = 0usize;
+            while start < n_half_packs {
+                let mut slices: Vec<&mut [[u16; 1600]]> = Vec::with_capacity(12);
+                for it in &mut layer_iters {
+                    slices.push(it.next().unwrap());
                 }
-                let rc_offset = seg * 12;
-                for r in 0..12 {
-                    let mut b_states = [[0u64; 25]; 16];
-                    for i in 0..16 {
-                        b_states[i] = keccak_linear_layer_u64(&states[i]);
-                    }
-                    local[11 - r][off] = transpose_16_states(&b_states);
-                    let rc = RC[rc_offset + r];
-                    for i in 0..16 {
-                        let b_s = &b_states[i];
-                        let dst = &mut states[i];
-                        for row in 0..5 {
-                            let base = row * 5;
-                            dst[base] = b_s[base] ^ ((!b_s[base + 1]) & b_s[base + 2]);
-                            dst[base + 1] = b_s[base + 1] ^ ((!b_s[base + 2]) & b_s[base + 3]);
-                            dst[base + 2] = b_s[base + 2] ^ ((!b_s[base + 3]) & b_s[base + 4]);
-                            dst[base + 3] = b_s[base + 3] ^ ((!b_s[base + 4]) & b_s[base]);
-                            dst[base + 4] = b_s[base + 4] ^ ((!b_s[base]) & b_s[base + 1]);
+                let len = slices[0].len();
+                let chunk_start = start;
+                start += len;
+                scope.spawn(move |_| {
+                    for off in 0..len {
+                        let hp = chunk_start + off;
+                        let seg = hp >> (b - 4);
+                        let pack = hp & (n_packs - 1);
+                        let slot_base = seg << 5;
+                        let mut states = [[0u64; 25]; 16];
+                        for i in 0..16 {
+                            let row_base = ((pack << 4) | i) << SLOTS_LOG;
+                            for lane in 0..25 {
+                                states[i][lane] = witness_k[row_base + slot_base + lane].0;
+                            }
                         }
-                        dst[0] ^= rc;
+                        let rc_offset = seg * 12;
+                        for r in 0..12 {
+                            let mut b_states = [[0u64; 25]; 16];
+                            for i in 0..16 {
+                                b_states[i] = keccak_linear_layer_u64(&states[i]);
+                            }
+                            slices[11 - r][off] = transpose_16_states(&b_states);
+                            let rc = RC[rc_offset + r];
+                            for i in 0..16 {
+                                let b_s = &b_states[i];
+                                let dst = &mut states[i];
+                                for row in 0..5 {
+                                    let base = row * 5;
+                                    dst[base] = b_s[base] ^ ((!b_s[base + 1]) & b_s[base + 2]);
+                                    dst[base + 1] =
+                                        b_s[base + 1] ^ ((!b_s[base + 2]) & b_s[base + 3]);
+                                    dst[base + 2] =
+                                        b_s[base + 2] ^ ((!b_s[base + 3]) & b_s[base + 4]);
+                                    dst[base + 3] =
+                                        b_s[base + 3] ^ ((!b_s[base + 4]) & b_s[base]);
+                                    dst[base + 4] =
+                                        b_s[base + 4] ^ ((!b_s[base]) & b_s[base + 1]);
+                                }
+                                dst[0] ^= rc;
+                            }
+                        }
                     }
-                }
-            }
-            local
-        })
-        .collect();
-    layer_b_states
-        .par_iter_mut()
-        .enumerate()
-        .for_each(|(d, dst_layer)| {
-            let mut off = 0;
-            for ch in &chunk_results {
-                let src = &ch[d];
-                dst_layer[off..off + src.len()].copy_from_slice(src);
-                off += src.len();
+                });
             }
         });
-    drop(chunk_results);
+    }
 
-    // 5. Run the 12 GKR layers (`d = 0..12`) with ONE single reused flat `s_buf` (ZERO per-round allocs!)
+    // 5. Run the 12 GKR layers (`d = 0..12`) with HALF-SIZE reused `s_buf4` & `g_pack_buf`!
     let mut w_cur: [E256; 16] = eq_table_e256(&r_inpack).try_into().unwrap();
     let mut r_cur: Vec<E256> = Vec::with_capacity(b - 3);
     r_cur.push(E256::ZERO);
@@ -1044,11 +1802,11 @@ pub fn prove_keccak_gkr(
     let rmfe = rmfe_tables();
     let one_poly = rmfe.emb_all1;
     let mut layers = Vec::with_capacity(12);
-    // Single flat 4-way AVX-512 `E256x4` buffer (`400` chunks × 4 = `1,600` bits/pack!),
-    // reused across ALL 12 layers and folded IN-PLACE with ZERO allocations!
-    let mut s_buf4: Vec<E256x4> = vec![E256x4::ZERO; n_packs * 400];
+    // Half-size flat `s_buf4`: `max(1, n_packs / 2) * 400` `E256x4`s (`419 MiB` instead of `838 MiB` at b=18!)
+    let mut s_buf4: Vec<E256x4> = vec![E256x4::ZERO; (n_packs / 2).max(1) * 400];
+    // Reused per-pack degree-46 polynomial buffer (`n_half_packs * 1504 B`) shared between `5a` and `5b`!
+    let mut g_pack_buf: Vec<[E256; 47]> = vec![[E256::ZERO; 47]; n_half_packs];
 
-    // Precompute `along_x` chunk indices (`0..400`, since `1600 = 25 lanes × 16 4-bit chunks`!)
     let along1_c: [usize; 400] = core::array::from_fn(|c| along_x(c << 2, 1) >> 2);
     let along2_c: [usize; 400] = core::array::from_fn(|c| along_x(c << 2, 2) >> 2);
 
@@ -1057,8 +1815,7 @@ pub fn prove_keccak_gkr(
         let _rc0 = RC[11 - d];
         let _rc1 = RC[23 - d];
 
-        // 5a. Compute degree-46 polynomial `G_d(X)` in parallel across half-packs!
-        //     `eq_pack_weights[hp]` holds `eq(r_cur, hp)` (for `d==0`: `eq(r_pack, pack)` for `seg=0`, `alpha_seg * eq(r_pack, pack)` for `seg=1`!)
+        // 5a. Compute degree-46 polynomial `G_d(X)` using L1-pinned `M4RI-8` + `VPCLMULQDQ`!
         let eq_hp: Vec<E256> = if d == 0 {
             let ep = eq_table_e256(&r_pack);
             let mut v = Vec::with_capacity(n_half_packs);
@@ -1071,67 +1828,41 @@ pub fn prove_keccak_gkr(
             eq_table_e256(&r_cur)
         };
 
-        let g_poly: [E256; 47] = (0..n_half_packs)
-            .into_par_iter()
-            .fold(
-                || [E256::ZERO; 47],
-                |mut acc, hp| {
-                    let seg = hp >> (b - 4);
-                    let eq_w = eq_hp[hp];
-                    let lam = if d == 0 && seg == 1 {
-                        &lambda_out
-                    } else {
-                        &lam_cur
-                    };
-                    let max_j = if d == 0 && seg == 1 { 128 } else { 1600 };
-                    let bits = &packs[hp];
-                    let mut local_g = [[0u64; 4]; 47];
-                    for j in 0..max_j {
-                        let lj = lam[j].to_limbs();
-                        let s0 = rmfe_emb(bits[j]);
-                        let s1 = rmfe_emb(bits[along_x(j, 1)]);
-                        let s2 = rmfe_emb(bits[along_x(j, 2)]);
-                        let poly = clmul(one_poly as u64, s0 as u64) as u64
-                            ^ clmul((one_poly ^ s1) as u64, s2 as u64) as u64;
-                        // 100% branchless masked XOR accumulation (eliminates ~115B branch mispredictions!)
-                        for deg in 0..47 {
-                            let mask = 0u64.wrapping_sub((poly >> deg) & 1);
-                            local_g[deg][0] ^= lj[0] & mask;
-                            local_g[deg][1] ^= lj[1] & mask;
-                            local_g[deg][2] ^= lj[2] & mask;
-                            local_g[deg][3] ^= lj[3] & mask;
-                        }
-                    }
-                    let eq_w4 = E256x4::splat(eq_w);
-                    for blk in 0..11 {
-                        let base = blk * 4;
-                        let lg = E256x4::from_array([
-                            E256::from_limbs(local_g[base]),
-                            E256::from_limbs(local_g[base + 1]),
-                            E256::from_limbs(local_g[base + 2]),
-                            E256::from_limbs(local_g[base + 3]),
-                        ]);
-                        let prod = lg.mul(eq_w4).to_array();
-                        acc[base] += prod[0];
-                        acc[base + 1] += prod[1];
-                        acc[base + 2] += prod[2];
-                        acc[base + 3] += prod[3];
-                    }
-                    for deg in 44..47 {
-                        acc[deg] += eq_w * E256::from_limbs(local_g[deg]);
-                    }
-                    acc
-                },
-            )
-            .reduce(
-                || [E256::ZERO; 47],
-                |mut a, b| {
-                    for deg in 0..47 {
-                        a[deg] += b[deg];
-                    }
-                    a
-                },
+        let mut d0_g0_mid = [E256::ZERO; 47];
+        let mut d0_g1_out = [E256::ZERO; 47];
+        let mut d0_lut_mid: Vec<[E256; 256]> = Vec::new();
+        let mut d0_lut_out: Vec<[E256; 256]> = Vec::new();
+        let mut lut_cur: Vec<[E256; 256]> = Vec::new();
+
+        let g_poly: [E256; 47] = if d == 0 {
+            d0_lut_mid = build_lam_m4ri8_lut(&lambda_mid, 200);
+            d0_lut_out = build_lam_m4ri8_lut(&lambda_out, out_groups);
+            d0_g0_mid = compute_g_poly_m4ri8(
+                &packs[..n_packs],
+                &eq_hp[..n_packs],
+                &d0_lut_mid,
+                200,
+                one_poly,
             );
+            d0_g1_out = compute_g_poly_m4ri8(
+                &packs[n_packs..],
+                &eq_hp[n_packs..],
+                &d0_lut_out,
+                out_groups,
+                one_poly,
+            );
+            core::array::from_fn(|deg| d0_g0_mid[deg] + d0_g1_out[deg])
+        } else {
+            lut_cur = build_lam_m4ri8_lut(&lam_cur, 200);
+            compute_g_poly_m4ri8_ex(
+                packs,
+                &eq_hp,
+                &lut_cur,
+                200,
+                one_poly,
+                Some(&mut g_pack_buf),
+            )
+        };
 
         // Sanity-check `G_d` against `claim_cur` in debug builds!
         #[cfg(debug_assertions)]
@@ -1171,146 +1902,82 @@ pub fn prove_keccak_gkr(
         let w_sum = eval_poly_u32_e256(one_poly, &tau_pows);
         let mut sc_claim = eval_poly47_e256(&g_poly, tau);
 
-        let poly47_lut = Poly47TauLut::new(&tau_pows);
-        let mask16_lut = Mask16TauLut::new(&w_next);
-
         let num_pack_rounds = b - 3;
         let mut sumcheck_msgs = Vec::with_capacity(num_pack_rounds + 11);
         let mut f_pack = Vec::with_capacity(num_pack_rounds);
 
-        // 5b. Round 0 of pack sumcheck (`seg` bit, splitting `n_half_packs -> n_packs`) directly from `u16`
-        //     using 4-way AVX-512 `E256x4` across 400 4-bit chunks!
+        // 5b. Round 0 of pack sumcheck (`seg` bit, splitting `n_half_packs -> n_packs`):
+        //     Reuses `5a`'s `M4RI-8` `g_pack_buf` + `lut_cur` and computes ONLY the quadratic
+        //     cross-term `p2 = clmul(db, dc)` via L1-resident `M4RI-8` (ZERO `E256` muls inside `j`!).
         let half0 = n_packs;
         let (g0_r0, gx_r0, gx1_r0) = if d == 0 {
-            let eq_p = eq_table_e256(&r_pack);
-            let lam_m4: Vec<E256x4> = (0..400).map(|c| E256x4::from_slice(&lambda_mid[c * 4..])).collect();
-            let lam_o4: Vec<E256x4> = (0..32)
-                .map(|c| {
-                    E256x4::from_array([
-                        alpha_seg * lambda_out[c * 4],
-                        alpha_seg * lambda_out[c * 4 + 1],
-                        alpha_seg * lambda_out[c * 4 + 2],
-                        alpha_seg * lambda_out[c * 4 + 3],
-                    ])
-                })
-                .collect();
-            (0..half0)
-                .into_par_iter()
-                .map(|p| {
-                    let b0 = &packs[p];
-                    let b1 = &packs[p + half0];
-                    let mut a0 = E256x4::ZERO;
-                    let mut ax = E256x4::ZERO;
-                    let mut ax1 = E256x4::ZERO;
-                    for c in 0..400 {
-                        let j0 = c << 2;
-                        let j1 = along1_c[c] << 2;
-                        let j2 = along2_c[c] << 2;
+            let b0s = &packs[..half0];
+            let b1s = &packs[half0..];
+            let eq_p = &eq_hp[..half0];
+            let eq_p_alpha = &eq_hp[half0..];
 
-                        let l0 = lam_m4[c];
-                        let l1 = if c < 32 { lam_o4[c] } else { E256x4::ZERO };
-                        let dl = l0.add(l1);
-                        let lx = l0.add(dl.times_x());
-                        let lx1 = lx.add(dl);
+            let g1_mid = compute_g_poly_m4ri8(b1s, eq_p, &d0_lut_mid, 200, one_poly);
+            let g2_mid = compute_p2_poly_m4ri8_single(b0s, b1s, eq_p, &d0_lut_mid, 200);
+            let g0_out = compute_g_poly_m4ri8(b0s, eq_p_alpha, &d0_lut_out, out_groups, one_poly);
+            let g2_out =
+                compute_p2_poly_m4ri8_single(b0s, b1s, eq_p_alpha, &d0_lut_out, out_groups);
 
-                        let mut c0_a = [E256::ZERO; 4];
-                        let mut c1_a = [E256::ZERO; 4];
-                        let mut c2_a = [E256::ZERO; 4];
-                        for k in 0..4 {
-                            let s0a = rmfe_emb(b0[j0 + k]);
-                            let s0b = rmfe_emb(b0[j1 + k]);
-                            let s0c = rmfe_emb(b0[j2 + k]);
-                            let da = rmfe_emb(b0[j0 + k] ^ b1[j0 + k]);
-                            let db = rmfe_emb(b0[j1 + k] ^ b1[j1 + k]);
-                            let dc = rmfe_emb(b0[j2 + k] ^ b1[j2 + k]);
+            let s0_mid = eval_poly47_e256(&d0_g0_mid, tau);
+            let s1_mid = eval_poly47_e256(&g1_mid, tau);
+            let s2_mid = eval_poly47_e256(&g2_mid, tau);
+            let s0_out_v = eval_poly47_e256(&g0_out, tau);
+            let s1_out_v = eval_poly47_e256(&d0_g1_out, tau);
+            let s2_out_v = eval_poly47_e256(&g2_out, tau);
 
-                            let p0 = clmul(one_poly as u64, s0a as u64) as u64
-                                ^ clmul((one_poly ^ s0b) as u64, s0c as u64) as u64;
-                            let p1 = clmul(one_poly as u64, da as u64) as u64
-                                ^ clmul((one_poly ^ s0b) as u64, dc as u64) as u64
-                                ^ clmul(db as u64, s0c as u64) as u64;
-                            let p2 = clmul(db as u64, dc as u64) as u64;
+            let chi_x_mid = s0_mid + (s0_mid + s1_mid).times_x() + s2_mid.times_x() + s2_mid.times_x2();
+            let chi_x1_mid = s1_mid + (s0_mid + s1_mid).times_x() + s2_mid.times_x() + s2_mid.times_x2();
+            let chi_x_out =
+                s0_out_v + (s0_out_v + s1_out_v).times_x() + s2_out_v.times_x() + s2_out_v.times_x2();
+            let chi_x1_out =
+                s1_out_v + (s0_out_v + s1_out_v).times_x() + s2_out_v.times_x() + s2_out_v.times_x2();
 
-                            c0_a[k] = poly47_lut.eval(p0);
-                            c1_a[k] = poly47_lut.eval(p1);
-                            c2_a[k] = poly47_lut.eval(p2);
-                        }
-                        let c0 = E256x4::from_array(c0_a);
-                        let c1 = E256x4::from_array(c1_a);
-                        let c2 = E256x4::from_array(c2_a);
-                        let cx = c0.add(c1.times_x()).add(c2.times_x2());
-                        let cx1 = cx.add(c1).add(c2);
-
-                        a0 = a0.mul_acc(l0, c0);
-                        ax = ax.mul_acc(lx, cx);
-                        ax1 = ax1.mul_acc(lx1, cx1);
-                    }
-                    let ep = eq_p[p];
-                    (ep * a0.hsum(), ep * ax.hsum(), ep * ax1.hsum())
-                })
-                .reduce(
-                    || (E256::ZERO, E256::ZERO, E256::ZERO),
-                    |u, v| (u.0 + v.0, u.1 + v.1, u.2 + v.2),
-                )
+            // `l(x) = (1 + x)*lam_mid + x*(alpha*lam_out)`, `l(x+1) = x*lam_mid + (1 + x)*(alpha*lam_out)`
+            let gx = chi_x_mid + (chi_x_mid + chi_x_out).times_x();
+            let gx1 = chi_x1_out + (chi_x1_mid + chi_x1_out).times_x();
+            (s0_mid, gx, gx1)
         } else {
-            // Layers `d >= 1`: 4-way AVX-512 `E256x4` accumulation across 400 chunks!
-            let lam_c4: Vec<E256x4> = (0..400).map(|c| E256x4::from_slice(&lam_cur[c * 4..])).collect();
-            (0..half0)
+            // Layers `d >= 1`: evaluate `g_pack_buf[p](tau)` (`48` `E256` muls/pack, vectorized!)
+            // + ONE single M4RI-8 `compute_p2_poly_m4ri8_dual` pass for `s2_x` & `s2_x1`!
+            let s_at_tau: Vec<E256> = g_pack_buf
+                .par_iter()
+                .map(|poly| eval_poly47_e256(poly, tau))
+                .collect();
+            let (base_g0, base_gx, base_gx1) = (0..half0)
                 .into_par_iter()
-                .map(|p| {
-                    let b0 = &packs[p];
-                    let b1 = &packs[p + half0];
-                    let mut s0_acc = E256x4::ZERO;
-                    let mut s1_acc = E256x4::ZERO;
-                    let mut s2_acc = E256x4::ZERO;
-                    for c in 0..400 {
-                        let j0 = c << 2;
-                        let j1 = along1_c[c] << 2;
-                        let j2 = along2_c[c] << 2;
-                        let lj = lam_c4[c];
-
-                        let mut c0_a = [E256::ZERO; 4];
-                        let mut c1_a = [E256::ZERO; 4];
-                        let mut c2_a = [E256::ZERO; 4];
-                        for k in 0..4 {
-                            let s0a = rmfe_emb(b0[j0 + k]);
-                            let s0b = rmfe_emb(b0[j1 + k]);
-                            let s0c = rmfe_emb(b0[j2 + k]);
-                            let da = rmfe_emb(b0[j0 + k] ^ b1[j0 + k]);
-                            let db = rmfe_emb(b0[j1 + k] ^ b1[j1 + k]);
-                            let dc = rmfe_emb(b0[j2 + k] ^ b1[j2 + k]);
-
-                            let p0 = clmul(one_poly as u64, s0a as u64) as u64
-                                ^ clmul((one_poly ^ s0b) as u64, s0c as u64) as u64;
-                            let p1 = clmul(one_poly as u64, da as u64) as u64
-                                ^ clmul((one_poly ^ s0b) as u64, dc as u64) as u64
-                                ^ clmul(db as u64, s0c as u64) as u64;
-                            let p2 = clmul(db as u64, dc as u64) as u64;
-
-                            c0_a[k] = poly47_lut.eval(p0);
-                            c1_a[k] = poly47_lut.eval(p1);
-                            c2_a[k] = poly47_lut.eval(p2);
-                        }
-                        s0_acc = s0_acc.mul_acc(lj, E256x4::from_array(c0_a));
-                        s1_acc = s1_acc.mul_acc(lj, E256x4::from_array(c1_a));
-                        s2_acc = s2_acc.mul_acc(lj, E256x4::from_array(c2_a));
-                    }
-                    let chi_0 = s0_acc.hsum();
-                    let s1_h = s1_acc.hsum();
-                    let s2_h = s2_acc.hsum();
-                    let chi_x = chi_0 + s1_h.times_x() + s2_h.times_x2();
-                    let chi_x1 = chi_x + s1_h + s2_h;
-
-                    let (e0, e1) = (eq_hp[p], eq_hp[p + half0]);
-                    let de = e0 + e1;
-                    let ex = e0 + de.times_x();
-                    let ex1 = ex + de;
-                    (e0 * chi_0, ex * chi_x, ex1 * chi_x1)
-                })
+                .fold(
+                    || (E256::ZERO, E256::ZERO, E256::ZERO),
+                    |(a0, ax, ax1), p| {
+                        let s0 = s_at_tau[p];
+                        let s1 = s_at_tau[p + half0];
+                        let ds = (s0 + s1).times_x();
+                        let (e0, e1) = (eq_hp[p], eq_hp[p + half0]);
+                        let de = e0 + e1;
+                        let ex = e0 + de.times_x();
+                        let ex1 = ex + de;
+                        (a0 + e0 * s0, ax + ex * (s0 + ds), ax1 + ex1 * (s1 + ds))
+                    },
+                )
                 .reduce(
                     || (E256::ZERO, E256::ZERO, E256::ZERO),
                     |u, v| (u.0 + v.0, u.1 + v.1, u.2 + v.2),
-                )
+                );
+            let (p2_x_poly, p2_x1_poly) = compute_p2_poly_m4ri8_dual(
+                &packs[..half0],
+                &packs[half0..],
+                &eq_hp,
+                &lut_cur,
+                200,
+            );
+            let s2_x = eval_poly47_e256(&p2_x_poly, tau);
+            let s2_x1 = eval_poly47_e256(&p2_x1_poly, tau);
+            let gx = base_gx + s2_x.times_x() + s2_x.times_x2();
+            let gx1 = base_gx1 + s2_x1.times_x() + s2_x1.times_x2();
+            (base_g0, gx, gx1)
         };
 
         let msg0 = Deg3Msg {
@@ -1332,7 +1999,7 @@ pub fn prove_keccak_gkr(
             let c_alpha = chal0 * alpha_seg;
             (0..1600)
                 .map(|j| {
-                    if j < 128 {
+                    if j < out_bits {
                         one_p_c * lambda_mid[j] + c_alpha * lambda_out[j]
                     } else {
                         one_p_c * lambda_mid[j]
@@ -1356,35 +2023,182 @@ pub fn prove_keccak_gkr(
                 .collect()
         };
 
-        let chal0_4 = E256x4::splat(chal0);
-        s_buf4[..half0 * 400]
-            .par_chunks_mut(400)
-            .enumerate()
-            .for_each(|(p, row)| {
-                let b0 = &packs[p];
-                let b1 = &packs[p + half0];
-                for c in 0..400 {
-                    let j0 = c << 2;
-                    let v0 = E256x4::from_array([
-                        mask16_lut.eval(b0[j0]),
-                        mask16_lut.eval(b0[j0 + 1]),
-                        mask16_lut.eval(b0[j0 + 2]),
-                        mask16_lut.eval(b0[j0 + 3]),
-                    ]);
-                    let dv = E256x4::from_array([
-                        mask16_lut.eval(b0[j0] ^ b1[j0]),
-                        mask16_lut.eval(b0[j0 + 1] ^ b1[j0 + 1]),
-                        mask16_lut.eval(b0[j0 + 2] ^ b1[j0 + 2]),
-                        mask16_lut.eval(b0[j0 + 3] ^ b1[j0 + 3]),
-                    ]);
-                    row[c] = v0.mul_acc(dv, chal0_4);
-                }
-            });
+        // Fused `5b_fold` + `5c` Round 1 (when `num_pack_rounds >= 2`, i.e., `b >= 5`):
+        // Eliminates the full `838 MiB` `s_buf4` write+read+fold cycle!
+        // Evaluates Round 1 directly from `u16` packs via two L1-cached `Mask16TauLut`s (ZERO muls
+        // to construct `r0, r1` in 100 KiB L2 scratch!), then folds directly into HALF-SIZE `s_buf4`
+        // (`419 MiB`) using 4 `Mask16TauLut`s (ZERO `E256` muls!).
+        let w_c0_0: [E256; 16] = core::array::from_fn(|i| w_next[i] * (E256::ONE + chal0));
+        let w_c0_1: [E256; 16] = core::array::from_fn(|i| w_next[i] * chal0);
+        let lut_a = Mask16TauLut::new(&w_c0_0);
+        let lut_b = Mask16TauLut::new(&w_c0_1);
 
-        // 5c. Remaining `num_pack_rounds - 1` (`b - 4`) rounds over `pack` — 4-WAY AVX-512 `E256x4`
-        //     IN-PLACE on `s_buf4` with ZERO allocations and ZERO transposes!
         let mut cur_len = half0;
-        for _ in 1..num_pack_rounds {
+        let start_round = if num_pack_rounds >= 2 {
+            let h = half0 / 2;
+            let (g0, gx, gx1) = (0..h)
+                .into_par_iter()
+                .fold(
+                    || {
+                        (
+                            E256::ZERO,
+                            E256::ZERO,
+                            E256::ZERO,
+                            vec![E256x4::ZERO; 400],
+                            vec![E256x4::ZERO; 400],
+                        )
+                    },
+                    |(mut acc0, mut accx, mut accx1, mut r0, mut r1), p| {
+                        let b00 = &packs[p];
+                        let b10 = &packs[p + half0];
+                        let b01 = &packs[p + h];
+                        let b11 = &packs[p + h + half0];
+                        for c in 0..400 {
+                            let j0 = c << 2;
+                            r0[c] = E256x4::from_array([
+                                lut_a.eval(b00[j0]) + lut_b.eval(b10[j0]),
+                                lut_a.eval(b00[j0 + 1]) + lut_b.eval(b10[j0 + 1]),
+                                lut_a.eval(b00[j0 + 2]) + lut_b.eval(b10[j0 + 2]),
+                                lut_a.eval(b00[j0 + 3]) + lut_b.eval(b10[j0 + 3]),
+                            ]);
+                            r1[c] = E256x4::from_array([
+                                lut_a.eval(b01[j0]) + lut_b.eval(b11[j0]),
+                                lut_a.eval(b01[j0 + 1]) + lut_b.eval(b11[j0 + 1]),
+                                lut_a.eval(b01[j0 + 2]) + lut_b.eval(b11[j0 + 2]),
+                                lut_a.eval(b01[j0 + 3]) + lut_b.eval(b11[j0 + 3]),
+                            ]);
+                        }
+                        let mut sum_a0 = E256x4::ZERO;
+                        let mut sum_da = E256x4::ZERO;
+                        let mut sum_q0 = E256x4::ZERO;
+                        let mut sum_qx = E256x4::ZERO;
+                        let mut sum_qx1 = E256x4::ZERO;
+                        for c in 0..400 {
+                            let lj = lam_active4[c];
+                            let lw = lam_w4[c];
+                            let c1 = along1_c[c];
+                            let c2 = along2_c[c];
+
+                            let a0 = r0[c];
+                            let da = a0.add(r1[c]);
+                            sum_a0 = sum_a0.mul_acc(lw, a0);
+                            sum_da = sum_da.mul_acc(lw, da);
+
+                            let b0 = r0[c1];
+                            let db = b0.add(r1[c1]);
+                            let vc0 = r0[c2];
+                            let dc = vc0.add(r1[c2]);
+
+                            let lb0 = lw.mul_acc(lj, b0);
+                            let ldb = lj.mul(db);
+                            let lbx = lb0.add(ldb.times_x());
+                            let lbx1 = lbx.add(ldb);
+
+                            let cx = vc0.add(dc.times_x());
+                            let cx1 = cx.add(dc);
+
+                            sum_q0 = sum_q0.mul_acc(lb0, vc0);
+                            sum_qx = sum_qx.mul_acc(lbx, cx);
+                            sum_qx1 = sum_qx1.mul_acc(lbx1, cx1);
+                        }
+                        let a0_h = sum_a0.hsum();
+                        let da_h = sum_da.hsum();
+                        let ax_sum = a0_h + da_h.times_x();
+                        let ax1_sum = ax_sum + da_h;
+                        let sum0 = a0_h + sum_q0.hsum();
+                        let sum_x = ax_sum + sum_qx.hsum();
+                        let sum_x1 = ax1_sum + sum_qx1.hsum();
+
+                        let (e0, e1) = (eq_cur[p], eq_cur[p + h]);
+                        let de = e0 + e1;
+                        let ex = e0 + de.times_x();
+                        let ex1 = ex + de;
+                        acc0 += e0 * sum0;
+                        accx += ex * sum_x;
+                        accx1 += ex1 * sum_x1;
+                        (acc0, accx, accx1, r0, r1)
+                    },
+                )
+                .map(|(a0, ax, ax1, _, _)| (a0, ax, ax1))
+                .reduce(
+                    || (E256::ZERO, E256::ZERO, E256::ZERO),
+                    |u, v| (u.0 + v.0, u.1 + v.1, u.2 + v.2),
+                );
+
+            let msg1 = Deg3Msg { g0, gx, gx1 };
+            tr.absorb_e256(msg1.g0);
+            tr.absorb_e256(msg1.gx);
+            tr.absorb_e256(msg1.gx1);
+            sumcheck_msgs.push(msg1);
+            let chal1 = tr.challenge_e256();
+            sc_claim = msg1.eval(sc_claim, chal1);
+            f_pack.push(chal1);
+
+            for p in 0..h {
+                eq_cur[p] = eq_cur[p] + (eq_cur[p] + eq_cur[p + h]) * chal1;
+            }
+            eq_cur.truncate(h);
+
+            // Populate HALF-SIZE `s_buf4` (`h * 400`) directly via 4 `Mask16TauLut`s (ZERO `E256` muls!)
+            let one_p_c1 = E256::ONE + chal1;
+            let w00: [E256; 16] = core::array::from_fn(|i| w_c0_0[i] * one_p_c1);
+            let w01: [E256; 16] = core::array::from_fn(|i| w_c0_0[i] * chal1);
+            let w10: [E256; 16] = core::array::from_fn(|i| w_c0_1[i] * one_p_c1);
+            let w11: [E256; 16] = core::array::from_fn(|i| w_c0_1[i] * chal1);
+            let lut00 = Mask16TauLut::new(&w00);
+            let lut01 = Mask16TauLut::new(&w01);
+            let lut10 = Mask16TauLut::new(&w10);
+            let lut11 = Mask16TauLut::new(&w11);
+            s_buf4[..h * 400]
+                .par_chunks_mut(400)
+                .enumerate()
+                .for_each(|(p, row)| {
+                    let b00 = &packs[p];
+                    let b01 = &packs[p + h];
+                    let b10 = &packs[p + half0];
+                    let b11 = &packs[p + h + half0];
+                    for c in 0..400 {
+                        let j0 = c << 2;
+                        row[c] = E256x4::from_array([
+                            lut00.eval(b00[j0])
+                                + lut01.eval(b01[j0])
+                                + lut10.eval(b10[j0])
+                                + lut11.eval(b11[j0]),
+                            lut00.eval(b00[j0 + 1])
+                                + lut01.eval(b01[j0 + 1])
+                                + lut10.eval(b10[j0 + 1])
+                                + lut11.eval(b11[j0 + 1]),
+                            lut00.eval(b00[j0 + 2])
+                                + lut01.eval(b01[j0 + 2])
+                                + lut10.eval(b10[j0 + 2])
+                                + lut11.eval(b11[j0 + 2]),
+                            lut00.eval(b00[j0 + 3])
+                                + lut01.eval(b01[j0 + 3])
+                                + lut10.eval(b10[j0 + 3])
+                                + lut11.eval(b11[j0 + 3]),
+                        ]);
+                    }
+                });
+            cur_len = h;
+            2usize
+        } else {
+            // `b == 4` (`half0 == 1`, `num_pack_rounds == 1`): fill 1 pack into `s_buf4`!
+            let b0 = &packs[0];
+            let b1 = &packs[1];
+            for c in 0..400 {
+                let j0 = c << 2;
+                s_buf4[c] = E256x4::from_array([
+                    lut_a.eval(b0[j0]) + lut_b.eval(b1[j0]),
+                    lut_a.eval(b0[j0 + 1]) + lut_b.eval(b1[j0 + 1]),
+                    lut_a.eval(b0[j0 + 2]) + lut_b.eval(b1[j0 + 2]),
+                    lut_a.eval(b0[j0 + 3]) + lut_b.eval(b1[j0 + 3]),
+                ]);
+            }
+            1usize
+        };
+
+        // 5c. Remaining rounds over `pack` — 4-WAY AVX-512 `E256x4` IN-PLACE on half-size `s_buf4`!
+        for _ in start_round..num_pack_rounds {
             let h = cur_len / 2;
             let (s_lo, s_hi) = s_buf4[..cur_len * 400].split_at_mut(h * 400);
             let (g0, gx, gx1) = s_lo
@@ -1698,6 +2512,8 @@ pub fn prove_keccak_gkr(
         c_mid,
         mid_mask_sc,
         s_mid,
+        c_out,
+        out_mask_sc,
         s_out,
         layers,
         end_sc,
@@ -1714,17 +2530,47 @@ pub fn prove_keccak_gkr(
     (proof, claims)
 }
 
-/// Standalone verifier for the 12-layer Depth-12 Standard 24-Round Keccak-f[1600] GKR!
+/// Standalone verifier for the 12-layer Depth-12 Standard 24-Round Keccak-f[1600] GKR (XMSS 2-lane)!
 /// Returns the 3 verified bit-slice claim bundles `(p_mid, p_out, p_end)` to be opened by ring-switching.
 pub fn verify_keccak_gkr(
     proof: &KeccakGkrProof,
     b: usize,
     tr: &mut Transcript,
 ) -> Result<GkrBitSliceClaims, &'static str> {
-    if b < 4 || proof.layers.len() != 12 || proof.mid_mask_sc.len() != 5 || proof.end_sc.len() != 10
+    verify_keccak_gkr_mode(proof, b, GkrOutMode::Xmss2Lanes, tr)
+}
+
+/// Standalone verifier for Keccak-384 6-lane Depth-12 Standard 24-Round Keccak-f[1600] GKR (`merkle_wrap`)!
+pub fn verify_keccak_gkr_384(
+    proof: &KeccakGkrProof,
+    b: usize,
+    tr: &mut Transcript,
+) -> Result<GkrBitSliceClaims, &'static str> {
+    verify_keccak_gkr_mode(proof, b, GkrOutMode::Keccak384_6Lanes, tr)
+}
+
+pub fn verify_keccak_gkr_mode(
+    proof: &KeccakGkrProof,
+    b: usize,
+    mode: GkrOutMode,
+    tr: &mut Transcript,
+) -> Result<GkrBitSliceClaims, &'static str> {
+    let expected_out_sc = match mode {
+        GkrOutMode::Xmss2Lanes => 0,
+        GkrOutMode::Keccak384_6Lanes => 3,
+    };
+    if b < 4
+        || proof.layers.len() != 12
+        || proof.mid_mask_sc.len() != 5
+        || proof.out_mask_sc.len() != expected_out_sc
+        || proof.end_sc.len() != 10
     {
         return Err("keccak GKR shape mismatch");
     }
+    let (out_lanes, out_bits) = match mode {
+        GkrOutMode::Xmss2Lanes => (2usize, 128usize),
+        GkrOutMode::Keccak384_6Lanes => (6usize, 384usize),
+    };
     let num_pack_rounds = b - 3;
     let rmfe = rmfe_tables();
     let one_poly = rmfe.emb_all1;
@@ -1733,12 +2579,16 @@ pub fn verify_keccak_gkr(
     let r_inpack: Vec<E256> = (0..4).map(|_| tr.challenge_e256()).collect();
     let r_mid_lane: Vec<E256> = (0..5).map(|_| tr.challenge_e256()).collect();
     let r_mid_bit: Vec<E256> = (0..6).map(|_| tr.challenge_e256()).collect();
-    let r_out_lane0 = tr.challenge_e256();
+    let r_out_lane: Vec<E256> = match mode {
+        GkrOutMode::Xmss2Lanes => vec![tr.challenge_e256()],
+        GkrOutMode::Keccak384_6Lanes => (0..3).map(|_| tr.challenge_e256()).collect(),
+    };
     let r_out_bit: Vec<E256> = (0..6).map(|_| tr.challenge_e256()).collect();
     let alpha_seg = tr.challenge_e256();
 
     let eq_mid_lane = eq_table_e256(&r_mid_lane);
     let eq_mid_bit = eq_table_e256(&r_mid_bit);
+    let eq_out_lane = eq_table_e256(&r_out_lane);
     let eq_out_bit = eq_table_e256(&r_out_bit);
     let mut lambda_mid = vec![E256::ZERO; 1600];
     for lane in 0..25 {
@@ -1748,19 +2598,59 @@ pub fn verify_keccak_gkr(
         }
     }
     let mut lambda_out = vec![E256::ZERO; 1600];
-    let eq_ol = [E256::ONE + r_out_lane0, r_out_lane0];
-    for lane in 0..2 {
-        let el = eq_ol[lane];
+    for lane in 0..out_lanes {
+        let el = eq_out_lane[lane];
         for z in 0..64 {
             lambda_out[(lane << 6) | z] = el * eq_out_bit[z];
         }
     }
 
-    // 1. Verify `c_out` and 5-round `mid_mask_sc` reducing `c_mid` to `s_mid` at `p_mid`
-    let c_out = (0..64).fold(E256::ZERO, |acc, z| acc + eq_out_bit[z] * proof.s_out[z]);
-    for &v in &proof.s_out {
-        tr.absorb_e256(v);
-    }
+    // 1. Verify `c_out` (and 3-round `out_mask_sc` in `Keccak384_6Lanes`) and 5-round `mid_mask_sc`
+    let (c_out, p_out) = match mode {
+        GkrOutMode::Xmss2Lanes => {
+            let c_out = (0..64).fold(E256::ZERO, |acc, z| acc + eq_out_bit[z] * proof.s_out[z]);
+            for &v in &proof.s_out {
+                tr.absorb_e256(v);
+            }
+            let mut p_out = r_pack.clone();
+            p_out.extend_from_slice(&r_inpack);
+            p_out.extend_from_slice(&[
+                E256::ZERO,
+                E256::ONE,
+                E256::ONE,
+                E256::ZERO,
+                E256::ONE,
+                r_out_lane[0],
+            ]);
+            (c_out, p_out)
+        }
+        GkrOutMode::Keccak384_6Lanes => {
+            tr.absorb_e256(proof.c_out);
+            let mut out_running = proof.c_out;
+            let mut r_out_lane_prime = Vec::with_capacity(3);
+            for msg in &proof.out_mask_sc {
+                tr.absorb_e256(msg.g0);
+                tr.absorb_e256(msg.gx);
+                let chal = tr.challenge_e256();
+                out_running = msg.eval(out_running, chal);
+                r_out_lane_prime.push(chal);
+            }
+            for &v in &proof.s_out {
+                tr.absorb_e256(v);
+            }
+            let eq_out_prime = eq_table_e256(&r_out_lane_prime);
+            let a_out_val = (0..6).fold(E256::ZERO, |acc, l| acc + eq_out_lane[l] * eq_out_prime[l + 1]);
+            let b_out_val = (0..64).fold(E256::ZERO, |acc, z| acc + eq_out_bit[z] * proof.s_out[z]);
+            if a_out_val * b_out_val != out_running {
+                return Err("keccak GKR out_mask_sc terminal mismatch");
+            }
+            let mut p_out = r_pack.clone();
+            p_out.extend_from_slice(&r_inpack);
+            p_out.extend_from_slice(&[E256::ZERO, E256::ONE, E256::ONE]);
+            p_out.extend_from_slice(&r_out_lane_prime);
+            (proof.c_out, p_out)
+        }
+    };
     tr.absorb_e256(proof.c_mid);
 
     let mut mid_running = proof.c_mid;
@@ -1782,16 +2672,6 @@ pub fn verify_keccak_gkr(
         return Err("keccak GKR mid_mask_sc terminal mismatch");
     }
 
-    let mut p_out = r_pack.clone();
-    p_out.extend_from_slice(&r_inpack);
-    p_out.extend_from_slice(&[
-        E256::ZERO,
-        E256::ONE,
-        E256::ONE,
-        E256::ZERO,
-        E256::ONE,
-        r_out_lane0,
-    ]);
     let mut p_mid = r_pack.clone();
     p_mid.extend_from_slice(&r_inpack);
     p_mid.push(E256::ONE);
@@ -1875,7 +2755,7 @@ pub fn verify_keccak_gkr(
             let c_alpha = f_pack[0] * alpha_seg;
             let mut acc = E256::ZERO;
             for j in 0..1600 {
-                let lj = if j < 128 {
+                let lj = if j < out_bits {
                     one_p_c * lambda_mid[j] + c_alpha * lambda_out[j]
                 } else {
                     one_p_c * lambda_mid[j]
@@ -2910,5 +3790,136 @@ mod tests {
         let mut tr4 = Transcript::new(b"test-batch-circuit");
         let spec_bad = verify_batch_circuit(&proof, b, &bad_pks, &msgs, &mut tr4).unwrap();
         assert_ne!(spec_bad.target, inner, "corrupted pk root must invalidate target!");
+    }
+
+    #[test]
+    fn m4ri8_g_poly_and_p2_match_scalar_bit_exact() {
+        let rmfe = rmfe_tables();
+        let one_poly = rmfe.emb_all1;
+        let mut s = 0x9988_7766_5544_3322u64;
+        let mut next_u16 = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s as u16
+        };
+        let half0 = 37usize;
+        let packs: Vec<[u16; 1600]> = (0..2 * half0)
+            .map(|_| core::array::from_fn(|_| next_u16()))
+            .collect();
+        let lam: Vec<E256> = (0..1600).map(|_| rand_e256(&mut s)).collect();
+        let eq_hp: Vec<E256> = (0..2 * half0).map(|_| rand_e256(&mut s)).collect();
+
+        // Scalar reference for `G_d(X)`
+        let mut g_ref = [E256::ZERO; 47];
+        for p in 0..2 * half0 {
+            let bits = &packs[p];
+            let mut local = [E256::ZERO; 47];
+            for j in 0..1600 {
+                let s0 = rmfe_emb(bits[j]);
+                let s1 = rmfe_emb(bits[along_x(j, 1)]);
+                let s2 = rmfe_emb(bits[along_x(j, 2)]);
+                let mut poly = clmul(one_poly as u64, s0 as u64) as u64
+                    ^ clmul((one_poly ^ s1) as u64, s2 as u64) as u64;
+                let lj = lam[j];
+                while poly != 0 {
+                    let deg = poly.trailing_zeros() as usize;
+                    local[deg] += lj;
+                    poly &= poly - 1;
+                }
+            }
+            for deg in 0..47 {
+                g_ref[deg] += eq_hp[p] * local[deg];
+            }
+        }
+        let lut = build_lam_m4ri8_lut(&lam, 200);
+        let mut g_pack_buf = vec![[E256::ZERO; 47]; 2 * half0];
+        let g_fast = compute_g_poly_m4ri8_ex(&packs, &eq_hp, &lut, 200, one_poly, Some(&mut g_pack_buf));
+        assert_eq!(g_fast, g_ref, "M4RI-8 G_d(X) must match scalar reference bit-exact!");
+
+        // Scalar reference for `p2` dual (`ex` and `ex1`)
+        let mut p2x_ref = [E256::ZERO; 47];
+        let mut p2x1_ref = [E256::ZERO; 47];
+        for p in 0..half0 {
+            let b0 = &packs[p];
+            let b1 = &packs[p + half0];
+            let mut local = [E256::ZERO; 47];
+            for j in 0..1600 {
+                let db = rmfe_emb(b0[along_x(j, 1)] ^ b1[along_x(j, 1)]);
+                let dc = rmfe_emb(b0[along_x(j, 2)] ^ b1[along_x(j, 2)]);
+                let mut poly = clmul(db as u64, dc as u64) as u64;
+                let lj = lam[j];
+                while poly != 0 {
+                    let deg = poly.trailing_zeros() as usize;
+                    local[deg] += lj;
+                    poly &= poly - 1;
+                }
+            }
+            let (e0, e1) = (eq_hp[p], eq_hp[p + half0]);
+            let de = e0 + e1;
+            let ex = e0 + de.times_x();
+            let ex1 = ex + de;
+            for deg in 0..47 {
+                p2x_ref[deg] += ex * local[deg];
+                p2x1_ref[deg] += ex1 * local[deg];
+            }
+        }
+        let (p2x_fast, p2x1_fast) =
+            compute_p2_poly_m4ri8_dual(&packs[..half0], &packs[half0..], &eq_hp, &lut, 200);
+        assert_eq!(p2x_fast, p2x_ref, "M4RI-8 p2_x must match scalar bit-exact!");
+        assert_eq!(p2x1_fast, p2x1_ref, "M4RI-8 p2_x1 must match scalar bit-exact!");
+    }
+
+    #[test]
+    fn keccak_gkr_384_completeness_and_tamper_rejection() {
+        let b = 5usize; // 32 permutations
+        let n_perms = 1usize << b;
+        let mut witness = vec![K::ZERO; n_perms * SLOTS_PER_PERM];
+        let mut s = 0x3840_3840_1234_5678u64;
+        for t in 0..n_perms {
+            let mut st = [0u64; 25];
+            for lane in 0..12 {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                st[lane] = s;
+            }
+            st[12] = crate::keccak384::COMPRESS_384_PAD_LANE12;
+            let mut mid = st;
+            keccak_f1600_rounds_raw(&mut mid, 0, 12);
+            let mut out = mid;
+            keccak_f1600_rounds_raw(&mut out, 12, 24);
+            let base = t * SLOTS_PER_PERM;
+            for lane in 0..25 {
+                witness[base + lane] = K(st[lane]);
+                witness[base + SLOT_MID_BASE + lane] = K(mid[lane]);
+            }
+            for lane in 0..6 {
+                witness[base + SLOT_WRAP_OUT_BASE + lane] = K(out[lane]);
+            }
+        }
+        let mut tr_p = Transcript::new(b"test-gkr-384");
+        let (proof, claims_p) = prove_keccak_gkr_384(&witness, b, &mut tr_p);
+
+        let mut bw = ByteWriter::new();
+        proof.write_with_mode(&mut bw, GkrOutMode::Keccak384_6Lanes);
+        let bytes = bw.into_bytes();
+        let mut br = ByteReader::new(&bytes);
+        let decoded = KeccakGkrProof::read_with_mode(&mut br, b, GkrOutMode::Keccak384_6Lanes)
+            .expect("decode 384 gkr");
+        br.finish().unwrap();
+
+        let mut tr_v = Transcript::new(b"test-gkr-384");
+        let claims_v = verify_keccak_gkr_384(&decoded, b, &mut tr_v).expect("verify 384 gkr");
+        assert_eq!(claims_p.p_out, claims_v.p_out);
+        assert_eq!(claims_p.s_out, claims_v.s_out);
+        assert_eq!(claims_p.p_mid, claims_v.p_mid);
+        assert_eq!(claims_p.p_end, claims_v.p_end);
+
+        // Tamper `out_mask_sc` -> Err!
+        let mut bad = decoded.clone();
+        bad.out_mask_sc[1].gx += E256::ONE;
+        let mut tr_bad = Transcript::new(b"test-gkr-384");
+        assert!(verify_keccak_gkr_384(&bad, b, &mut tr_bad).is_err());
     }
 }

@@ -243,28 +243,35 @@ pub fn keccak_f1600_x8_transposed(s: &mut [core::arch::x86_64::__m512i; 25]) {
     }
 }
 
+/// Lane-aligned Keccak-384 Merkle compression domain/pad constant for lane 12:
+/// `block[96] = 0x01` (internal-node domain tag), `block[97] = 0x01` (Keccak pad), `block[103] = 0x80`.
+/// Leaves `left` cleanly in `lanes 0..6` and `right` cleanly in `lanes 6..12` (zero byte shifts!),
+/// while `hash_leaf_384` appends `0x00` before `0x01` pad (100% prefix-free domain separation!).
+pub const COMPRESS_384_PAD_LANE12: u64 = 0x8000_0000_0000_0101;
+
 /// 8-way batched Keccak-384 Merkle internal-node compression (exact 1 AVX-512 Keccak-f[1600]x8!).
 #[inline]
 pub fn compress_384_x8_raw(lefts: &[Digest384; 8], rights: &[Digest384; 8]) -> [Digest384; 8] {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
     unsafe {
-        use core::arch::x86_64::{__m512i, _mm512_loadu_si512, _mm512_setzero_si512, _mm512_storeu_si512};
-        let mut blocks = [[0u64; 8]; 13];
+        use core::arch::x86_64::{
+            __m512i, _mm512_loadu_si512, _mm512_set1_epi64, _mm512_setzero_si512,
+            _mm512_storeu_si512,
+        };
+        let mut blocks = [[0u64; 8]; 12];
         for lane_idx in 0..8 {
-            let mut blk = [0u8; KECCAK384_RATE];
-            blk[0] = 0x01;
-            blk[1..49].copy_from_slice(&lefts[lane_idx]);
-            blk[49..97].copy_from_slice(&rights[lane_idx]);
-            blk[97] = 0x01;
-            blk[KECCAK384_RATE - 1] |= 0x80;
-            for w in 0..13 {
-                blocks[w][lane_idx] = u64::from_le_bytes(blk[w * 8..(w + 1) * 8].try_into().unwrap());
+            for w in 0..6 {
+                blocks[w][lane_idx] =
+                    u64::from_le_bytes(lefts[lane_idx][w * 8..(w + 1) * 8].try_into().unwrap());
+                blocks[6 + w][lane_idx] =
+                    u64::from_le_bytes(rights[lane_idx][w * 8..(w + 1) * 8].try_into().unwrap());
             }
         }
         let mut s = [_mm512_setzero_si512(); 25];
-        for w in 0..13 {
+        for w in 0..12 {
             s[w] = _mm512_loadu_si512(blocks[w].as_ptr() as *const __m512i);
         }
+        s[12] = _mm512_set1_epi64(COMPRESS_384_PAD_LANE12 as i64);
         keccak_f1600_x8_transposed(&mut s);
         let mut out_words = [[0u64; 8]; 6];
         for w in 0..6 {
@@ -289,7 +296,7 @@ pub fn compress_384_x8_raw(lefts: &[Digest384; 8], rights: &[Digest384; 8]) -> [
     }
 }
 
-/// 8-way batched Keccak-384 Merkle leaf hashing for 8 fixed-length payloads (`stride` bytes each).
+/// 8-way batched Keccak-384 Merkle leaf hashing (`payload || 0x00`, prefix-free vs `compress_384`!).
 /// Returns `(digests, total_perms)`.
 #[inline]
 pub fn hash_leaf_384_x8_raw(payloads: &[&[u8]; 8]) -> ([Digest384; 8], u64) {
@@ -300,34 +307,28 @@ pub fn hash_leaf_384_x8_raw(payloads: &[&[u8]; 8]) -> ([Digest384; 8], u64) {
             __m512i, _mm512_loadu_si512, _mm512_setzero_si512, _mm512_storeu_si512, _mm512_xor_si512,
         };
         let mut s = [_mm512_setzero_si512(); 25];
-        let total_len = stride + 1; // 0x00 domain prefix + payload
+        let total_len = stride + 1; // payload + 0x00 trailing domain byte
         let full_blocks = total_len / KECCAK384_RATE;
         let mut perms = 0u64;
 
         let mut bufs = [[0u8; KECCAK384_RATE]; 8];
         let mut offset = 0usize;
-        let mut first = true;
 
         for _ in 0..full_blocks {
             let mut words = [[0u64; 8]; 13];
             for k in 0..8 {
-                if first {
-                    bufs[k][0] = 0x00;
-                    bufs[k][1..KECCAK384_RATE].copy_from_slice(&payloads[k][0..KECCAK384_RATE - 1]);
-                } else {
-                    bufs[k].copy_from_slice(&payloads[k][offset..offset + KECCAK384_RATE]);
+                let take = (stride.saturating_sub(offset)).min(KECCAK384_RATE);
+                bufs[k][..take].copy_from_slice(&payloads[k][offset..offset + take]);
+                if take < KECCAK384_RATE {
+                    // Exact boundary: trailing 0x00 domain byte fills the final byte of this block!
+                    bufs[k][take] = 0x00;
                 }
                 for w in 0..13 {
                     words[w][k] =
                         u64::from_le_bytes(bufs[k][w * 8..(w + 1) * 8].try_into().unwrap());
                 }
             }
-            if first {
-                offset = KECCAK384_RATE - 1;
-                first = false;
-            } else {
-                offset += KECCAK384_RATE;
-            }
+            offset += KECCAK384_RATE;
             for w in 0..13 {
                 let v = _mm512_loadu_si512(words[w].as_ptr() as *const __m512i);
                 s[w] = _mm512_xor_si512(s[w], v);
@@ -340,14 +341,14 @@ pub fn hash_leaf_384_x8_raw(payloads: &[&[u8]; 8]) -> ([Digest384; 8], u64) {
         let mut words = [[0u64; 8]; 13];
         for k in 0..8 {
             bufs[k] = [0u8; KECCAK384_RATE];
-            let rem = stride - offset;
-            let pos = if first {
-                bufs[k][0] = 0x00;
-                bufs[k][1..1 + rem].copy_from_slice(&payloads[k][offset..]);
-                1 + rem
-            } else {
+            let pos = if offset <= stride {
+                let rem = stride - offset;
                 bufs[k][..rem].copy_from_slice(&payloads[k][offset..]);
-                rem
+                bufs[k][rem] = 0x00; // trailing domain tag
+                rem + 1
+            } else {
+                // `0x00` domain tag was already absorbed in the last full block
+                0
             };
             bufs[k][pos] ^= 0x01;
             bufs[k][KECCAK384_RATE - 1] ^= 0x80;
@@ -428,19 +429,16 @@ pub fn sha3_384(data: &[u8]) -> Digest384 {
     sponge_384(data, 0x06)
 }
 
-/// Raw uncounted single-permutation 2-to-1 Merkle internal node compression.
+/// Raw uncounted single-permutation lane-aligned 2-to-1 Merkle internal node compression
+/// (`left || right || 0x01`, standard 24-round Keccak-f[1600]).
 #[inline]
 pub fn compress_384_raw(left: &Digest384, right: &Digest384) -> Digest384 {
     let mut state = [0u64; 25];
-    let mut block = [0u8; KECCAK384_RATE];
-    block[0] = 0x01;
-    block[1..49].copy_from_slice(left);
-    block[49..97].copy_from_slice(right);
-    block[97] = 0x01;
-    block[KECCAK384_RATE - 1] |= 0x80;
-    for i in 0..13 {
-        state[i] = u64::from_le_bytes(block[i * 8..(i + 1) * 8].try_into().unwrap());
+    for i in 0..6 {
+        state[i] = u64::from_le_bytes(left[i * 8..(i + 1) * 8].try_into().unwrap());
+        state[6 + i] = u64::from_le_bytes(right[i * 8..(i + 1) * 8].try_into().unwrap());
     }
+    state[12] = COMPRESS_384_PAD_LANE12;
     keccak_f1600_raw(&mut state);
     let mut out = [0u8; DIGEST_BYTES];
     for i in 0..6 {
@@ -455,13 +453,12 @@ pub fn compress_384(left: &Digest384, right: &Digest384) -> Digest384 {
     compress_384_raw(left, right)
 }
 
-/// Raw uncounted domain-separated Merkle leaf hash (`0x00 || payload`), returning `(digest, perms)`.
+/// Raw uncounted domain-separated Merkle leaf hash (`payload || 0x00`), returning `(digest, perms)`.
 #[inline]
 pub fn hash_leaf_384_raw(payload: &[u8]) -> (Digest384, u64) {
     let mut state = [0u64; 25];
     let mut buf = [0u8; KECCAK384_RATE];
-    buf[0] = 0x00;
-    let mut pos = 1usize;
+    let mut pos = 0usize;
     let mut offset = 0usize;
     let mut perms = 0u64;
     while offset < payload.len() {
@@ -478,6 +475,18 @@ pub fn hash_leaf_384_raw(payload: &[u8]) -> (Digest384, u64) {
             buf = [0u8; KECCAK384_RATE];
             pos = 0;
         }
+    }
+    // Append trailing 0x00 domain tag (prefix-free vs compress_384's trailing 0x01!)
+    buf[pos] = 0x00;
+    pos += 1;
+    if pos == KECCAK384_RATE {
+        for i in 0..13 {
+            state[i] ^= u64::from_le_bytes(buf[i * 8..(i + 1) * 8].try_into().unwrap());
+        }
+        keccak_f1600_raw(&mut state);
+        perms += 1;
+        buf = [0u8; KECCAK384_RATE];
+        pos = 0;
     }
     buf[pos] ^= 0x01;
     buf[KECCAK384_RATE - 1] ^= 0x80;

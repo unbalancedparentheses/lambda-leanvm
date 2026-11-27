@@ -9,6 +9,7 @@ pub mod frs;
 pub mod keccak384;
 pub mod keccak_gkr;
 pub mod merkle;
+pub mod merkle_wrap;
 pub mod ntt;
 pub mod warp;
 pub mod whir_decider;

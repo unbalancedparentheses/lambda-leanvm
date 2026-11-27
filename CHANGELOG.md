@@ -8,11 +8,18 @@ Chronological log of all verified research, engineering, hardware, and formal ve
 
 ### Active Parallel Sprints
 - **Track 1 M6 (Running):** Porting remaining PCS WHIR opening / folding to `wgpu` on RX 9060 XT + kernel tuning to beat 9950X (`920.8 ms`) end-to-end while staying 100% byte-identical + upstream PR guide.
-- **Track 2 M7 (Phase 2 — Running):** **Merkle-Only "WARP-then-Wrap"** (`src/merkle_wrap.rs`, backed by Lean 4 `+1`-query union bound) + **Bit-Sliced / `M4RI` Early GKR** (`5a` bottleneck).
 
 ---
 
 ## [Committed & Verified] — 2026-11-27
+
+### Track 2 M7 (PQ-Safe Phase 2): Bit-Sliced `M4RI-8` Early GKR + Merkle-Only "WARP-then-Wrap"
+- Added [`prototypes/keccak-warp-v1/src/merkle_wrap.rs`](prototypes/keccak-warp-v1/src/merkle_wrap.rs), upgraded [`keccak_gkr.rs`](prototypes/keccak-warp-v1/src/keccak_gkr.rs), [`keccak384.rs`](prototypes/keccak-warp-v1/src/keccak384.rs), [`e2e.rs`](prototypes/keccak-warp-v1/src/e2e.rs), and [`notes/track2-milestone7-merkle-wrap-and-bitsliced-gkr.md`](notes/track2-milestone7-merkle-wrap-and-bitsliced-gkr.md).
+- **25/25 unit tests PASS** (`0` warnings) + **18/18** full E2E benchmark cases with full 20-bit PoW grinding and mandatory negative tamper suite at both 100b & 128b QROM.
+- **Bit-sliced / `M4RI-8` + `VPCLMULQDQ` GKR (`5a` + `5b` + fused Round 1):** cut `11,200`-sig Depth-12 Keccak GKR from `31.64 s` (M5) → `28.20 s` (M6) → **`16.04 s`** (`2.0×` GKR speedup, **`26.42 s` / `424 sigs/s`** total at `11,200` sigs; **`482.4 sigs/s`** at `1,400` sigs).
+- **PQ-Safe Merkle-Only "WARP-then-Wrap"** (`KWRP03W\0`, strictly `E256` + standard 24-rd `Keccak-384` + Lean 4 `+1` query union-bound margin on outer & wrap):
+  - Terminal wrap costs only **`0.91–0.96 s`** on CPU, collapsing `11,200`-sig proofs from `3,062 / 3,836 KiB` (M5) → **`1,374.3 KiB` (`1.34 MiB`, `125.6 B/sig`)** at 100b QROM and **`1,640.0 KiB` (`1.60 MiB`, `149.9 B/sig`)** at 128b QROM!
+  - Cuts verifier Keccak perms by **`>51%`** (`52,819 → 25,605` at 100b; `64,529 → 29,407` at 128b), standalone verify **`44.7 / 47.3 ms`** (`< 4.2 µs/sig`).
 
 ### Track 2 GPU: Standalone Portable `wgpu` Accelerator for `Keccak-WARP-v1`
 - Created [`prototypes/keccak-warp-gpu/`](prototypes/keccak-warp-gpu/) + [`notes/track2-wgpu-keccak-warp.md`](notes/track2-wgpu-keccak-warp.md).
