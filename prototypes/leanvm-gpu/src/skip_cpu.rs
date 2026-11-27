@@ -34,12 +34,14 @@ pub const POWERS24: [[u8; 8 * POINTS24]; POINTS24] = {
     powers
 };
 
-/// Static eval table for `skip_sums_bs.wgsl`:
-/// `eval24[pt * 512 + byte]` = `lo[256]`, `eval24[pt * 512 + 256 + byte]` = `hi[256]` (24 * 512 u32s = 48 KiB).
+/// Static eval table for `skip_sums_bs.wgsl` v15 (22 tight CRT points in 6 batches:
+/// batches `0..4` pack 4 CRT points x 8 z-slices; batch `5` packs 2 CRT points (`20, 21`) x 16 z-slices!).
 pub fn build_skip_bs_static_eval() -> Vec<u32> {
-    let mut eval24 = vec![0u32; POINTS24 * 512];
-    for pt in 0..POINTS24 {
-        let base = pt * 512;
+    const POINTS22: usize = 22;
+    let mut eval24 = vec![0u32; (POINTS24 / 4) * 512];
+    let mut pt_lo = [[0u8; 256]; POINTS22];
+    let mut pt_hi = [[0u8; 256]; POINTS22];
+    for pt in 0..POINTS22 {
         for byte in 0..256 {
             let p_lo = RMFE.emb_lo[byte];
             let p_hi = RMFE.emb_hi[byte];
@@ -52,34 +54,56 @@ pub fn build_skip_bs_static_eval() -> Vec<u32> {
                     v_hi ^= POWERS24[pt][n];
                 }
             }
-            eval24[base + byte] = v_lo as u32;
-            eval24[base + 256 + byte] = v_hi as u32;
+            pt_lo[pt][byte] = v_lo;
+            pt_hi[pt][byte] = v_hi;
         }
+    }
+    for batch in 0..5 {
+        let p0 = batch * 4;
+        let base = batch * 512;
+        for byte in 0..256 {
+            eval24[base + byte] = (pt_lo[p0][byte] as u32)
+                | ((pt_lo[p0 + 1][byte] as u32) << 8)
+                | ((pt_lo[p0 + 2][byte] as u32) << 16)
+                | ((pt_lo[p0 + 3][byte] as u32) << 24);
+            eval24[base + 256 + byte] = (pt_hi[p0][byte] as u32)
+                | ((pt_hi[p0 + 1][byte] as u32) << 8)
+                | ((pt_hi[p0 + 2][byte] as u32) << 16)
+                | ((pt_hi[p0 + 3][byte] as u32) << 24);
+        }
+    }
+    // Batch 5 (`pt = 20, 21` only, packed in low 16 bits for 16-z half-batch!)
+    let base5 = 5 * 512;
+    for byte in 0..256 {
+        eval24[base5 + byte] = (pt_lo[20][byte] as u32) | ((pt_lo[21][byte] as u32) << 8);
+        eval24[base5 + 256 + byte] = (pt_hi[20][byte] as u32) | ((pt_hi[21][byte] as u32) << 8);
     }
     eval24
 }
 
-/// Per-layer dynamic tables for 4-point-packed 32-wide bit-sliced `skip_sums_bs.wgsl` (< 0.2 ms on CPU):
-/// 1. `weight_bs`: `6 * 5 * 8 * 5 * 8 = 9,600` u32s (`38.4 KiB`), indexed as
-///    `((((batch * 5 + y) * 8 + zc) * 5 + x) * 8 + bit)` where byte `pi in 0..3` bit `dz in 0..7` is
-///    bit `bit` of `weight24(batch * 4 + pi, j)` for `z = zc * 8 + dz`.
-/// 2. `crt_eval_s`: `24 * 256` `F128` (`[u32; 4]`) = `96 KiB` M4RI-8 map `res -> eval_s(CRT_pt(res))`.
+/// Per-layer dynamic tables for 22-point tight CRT `skip_sums_bs.wgsl` v15 (44 zc-iters instead of 48 = -8.33%!):
+/// 1. `weight_bs`: `6 * 5 * 8 * 5 * 8 = 9,600` u32s (`38.4 KiB`):
+///    - Batches `0..4`: 4 CRT points x 8 z-slices (`zc = 0..7`).
+///    - Batch `5`: 2 CRT points (`20, 21`) x 16 z-slices (`zc = 0..3`, `zh = 0` in bytes `0,1`, `zh = 1` in bytes `2,3`).
+/// 2. `crt_eval_s`: `24 * 256` `F128` (`[u32; 4]`) = `96 KiB`, where `pt 0..21` use exact `N=176` CRT inverse
+///    and `pt 22, 23` mirror `pt 20, 21` so `eval_crt_x4` needs ZERO branches!
 pub fn build_skip_bs_layer_tables(
     weight_polys: &[Element; BITS],
     s: F128,
 ) -> (Vec<u32>, Vec<[u32; 4]>) {
     use std::sync::OnceLock;
-    const N: usize = 8 * POINTS24;
+    const POINTS22: usize = 22;
+    const N: usize = 8 * POINTS22; // 176 > 173 = deg(w*e1*e2)!
 
     struct StaticTables {
-        w_byte_tbl: Box<[[[u8; 256]; 16]; POINTS24]>,
-        crt_inv_cols: Box<[[u64; 3]; N]>, // column `r` of inverse matrix as 192-bit mask over `n = 0..191`
+        w_byte_tbl: Box<[[[u8; 256]; 16]; POINTS22]>,
+        crt_inv_cols: Box<[[u64; 3]; N]>,
     }
 
     static STATIC: OnceLock<StaticTables> = OnceLock::new();
     let st = STATIC.get_or_init(|| {
-        let mut w_byte_tbl = Box::new([[[0u8; 256]; 16]; POINTS24]);
-        for pt in 0..POINTS24 {
+        let mut w_byte_tbl = Box::new([[[0u8; 256]; 16]; POINTS22]);
+        for pt in 0..POINTS22 {
             for a in 0..16 {
                 for byte in 0..256 {
                     let mut v = 0u8;
@@ -129,29 +153,61 @@ pub fn build_skip_bs_layer_tables(
     });
 
     use rayon::prelude::*;
-    let mut weight_bs = vec![0u32; 6 * 5 * 8 * 5 * 8];
+    let mut weight_bs = vec![0u32; (POINTS24 / 4) * 5 * 8 * 5 * 8];
     weight_bs.par_chunks_mut(5 * 8 * 5 * 8).enumerate().for_each(|(batch, batch_out)| {
-        for pi in 0..4 {
-            let pt = batch * 4 + pi;
-            let tbl = &st.w_byte_tbl[pt];
-            let byte_shift = pi * 8;
-            for y in 0..5 {
-                for zc in 0..8 {
-                    for x in 0..5 {
-                        let lane = 5 * y + x;
-                        let base = ((y * 8 + zc) * 5 + x) * 8;
-                        for dz in 0..8 {
-                            let j = lane * 64 + zc * 8 + dz;
-                            let wp = weight_polys[j];
-                            let mut v = 0u8;
-                            for a in 0..8 {
-                                v ^= tbl[a][((wp[0] >> (8 * a)) & 0xff) as usize];
-                                v ^= tbl[8 + a][((wp[1] >> (8 * a)) & 0xff) as usize];
+        if batch < 5 {
+            for pi in 0..4 {
+                let pt = batch * 4 + pi;
+                let tbl = &st.w_byte_tbl[pt];
+                for y in 0..5 {
+                    for zc in 0..8 {
+                        for x in 0..5 {
+                            let lane = 5 * y + x;
+                            let base = ((y * 8 + zc) * 5 + x) * 8;
+                            for dz in 0..8 {
+                                let j = lane * 64 + zc * 8 + dz;
+                                let wp = weight_polys[j];
+                                let mut v = 0u8;
+                                for a in 0..8 {
+                                    v ^= tbl[a][((wp[0] >> (8 * a)) & 0xff) as usize];
+                                    v ^= tbl[8 + a][((wp[1] >> (8 * a)) & 0xff) as usize];
+                                }
+                                let mask = 1u32 << (pi * 8 + dz);
+                                for bit in 0..8 {
+                                    if (v >> bit) & 1 == 1 {
+                                        batch_out[base + bit] |= mask;
+                                    }
+                                }
                             }
-                            let mask = 1u32 << (byte_shift + dz);
-                            for bit in 0..8 {
-                                if (v >> bit) & 1 == 1 {
-                                    batch_out[base + bit] |= mask;
+                        }
+                    }
+                }
+            }
+        } else {
+            // Batch 5: 2 CRT points (20, 21) x 16 z-slices (`zc = 0..3`, `zh = 0` in bytes 0,1, `zh = 1` in bytes 2,3)!
+            for pi in 0..2 {
+                let pt = 20 + pi;
+                let tbl = &st.w_byte_tbl[pt];
+                for y in 0..5 {
+                    for zc in 0..4 {
+                        for x in 0..5 {
+                            let lane = 5 * y + x;
+                            let base = ((y * 8 + zc) * 5 + x) * 8;
+                            for dz in 0..16 {
+                                let j = lane * 64 + zc * 16 + dz;
+                                let wp = weight_polys[j];
+                                let mut v = 0u8;
+                                for a in 0..8 {
+                                    v ^= tbl[a][((wp[0] >> (8 * a)) & 0xff) as usize];
+                                    v ^= tbl[8 + a][((wp[1] >> (8 * a)) & 0xff) as usize];
+                                }
+                                let zh = dz >> 3;
+                                let d = dz & 7;
+                                let mask = 1u32 << (zh * 16 + pi * 8 + d);
+                                for bit in 0..8 {
+                                    if (v >> bit) & 1 == 1 {
+                                        batch_out[base + bit] |= mask;
+                                    }
                                 }
                             }
                         }
@@ -166,7 +222,7 @@ pub fn build_skip_bs_layer_tables(
         s_pows[n] = s_pows[n - 1] * s;
     }
     let mut crt_eval_s = vec![[0u32; 4]; POINTS24 * 256];
-    crt_eval_s.par_chunks_mut(256).enumerate().for_each(|(pt, pt_out)| {
+    crt_eval_s[..POINTS22 * 256].par_chunks_mut(256).enumerate().for_each(|(pt, pt_out)| {
         for b in 0..8 {
             let col = st.crt_inv_cols[8 * pt + b];
             let mut img = F128::ZERO;
@@ -191,6 +247,10 @@ pub fn build_skip_bs_layer_tables(
             }
         }
     });
+    // Mirror `pt 20, 21` into `pt 22, 23` so `eval_crt_x4` evaluates `batch == 5` with ZERO branches!
+    for i in 0..(2 * 256) {
+        crt_eval_s[22 * 256 + i] = crt_eval_s[20 * 256 + i];
+    }
 
     (weight_bs, crt_eval_s)
 }

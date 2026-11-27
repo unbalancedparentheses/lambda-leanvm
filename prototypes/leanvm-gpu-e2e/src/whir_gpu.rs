@@ -926,25 +926,20 @@ fn transpose_s_hat(s_hat_v: &[F128; 64]) -> [F64; 128] {
     s_hat_u
 }
 
-/// GPU-backed Ligero commitment for WHIR levels `>= 1` (NTT + CutTree Merkle in VRAM, opens ONLY queried leaf groups!)
+/// GPU-backed Ligero commitment for WHIR levels `>= 1` (persistent ping-pong `cw_buf` + fused NTT+Merkle!)
 struct GpuLigero {
-    cw_buf: wgpu::Buffer,
+    cw_buf: std::sync::Arc<wgpu::Buffer>,
     cut_nodes: Vec<Hash>,
     cut: usize,
     block_len: usize,
     num_interleaved: usize,
 }
 
-impl Drop for GpuLigero {
-    fn drop(&mut self) {
-        self.cw_buf.destroy();
-    }
-}
-
 impl GpuLigero {
     fn commit_from_vram(
         pipe: &GpuPipeline,
         p_buf: &wgpu::Buffer,
+        pool_slot: usize,
         log_msg_cols: usize,
         log_num_interleaved: usize,
         log_inv_rate: usize,
@@ -952,10 +947,15 @@ impl GpuLigero {
         let num_interleaved = 1usize << log_num_interleaved;
         let log_block = log_msg_cols + log_inv_rate;
         let block_len = 1usize << log_block;
-        let row_words = 2 * num_interleaved;
         let cut = if block_len >= 4096 { 4 } else { 0 };
-        let cw_buf = pipe.ntt_encode_interleaved_gpu_k(p_buf, log_msg_cols, num_interleaved, log_inv_rate);
-        let (_root, cut_nodes, _ms) = pipe.merkle_commit_gpu_with_tree(&cw_buf, block_len, row_words, row_words, cut);
+        let (cw_buf, _root, cut_nodes) = pipe.ntt_and_merkle_interleaved_gpu_k(
+            p_buf,
+            pool_slot,
+            log_msg_cols,
+            num_interleaved,
+            log_inv_rate,
+            cut,
+        );
         Self {
             cw_buf,
             cut_nodes,
@@ -968,13 +968,14 @@ impl GpuLigero {
     fn commit_from_slice(
         pipe: &GpuPipeline,
         poly: &[F128],
+        pool_slot: usize,
         log_msg_cols: usize,
         log_num_interleaved: usize,
         log_inv_rate: usize,
     ) -> Self {
         let poly_gpu: Vec<GpuF128> = poly.iter().map(|&x| to_gpu(x)).collect();
         let p_buf = pipe.upload_f128_buffer("whir_lx_poly", &poly_gpu);
-        Self::commit_from_vram(pipe, &p_buf, log_msg_cols, log_num_interleaved, log_inv_rate)
+        Self::commit_from_vram(pipe, &p_buf, pool_slot, log_msg_cols, log_num_interleaved, log_inv_rate)
     }
 
     fn root(&self) -> Hash {
@@ -1150,6 +1151,7 @@ pub fn open_batch_mixed_whir_stacked_gpu(
     let wtns_l1 = LevelWitness::Gpu(GpuLigero::commit_from_vram(
         pipe,
         &dense_st.f_a,
+        0,
         mu0 - k1,
         k1,
         config.log_inv_rates[1],
@@ -1297,7 +1299,7 @@ pub fn open_batch_mixed_whir_stacked_gpu(
         let t_cm = std::time::Instant::now();
         let t_lv_cm = std::time::Instant::now();
         let wtns_next = if (mu - k_next + rate_next) >= 12 {
-            LevelWitness::Gpu(GpuLigero::commit_from_slice(pipe, &p, mu - k_next, k_next, rate_next))
+            LevelWitness::Gpu(GpuLigero::commit_from_slice(pipe, &p, level & 1, mu - k_next, k_next, rate_next))
         } else {
             LevelWitness::Cpu(SmallLigero::commit(&p, mu - k_next, k_next, rate_next))
         };

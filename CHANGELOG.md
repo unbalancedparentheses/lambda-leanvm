@@ -8,6 +8,13 @@ Chronological log of all verified research, engineering, hardware, and formal ve
 
 ## [Committed & Verified] — 2026-11-27
 
+### Track 1 M7: `755.6 ms` (`1.388M perms/s`) Byte-Identical `leanVM` GPU E2E on $350 RX 9060 XT (`1.22×` vs 9950X, `1.60×` vs M4 Max!)
+- Upgraded [`prototypes/leanvm-gpu/`](prototypes/leanvm-gpu/) and [`prototypes/leanvm-gpu-e2e/`](prototypes/leanvm-gpu-e2e/) + [`notes/track1-milestone7-sub700ms-gpu.md`](notes/track1-milestone7-sub700ms-gpu.md).
+- **Headline (`KECCAK_N_LOG=20`, `1,048,576` standard 24-rd Keccak-f[1600] perms, $350 AMD RX 9060 XT, 100% portable `wgpu`):**
+  - **`755.6 ms` (`1,387,747 perms/s`)** — **`-146.7 ms` (`-16.3%`)** faster than M6 (`902.3 ms`), **`3.27×` faster** than M4 (`2,474.5 ms`), **`1.22×` faster than EF's 16-core Ryzen 9 9950X (`920.8 ms`)**, **`1.60×` faster than Apple M4 Max (`1,210 ms`)**, and **`2.09×` faster than this host's native CPU prover (`1,577 ms`)**!
+  - Key wins: **`12× skip_sums_bs`** `387.2 → 285.6 ms` (`-101.6 ms`, 22-pt tight CRT, `7.69 KiB` LDS = `8` WGs/CU, stride 41 = 0 bank conflicts); **`PCS WHIR`** `110.3 → 87.8 ms` (`-22.5 ms`, **`11.27×`** vs M4); dedicated `4 KiB` LDS `round_quad_f128` (`-15.5 ms`); `pack_products` `-10.5 ms`; `witness` `44.0 ms`.
+  - **100% BYTE-IDENTICAL verification gate (`0` warnings):** `N_LOG=14` (`213,248 B`), `N_LOG=16` (`234,332 B`), `N_LOG=20` (`288,800 B`, `4.74 ms` verify) — **0 byte diffs** vs `repos/leanVM` CPU prover, all accepted `Ok(())` by EF's unmodified `verifier::verify_keccak_batch`.
+
 ### Track 4 M6: 152 `leanchecker`-Verified Lean 4 Theorems (`BatchedGKR` RLC Soundness) + Live Rust→Lean `warp_crosscheck`
 - Added [`WarpLean/BatchedGKR.lean`](formal/warp-lean/WarpLean/BatchedGKR.lean) & [`WarpLean/CrossCheckMain.lean`](formal/warp-lean/WarpLean/CrossCheckMain.lean) (`lake exe warp_crosscheck`) + [`notes/track4-milestone6-batched-gkr-and-crosscheck-exe.md`](notes/track4-milestone6-batched-gkr-and-crosscheck-exe.md).
 - **152 `leanchecker`-verified theorems** across 13 zero-Mathlib modules (`0 sorry`, `0 warnings`, `0 native_decide`, standard axioms only):

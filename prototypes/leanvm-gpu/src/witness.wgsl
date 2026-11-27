@@ -597,11 +597,56 @@ fn load_slab_word(round: u32, n_blocks: u32, g: u32, lane: u32, z: u32, w_col: u
     }
 }
 
-// Ultra-fast 5-lane row-shared bit-untranspose from bit-sliced witness slab -> lane-major F64 output!
-// Reads each slab lane ONLY ONCE (3x less VRAM bandwidth than per-lane `chi`), applying bit-sliced `chi + RC[round-1]`
-// across all 5 lanes of row `y` in registers, then untransposing via `s_data` (ZERO VGPR spill in `witness_pipe`!).
-// Reuses `Params`: `n_instances = round_idx`, `n_blocks = n_blocks`, `depth = dst_slot_base`, `n_padded = n_padded`.
+// Ultra-fast 5-lane row-shared 8x32-butterfly bit-untranspose from bit-sliced witness slab -> lane-major F64 output!
+// Uses the exact inverse 3-stage 8x32 butterfly (4 LDS reads/thread instead of 32 -> 8x faster than bit-by-bit!)
+// Reads each slab lane ONLY ONCE, applying bit-sliced `chi + RC[round-1]` across all 5 lanes of row `y` in registers.
 // Dispatch: `(n_blocks * 2, 5, 1)` with `@workgroup_size(256)` — 100% coalesced reads AND writes!
+fn butterfly_untranspose_lane(chunk: u32, t: u32, z_load: u32, c_load: u32, tid: u32, a_lo: u32, a_hi: u32) -> vec2<u32> {
+    // Store both halves (`0..255` = lo, `256..511` = hi) into `s_data[0..512]`
+    // Wait: `z_load = tid >> 3` (0..31), `c_load = tid & 7` (0..7)
+    s_data[c_load * 32u + z_load] = a_lo;
+    s_data[256u + c_load * 32u + z_load] = a_hi;
+    workgroupBarrier();
+
+    // 64 threads (`tid < 64`) transpose ALL 8 chunks x 4 z-groups x 2 halves = 64 8x32 butterflies!
+    if (tid < 64u) {
+        let tr_base = tid * 8u;
+        var x0 = s_data[tr_base + 0u]; var x1 = s_data[tr_base + 1u];
+        var x2 = s_data[tr_base + 2u]; var x3 = s_data[tr_base + 3u];
+        var x4 = s_data[tr_base + 4u]; var x5 = s_data[tr_base + 5u];
+        var x6 = s_data[tr_base + 6u]; var x7 = s_data[tr_base + 7u];
+
+        var tmp: u32;
+        tmp = ((x0 >> 1u) ^ x1) & 0x55555555u; x1 ^= tmp; x0 ^= (tmp << 1u);
+        tmp = ((x2 >> 1u) ^ x3) & 0x55555555u; x3 ^= tmp; x2 ^= (tmp << 1u);
+        tmp = ((x4 >> 1u) ^ x5) & 0x55555555u; x5 ^= tmp; x4 ^= (tmp << 1u);
+        tmp = ((x6 >> 1u) ^ x7) & 0x55555555u; x7 ^= tmp; x6 ^= (tmp << 1u);
+
+        tmp = ((x0 >> 2u) ^ x2) & 0x33333333u; x2 ^= tmp; x0 ^= (tmp << 2u);
+        tmp = ((x1 >> 2u) ^ x3) & 0x33333333u; x3 ^= tmp; x1 ^= (tmp << 2u);
+        tmp = ((x4 >> 2u) ^ x6) & 0x33333333u; x6 ^= tmp; x4 ^= (tmp << 2u);
+        tmp = ((x5 >> 2u) ^ x7) & 0x33333333u; x7 ^= tmp; x5 ^= (tmp << 2u);
+
+        tmp = ((x0 >> 4u) ^ x4) & 0x0f0f0f0fu; x4 ^= tmp; x0 ^= (tmp << 4u);
+        tmp = ((x1 >> 4u) ^ x5) & 0x0f0f0f0fu; x5 ^= tmp; x1 ^= (tmp << 4u);
+        tmp = ((x2 >> 4u) ^ x6) & 0x0f0f0f0fu; x6 ^= tmp; x2 ^= (tmp << 4u);
+        tmp = ((x3 >> 4u) ^ x7) & 0x0f0f0f0fu; x7 ^= tmp; x3 ^= (tmp << 4u);
+
+        s_data[tr_base + 0u] = x0; s_data[tr_base + 1u] = x1;
+        s_data[tr_base + 2u] = x2; s_data[tr_base + 3u] = x3;
+        s_data[tr_base + 4u] = x4; s_data[tr_base + 5u] = x5;
+        s_data[tr_base + 6u] = x6; s_data[tr_base + 7u] = x7;
+    }
+    workgroupBarrier();
+
+    let t_lo = t & 7u;
+    let shift = (t >> 3u) * 8u;
+    let lo_v = pack_transposed(chunk * 32u + t_lo, shift);
+    let hi_v = pack_transposed(256u + chunk * 32u + t_lo, shift);
+    workgroupBarrier();
+    return vec2<u32>(lo_v, hi_v);
+}
+
 @compute @workgroup_size(256)
 fn extract_e2e_round(
     @builtin(local_invocation_id) lid: vec3<u32>,
@@ -626,66 +671,84 @@ fn extract_e2e_round(
     let t = tid & 31u;            // 0..31
     let inst = g * 512u + (half_blk * 8u + chunk) * 32u + t;
 
-    var lo0 = 0u; var hi0 = 0u;
-    var lo1 = 0u; var hi1 = 0u;
-    var lo2 = 0u; var hi2 = 0u;
-    var lo3 = 0u; var hi3 = 0u;
-    var lo4 = 0u; var hi4 = 0u;
+    // Load lo half (`z = 0..31`) & hi half (`z = 32..63`) for all 5 lanes of row `y`!
+    let w0l = load_slab_word(round, n_blocks, g, y_lane + 0u, z_load, w_col_load);
+    let w1l = load_slab_word(round, n_blocks, g, y_lane + 1u, z_load, w_col_load);
+    let w2l = load_slab_word(round, n_blocks, g, y_lane + 2u, z_load, w_col_load);
+    let w3l = load_slab_word(round, n_blocks, g, y_lane + 3u, z_load, w_col_load);
+    let w4l = load_slab_word(round, n_blocks, g, y_lane + 4u, z_load, w_col_load);
 
-    for (var half_z: u32 = 0u; half_z < 2u; half_z = half_z + 1u) {
-        let z = half_z * 32u + z_load;
-        let w0 = load_slab_word(round, n_blocks, g, y_lane + 0u, z, w_col_load);
-        let w1 = load_slab_word(round, n_blocks, g, y_lane + 1u, z, w_col_load);
-        let w2 = load_slab_word(round, n_blocks, g, y_lane + 2u, z, w_col_load);
-        let w3 = load_slab_word(round, n_blocks, g, y_lane + 3u, z, w_col_load);
-        let w4 = load_slab_word(round, n_blocks, g, y_lane + 4u, z, w_col_load);
+    let w0h = load_slab_word(round, n_blocks, g, y_lane + 0u, 32u + z_load, w_col_load);
+    let w1h = load_slab_word(round, n_blocks, g, y_lane + 1u, 32u + z_load, w_col_load);
+    let w2h = load_slab_word(round, n_blocks, g, y_lane + 2u, 32u + z_load, w_col_load);
+    let w3h = load_slab_word(round, n_blocks, g, y_lane + 3u, 32u + z_load, w_col_load);
+    let w4h = load_slab_word(round, n_blocks, g, y_lane + 4u, 32u + z_load, w_col_load);
 
-        var a0 = w0; var a1 = w1; var a2 = w2; var a3 = w3; var a4 = w4;
-        if (round > 0u) {
-            a0 = w0 ^ ((~w1) & w2);
-            a1 = w1 ^ ((~w2) & w3);
-            a2 = w2 ^ ((~w3) & w4);
-            a3 = w3 ^ ((~w4) & w0);
-            a4 = w4 ^ ((~w0) & w1);
-            if (y == 0u) {
-                let rc = select(RC_LO[round - 1u], RC_HI[round - 1u], half_z == 1u);
-                if (((rc >> z_load) & 1u) != 0u) {
-                    a0 ^= 0xffffffffu;
-                }
-            }
+    var a0l = w0l; var a1l = w1l; var a2l = w2l; var a3l = w3l; var a4l = w4l;
+    var a0h = w0h; var a1h = w1h; var a2h = w2h; var a3h = w3h; var a4h = w4h;
+    if (round > 0u) {
+        a0l = w0l ^ ((~w1l) & w2l); a1l = w1l ^ ((~w2l) & w3l); a2l = w2l ^ ((~w3l) & w4l);
+        a3l = w3l ^ ((~w4l) & w0l); a4l = w4l ^ ((~w0l) & w1l);
+        a0h = w0h ^ ((~w1h) & w2h); a1h = w1h ^ ((~w2h) & w3h); a2h = w2h ^ ((~w3h) & w4h);
+        a3h = w3h ^ ((~w4h) & w0h); a4h = w4h ^ ((~w0h) & w1h);
+        if (y == 0u) {
+            if (((RC_LO[round - 1u] >> z_load) & 1u) != 0u) { a0l ^= 0xffffffffu; }
+            if (((RC_HI[round - 1u] >> z_load) & 1u) != 0u) { a0h ^= 0xffffffffu; }
         }
-
-        // Store all 5 lanes in `s_data` (5 * 264 = 1,320 <= 2,048 u32s, 33 stride = ZERO bank conflicts!)
-        let slot = c_load * 33u + z_load;
-        s_data[0u    + slot] = a0;
-        s_data[264u  + slot] = a1;
-        s_data[528u  + slot] = a2;
-        s_data[792u  + slot] = a3;
-        s_data[1056u + slot] = a4;
-        workgroupBarrier();
-
-        let base = chunk * 33u;
-        var v0 = 0u; var v1 = 0u; var v2 = 0u; var v3 = 0u; var v4 = 0u;
-        for (var b: u32 = 0u; b < 32u; b = b + 1u) {
-            v0 |= ((s_data[0u    + base + b] >> t) & 1u) << b;
-            v1 |= ((s_data[264u  + base + b] >> t) & 1u) << b;
-            v2 |= ((s_data[528u  + base + b] >> t) & 1u) << b;
-            v3 |= ((s_data[792u  + base + b] >> t) & 1u) << b;
-            v4 |= ((s_data[1056u + base + b] >> t) & 1u) << b;
-        }
-        if (half_z == 0u) {
-            lo0 = v0; lo1 = v1; lo2 = v2; lo3 = v3; lo4 = v4;
-        } else {
-            hi0 = v0; hi1 = v1; hi2 = v2; hi3 = v3; hi4 = v4;
-        }
-        workgroupBarrier();
     }
 
+    // Batch 4 lanes (`a0..a3`) into 100% full 256-thread 8x32 butterfly (`2,048` u32s = 8 KiB LDS)!
+    let slot = c_load * 32u + z_load;
+    s_data[0u * 256u + slot] = a0l; s_data[1u * 256u + slot] = a0h;
+    s_data[2u * 256u + slot] = a1l; s_data[3u * 256u + slot] = a1h;
+    s_data[4u * 256u + slot] = a2l; s_data[5u * 256u + slot] = a2h;
+    s_data[6u * 256u + slot] = a3l; s_data[7u * 256u + slot] = a3h;
+    workgroupBarrier();
+
+    let tr_base = tid * 8u;
+    var x0 = s_data[tr_base + 0u]; var x1 = s_data[tr_base + 1u];
+    var x2 = s_data[tr_base + 2u]; var x3 = s_data[tr_base + 3u];
+    var x4 = s_data[tr_base + 4u]; var x5 = s_data[tr_base + 5u];
+    var x6 = s_data[tr_base + 6u]; var x7 = s_data[tr_base + 7u];
+
+    var tmp: u32;
+    tmp = ((x0 >> 1u) ^ x1) & 0x55555555u; x1 ^= tmp; x0 ^= (tmp << 1u);
+    tmp = ((x2 >> 1u) ^ x3) & 0x55555555u; x3 ^= tmp; x2 ^= (tmp << 1u);
+    tmp = ((x4 >> 1u) ^ x5) & 0x55555555u; x5 ^= tmp; x4 ^= (tmp << 1u);
+    tmp = ((x6 >> 1u) ^ x7) & 0x55555555u; x7 ^= tmp; x6 ^= (tmp << 1u);
+
+    tmp = ((x0 >> 2u) ^ x2) & 0x33333333u; x2 ^= tmp; x0 ^= (tmp << 2u);
+    tmp = ((x1 >> 2u) ^ x3) & 0x33333333u; x3 ^= tmp; x1 ^= (tmp << 2u);
+    tmp = ((x4 >> 2u) ^ x6) & 0x33333333u; x6 ^= tmp; x4 ^= (tmp << 2u);
+    tmp = ((x5 >> 2u) ^ x7) & 0x33333333u; x7 ^= tmp; x5 ^= (tmp << 2u);
+
+    tmp = ((x0 >> 4u) ^ x4) & 0x0f0f0f0fu; x4 ^= tmp; x0 ^= (tmp << 4u);
+    tmp = ((x1 >> 4u) ^ x5) & 0x0f0f0f0fu; x5 ^= tmp; x1 ^= (tmp << 4u);
+    tmp = ((x2 >> 4u) ^ x6) & 0x0f0f0f0fu; x6 ^= tmp; x2 ^= (tmp << 4u);
+    tmp = ((x3 >> 4u) ^ x7) & 0x0f0f0f0fu; x7 ^= tmp; x3 ^= (tmp << 4u);
+
+    s_data[tr_base + 0u] = x0; s_data[tr_base + 1u] = x1;
+    s_data[tr_base + 2u] = x2; s_data[tr_base + 3u] = x3;
+    s_data[tr_base + 4u] = x4; s_data[tr_base + 5u] = x5;
+    s_data[tr_base + 6u] = x6; s_data[tr_base + 7u] = x7;
+    workgroupBarrier();
+
+    let t_lo = t & 7u;
+    let shift = (t >> 3u) * 8u;
+    let cb = chunk * 32u + t_lo;
+    let v0 = vec2<u32>(pack_transposed(0u * 256u + cb, shift), pack_transposed(1u * 256u + cb, shift));
+    let v1 = vec2<u32>(pack_transposed(2u * 256u + cb, shift), pack_transposed(3u * 256u + cb, shift));
+    let v2 = vec2<u32>(pack_transposed(4u * 256u + cb, shift), pack_transposed(5u * 256u + cb, shift));
+    let v3 = vec2<u32>(pack_transposed(6u * 256u + cb, shift), pack_transposed(7u * 256u + cb, shift));
+    workgroupBarrier();
+
+    let v4 = butterfly_untranspose_lane(chunk, t, z_load, c_load, tid, a4l, a4h);
+
     if (inst < n_padded) {
-        committed_out[(dst_slot_base + y_lane + 0u) * n_padded + inst] = vec2<u32>(lo0, hi0);
-        committed_out[(dst_slot_base + y_lane + 1u) * n_padded + inst] = vec2<u32>(lo1, hi1);
-        committed_out[(dst_slot_base + y_lane + 2u) * n_padded + inst] = vec2<u32>(lo2, hi2);
-        committed_out[(dst_slot_base + y_lane + 3u) * n_padded + inst] = vec2<u32>(lo3, hi3);
-        committed_out[(dst_slot_base + y_lane + 4u) * n_padded + inst] = vec2<u32>(lo4, hi4);
+        committed_out[(dst_slot_base + y_lane + 0u) * n_padded + inst] = v0;
+        committed_out[(dst_slot_base + y_lane + 1u) * n_padded + inst] = v1;
+        committed_out[(dst_slot_base + y_lane + 2u) * n_padded + inst] = v2;
+        committed_out[(dst_slot_base + y_lane + 3u) * n_padded + inst] = v3;
+        committed_out[(dst_slot_base + y_lane + 4u) * n_padded + inst] = v4;
     }
 }

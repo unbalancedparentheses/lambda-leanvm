@@ -39,10 +39,10 @@ struct WhirParams {
 @group(0) @binding(8) var<storage, read_write> partials: array<vec4<u32>>;
 @group(0) @binding(9) var<storage, read_write> final_out: array<vec4<u32>>;
 
-// Total LDS = 2 KiB (`s_kr`) + 4 KiB (`s_v`) + 8 KiB (`s_t` M4RI-8 for proj0, Batched-M4RI-4 for proj_xf) = 14 KiB!
+// Total LDS = 2 KiB (`s_kr`) + 4 KiB (`s_v`) + 4 KiB (`s_t` Batched-M4RI-4!) = 10.0 KiB -> 6 WGs/CU on RDNA 4!
 var<workgroup> s_kr: array<u32, 512>;
 var<workgroup> s_v: array<vec2<u32>, 512>;
-var<workgroup> s_t: array<vec2<u32>, 1024>;
+var<workgroup> s_t: array<vec2<u32>, 512>;
 
 fn clmul16(x: u32, y: u32) -> u32 {
     let x0 = x & 0x9249u; let x1 = x & 0x2492u; let x2 = x & 0x4924u;
@@ -85,6 +85,25 @@ fn f64_mul(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
 fn f128_mul_base(a: vec4<u32>, b: vec2<u32>) -> vec4<u32> {
     let c0 = f64_mul(a.xy, b);
     let c1 = f64_mul(a.zw, b);
+    return vec4<u32>(c0.x, c0.y, c1.x, c1.y);
+}
+
+struct Unred128 {
+    c0: vec4<u32>,
+    c1: vec4<u32>,
+}
+
+fn f128_mul_add_unred(acc: Unred128, a: vec4<u32>, b: vec4<u32>) -> Unred128 {
+    let p0 = clmul64(a.xy, b.xy);
+    let p1 = clmul64(a.zw, b.zw);
+    let pm = clmul64(a.xy ^ a.zw, b.xy ^ b.zw) ^ p0 ^ p1;
+    let p1s = vec4<u32>(p1.x << 1u, (p1.y << 1u) | (p1.x >> 31u), (p1.z << 1u) | (p1.y >> 31u), (p1.w << 1u) | (p1.z >> 31u));
+    return Unred128(acc.c0 ^ p0 ^ p1, acc.c1 ^ pm ^ p1s);
+}
+
+fn finish_unred(u: Unred128) -> vec4<u32> {
+    let c0 = reduce64(u.c0);
+    let c1 = reduce64(u.c1);
     return vec4<u32>(c0.x, c0.y, c1.x, c1.y);
 }
 
@@ -197,13 +216,11 @@ fn project_f64_l0(
 
     let wi = tid >> 5u;
     let bm = tid & 31u;
+    let tbl_id = tid >> 4u;
     let b0 = vec2<u32>(select(0u, 0xffffffffu, (tid & 1u) != 0u));
     let b1 = vec2<u32>(select(0u, 0xffffffffu, (tid & 2u) != 0u));
     let b2 = vec2<u32>(select(0u, 0xffffffffu, (tid & 4u) != 0u));
     let b3 = vec2<u32>(select(0u, 0xffffffffu, (tid & 8u) != 0u));
-    let b4 = vec2<u32>(select(0u, 0xffffffffu, (tid & 16u) != 0u));
-    let b5 = vec2<u32>(select(0u, 0xffffffffu, (tid & 32u) != 0u));
-    let b6 = vec2<u32>(select(0u, 0xffffffffu, (tid & 64u) != 0u));
     let total_chunks = lane_block >> 7u;
     let chunk_mask = total_chunks - 1u;
     let c_shift = (wid.x * 137u) & chunk_mask;
@@ -223,30 +240,28 @@ fn project_f64_l0(
         if (ok3) { s_v[384u + tid] = load_vlane_f64(vl_base + 3u, n_live, lane_block, c); }
         workgroupBarrier();
 
-        for (var k0: u32 = 0u; k0 < 128u; k0 = k0 + 8u) {
+        // Batched M4RI-4 (8 barriers/chunk instead of 32 + 10 KiB LDS -> 6 WGs/CU on RDNA 4!)
+        for (var k0: u32 = 0u; k0 < 128u; k0 = k0 + 32u) {
+            let elem_base = k0 + tbl_id * 4u;
             for (var u: u32 = 0u; u < 4u; u = u + 1u) {
-                let vb = u * 128u + k0;
-                let lo = (s_v[vb + 0u] & b0) ^ (s_v[vb + 1u] & b1) ^ (s_v[vb + 2u] & b2) ^ (s_v[vb + 3u] & b3)
-                       ^ (s_v[vb + 4u] & b4) ^ (s_v[vb + 5u] & b5) ^ (s_v[vb + 6u] & b6);
-                let tb = u * 256u;
-                s_t[tb + tid] = lo;
-                s_t[tb + tid + 128u] = lo ^ s_v[vb + 7u];
+                let vb = u * 128u + elem_base;
+                s_t[u * 128u + tid] = (s_v[vb + 0u] & b0) ^ (s_v[vb + 1u] & b1)
+                                    ^ (s_v[vb + 2u] & b2) ^ (s_v[vb + 3u] & b3);
             }
-            let kb = k0 * 4u + wi;
-            let idx = ((s_kr[kb + 0u]  >> bm) & 1u)
-                    | (((s_kr[kb + 4u]  >> bm) & 1u) << 1u)
-                    | (((s_kr[kb + 8u]  >> bm) & 1u) << 2u)
-                    | (((s_kr[kb + 12u] >> bm) & 1u) << 3u)
-                    | (((s_kr[kb + 16u] >> bm) & 1u) << 4u)
-                    | (((s_kr[kb + 20u] >> bm) & 1u) << 5u)
-                    | (((s_kr[kb + 24u] >> bm) & 1u) << 6u)
-                    | (((s_kr[kb + 28u] >> bm) & 1u) << 7u);
             workgroupBarrier();
 
-            r0 ^= s_t[0u   + idx];
-            r1 ^= s_t[256u + idx];
-            r2 ^= s_t[512u + idx];
-            r3 ^= s_t[768u + idx];
+            for (var t: u32 = 0u; t < 8u; t = t + 1u) {
+                let kb = (k0 + t * 4u) * 4u + wi;
+                let nib = ((s_kr[kb + 0u]  >> bm) & 1u)
+                        | (((s_kr[kb + 4u]  >> bm) & 1u) << 1u)
+                        | (((s_kr[kb + 8u]  >> bm) & 1u) << 2u)
+                        | (((s_kr[kb + 12u] >> bm) & 1u) << 3u);
+                let idx = t * 16u + nib;
+                r0 ^= s_t[0u   + idx];
+                r1 ^= s_t[128u + idx];
+                r2 ^= s_t[256u + idx];
+                r3 ^= s_t[384u + idx];
+            }
             workgroupBarrier();
         }
     }
@@ -299,28 +314,119 @@ fn project_f64_pts_l0(
     }
 }
 
-// Entry 3: Fold `n_live_lanes` F64 lanes -> `live_pairs` F128 lanes (`out_len = lane_block + 1`)!
-// Dispatch: `(ceil((lane_block + 1) / 256), live_pairs, 1)` with `@workgroup_size(256)`
+fn f64_mul_x(a: vec2<u32>) -> vec2<u32> {
+    let mask = select(0u, 0x1bu, (a.y & 0x80000000u) != 0u);
+    return vec2<u32>((a.x << 1u) ^ mask, (a.y << 1u) | (a.x >> 31u));
+}
+
+fn f64_shift_nib(p: vec2<u32>, k_nib: u32) -> vec2<u32> {
+    let sh = k_nib * 4u;
+    if (sh == 0u) {
+        return p;
+    }
+    var q = vec4<u32>(0u);
+    if (sh < 32u) {
+        let rsh = 32u - sh;
+        q = vec4<u32>(p.x << sh, (p.y << sh) | (p.x >> rsh), p.y >> rsh, 0u);
+    } else if (sh == 32u) {
+        q = vec4<u32>(0u, p.x, p.y, 0u);
+    } else {
+        let s = sh - 32u;
+        let rs = 32u - s;
+        q = vec4<u32>(0u, p.x << s, (p.y << s) | (p.x >> rs), p.y >> rs);
+    }
+    return reduce64(q);
+}
+
+fn f128_mul_nib_shifted(w: vec4<u32>, k_nib: u32, val: u32) -> vec4<u32> {
+    let t0 = vec4<u32>(f64_shift_nib(w.xy, k_nib), f64_shift_nib(w.zw, k_nib));
+    let t1 = vec4<u32>(f64_mul_x(t0.xy), f64_mul_x(t0.zw));
+    let t2 = vec4<u32>(f64_mul_x(t1.xy), f64_mul_x(t1.zw));
+    let t3 = vec4<u32>(f64_mul_x(t2.xy), f64_mul_x(t2.zw));
+    var p = vec4<u32>(0u);
+    if ((val & 1u) != 0u) { p ^= t0; }
+    if ((val & 2u) != 0u) { p ^= t1; }
+    if ((val & 4u) != 0u) { p ^= t2; }
+    if ((val & 8u) != 0u) { p ^= t3; }
+    return p;
+}
+
+fn m4ri4_base_sv(v: vec2<u32>) -> vec4<u32> {
+    let x = v.x; let y = v.y;
+    let lo = s_v[0u   + (x & 15u)]        ^ s_v[16u  + ((x >> 4u)  & 15u)]
+           ^ s_v[32u  + ((x >> 8u)  & 15u)] ^ s_v[48u  + ((x >> 12u) & 15u)]
+           ^ s_v[64u  + ((x >> 16u) & 15u)] ^ s_v[80u  + ((x >> 20u) & 15u)]
+           ^ s_v[96u  + ((x >> 24u) & 15u)] ^ s_v[112u + (x >> 28u)]
+           ^ s_v[128u + (y & 15u)]        ^ s_v[144u + ((y >> 4u)  & 15u)]
+           ^ s_v[160u + ((y >> 8u)  & 15u)] ^ s_v[176u + ((y >> 12u) & 15u)]
+           ^ s_v[192u + ((y >> 16u) & 15u)] ^ s_v[208u + ((y >> 20u) & 15u)]
+           ^ s_v[224u + ((y >> 24u) & 15u)] ^ s_v[240u + (y >> 28u)];
+    let hi = s_v[256u + (x & 15u)]        ^ s_v[272u + ((x >> 4u)  & 15u)]
+           ^ s_v[288u + ((x >> 8u)  & 15u)] ^ s_v[304u + ((x >> 12u) & 15u)]
+           ^ s_v[320u + ((x >> 16u) & 15u)] ^ s_v[336u + ((x >> 20u) & 15u)]
+           ^ s_v[352u + ((x >> 24u) & 15u)] ^ s_v[368u + (x >> 28u)]
+           ^ s_v[384u + (y & 15u)]        ^ s_v[400u + ((y >> 4u)  & 15u)]
+           ^ s_v[416u + ((y >> 8u)  & 15u)] ^ s_v[432u + ((y >> 12u) & 15u)]
+           ^ s_v[448u + ((y >> 16u) & 15u)] ^ s_v[464u + ((y >> 20u) & 15u)]
+           ^ s_v[480u + ((y >> 24u) & 15u)] ^ s_v[496u + (y >> 28u)];
+    return vec4<u32>(lo, hi);
+}
+
+fn m4ri4_base_st(v: vec2<u32>) -> vec4<u32> {
+    let x = v.x; let y = v.y;
+    let lo = s_t[0u   + (x & 15u)]        ^ s_t[16u  + ((x >> 4u)  & 15u)]
+           ^ s_t[32u  + ((x >> 8u)  & 15u)] ^ s_t[48u  + ((x >> 12u) & 15u)]
+           ^ s_t[64u  + ((x >> 16u) & 15u)] ^ s_t[80u  + ((x >> 20u) & 15u)]
+           ^ s_t[96u  + ((x >> 24u) & 15u)] ^ s_t[112u + (x >> 28u)]
+           ^ s_t[128u + (y & 15u)]        ^ s_t[144u + ((y >> 4u)  & 15u)]
+           ^ s_t[160u + ((y >> 8u)  & 15u)] ^ s_t[176u + ((y >> 12u) & 15u)]
+           ^ s_t[192u + ((y >> 16u) & 15u)] ^ s_t[208u + ((y >> 20u) & 15u)]
+           ^ s_t[224u + ((y >> 24u) & 15u)] ^ s_t[240u + (y >> 28u)];
+    let hi = s_t[256u + (x & 15u)]        ^ s_t[272u + ((x >> 4u)  & 15u)]
+           ^ s_t[288u + ((x >> 8u)  & 15u)] ^ s_t[304u + ((x >> 12u) & 15u)]
+           ^ s_t[320u + ((x >> 16u) & 15u)] ^ s_t[336u + ((x >> 20u) & 15u)]
+           ^ s_t[352u + ((x >> 24u) & 15u)] ^ s_t[368u + (x >> 28u)]
+           ^ s_t[384u + (y & 15u)]        ^ s_t[400u + ((y >> 4u)  & 15u)]
+           ^ s_t[416u + ((y >> 8u)  & 15u)] ^ s_t[432u + ((y >> 12u) & 15u)]
+           ^ s_t[448u + ((y >> 16u) & 15u)] ^ s_t[464u + ((y >> 20u) & 15u)]
+           ^ s_t[480u + ((y >> 24u) & 15u)] ^ s_t[496u + (y >> 28u)];
+    return vec4<u32>(lo, hi);
+}
+
+// Entry 3: Ultra-fast M4RI-4 fold `n_live_lanes` F64 -> `live_pairs` F128 (4 elems/thread, ZERO extra LDS!)
+// Dispatch: `(ceil((lane_block + 1) / 1024), live_pairs, 1)` with `@workgroup_size(256)`
 @compute @workgroup_size(256)
 fn fold_f64_to_f128(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
 ) {
-    let c = wid.x * 256u + lid.x;
+    let tid = lid.x;
+    let nib = tid >> 4u;
+    let val = tid & 15u;
+    let pa = f128_mul_nib_shifted(params.alpha, nib, val);
+    let pb = f128_mul_nib_shifted(params.beta, nib, val);
+    s_v[tid] = pa.xy; s_v[256u + tid] = pa.zw;
+    s_t[tid] = pb.xy; s_t[256u + tid] = pb.zw;
+    workgroupBarrier();
+
     let m = wid.y;
     let in_len = params.lane_block;
     let out_len = in_len + 1u;
-    if (c >= out_len) {
-        return;
-    }
     let n_live = params.n_live_lanes;
     let l0 = 2u * m;
     let l1 = l0 + 1u;
-    let fv = select(vec2<u32>(0u), lanes_f64[l0 * in_len + c], c < in_len);
-    let gv = select(vec2<u32>(0u), lanes_f64[l1 * in_len + c], (l1 < n_live) && (c < in_len));
-    let xfv = xmul_at_f64(l0 * in_len, in_len, c);
-    lanes_out[m * params.lane_stride + c] =
-        vec4<u32>(gv.x, gv.y, 0u, 0u) ^ f128_mul_base(params.alpha, fv) ^ f128_mul_base(params.beta, xfv);
+    let c_base = wid.x * 1024u + tid;
+
+    for (var s: u32 = 0u; s < 4u; s = s + 1u) {
+        let c = c_base + s * 256u;
+        if (c < out_len) {
+            let fv = select(vec2<u32>(0u), lanes_f64[l0 * in_len + c], c < in_len);
+            let gv = select(vec2<u32>(0u), lanes_f64[l1 * in_len + c], (l1 < n_live) && (c < in_len));
+            let xfv = xmul_at_f64(l0 * in_len, in_len, c);
+            lanes_out[m * params.lane_stride + c] =
+                vec4<u32>(gv.x, gv.y, 0u, 0u) ^ m4ri4_base_sv(fv) ^ m4ri4_base_st(xfv);
+        }
+    }
 }
 
 // Entry 4a: Ultra-Fast Batched-M4RI-4 2-lane RS-ONLY projection of `X F` (F128) for Rounds `1..initial_k` (10 KiB LDS!)
@@ -430,51 +536,114 @@ fn project_xf_pts_f128(
     let pairs_live = params.n_vlanes;
     let base_l = (2u * m) * lane_stride;
 
-    var p0 = vec4<u32>(0u);
-    var p1 = vec4<u32>(0u);
+    var p0 = Unred128(vec4<u32>(0u), vec4<u32>(0u));
+    var p1 = Unred128(vec4<u32>(0u), vec4<u32>(0u));
     let step = n_wg_c * 128u;
     for (var c0: u32 = wg_c * 128u; c0 < lane_block; c0 = c0 + step) {
         let c = c0 + tid;
         let v = xmul_at_f128(base_l, cur_len, c);
-        p0 ^= f128_mul(k_pt0[c], v);
+        p0 = f128_mul_add_unred(p0, k_pt0[c], v);
         if (n_pts > 1u) {
-            p1 ^= f128_mul(k_pt1[c], v);
+            p1 = f128_mul_add_unred(p1, k_pt1[c], v);
         }
     }
-    let s0 = reduce128_vec4(tid, p0);
+    let s0 = reduce128_vec4(tid, finish_unred(p0));
     if (tid == 0u) {
         partials[(wg_c * pairs_live + m) * n_terms + 0u] = s0;
     }
     if (n_pts > 1u) {
-        let s1 = reduce128_vec4(tid, p1);
+        let s1 = reduce128_vec4(tid, finish_unred(p1));
         if (tid == 0u) {
             partials[(wg_c * pairs_live + m) * n_terms + 1u] = s1;
         }
     }
 }
 
-// Entry 5: Ping-pong fold `cur_live` F128 lanes -> `pairs_live` F128 lanes (`out_len = cur_len + 1`)!
-// Dispatch: `(ceil((cur_len + 1) / 256), pairs_live, 1)` with `@workgroup_size(256)`
+// Entry 5: Ultra-fast M4RI-4 ping-pong fold `cur_live` F128 -> `pairs_live` F128 (4 elems/thread, ZERO extra LDS!)
+// Uses `s_v` (`w`) + `s_t` (`w * u`) = 8 KiB for `alpha`, then `beta`!
+// Dispatch: `(ceil((cur_len + 1) / 1024), pairs_live, 1)` with `@workgroup_size(256)`
 @compute @workgroup_size(256)
 fn fold_f128(
     @builtin(local_invocation_id) lid: vec3<u32>,
     @builtin(workgroup_id) wid: vec3<u32>,
 ) {
-    let c = wid.x * 256u + lid.x;
+    let tid = lid.x;
+    let nib = tid >> 4u;
+    let val = tid & 15u;
+
+    let a_w = params.alpha;
+    let a_u = vec4<u32>(a_w.zw, a_w.xy ^ f64_mul_x(a_w.zw));
+    let p_al = f128_mul_nib_shifted(a_w, nib, val);
+    let p_ah = f128_mul_nib_shifted(a_u, nib, val);
+    s_v[tid] = p_al.xy; s_v[256u + tid] = p_al.zw;
+    s_t[tid] = p_ah.xy; s_t[256u + tid] = p_ah.zw;
+    workgroupBarrier();
+
     let m = wid.y;
     let cur_len = params.cur_len;
     let out_len = cur_len + 1u;
-    if (c >= out_len) {
-        return;
-    }
     let n_live = params.n_live_lanes;
     let stride = params.lane_stride;
     let l0 = 2u * m;
     let l1 = l0 + 1u;
-    let fv = select(vec4<u32>(0u), lanes_in[l0 * stride + c], c < cur_len);
-    let gv = select(vec4<u32>(0u), lanes_in[l1 * stride + c], (l1 < n_live) && (c < cur_len));
-    let xfv = xmul_at_f128(l0 * stride, cur_len, c);
-    lanes_out[m * stride + c] = gv ^ f128_mul(params.alpha, fv) ^ f128_mul(params.beta, xfv);
+    let c_base = wid.x * 1024u + tid;
+
+    var acc0 = vec4<u32>(0u); var acc1 = vec4<u32>(0u);
+    var acc2 = vec4<u32>(0u); var acc3 = vec4<u32>(0u);
+    if (c_base + 0u < out_len) {
+        let c = c_base + 0u;
+        let fv = select(vec4<u32>(0u), lanes_in[l0 * stride + c], c < cur_len);
+        let gv = select(vec4<u32>(0u), lanes_in[l1 * stride + c], (l1 < n_live) && (c < cur_len));
+        acc0 = gv ^ m4ri4_base_sv(fv.xy) ^ m4ri4_base_st(fv.zw);
+    }
+    if (c_base + 256u < out_len) {
+        let c = c_base + 256u;
+        let fv = select(vec4<u32>(0u), lanes_in[l0 * stride + c], c < cur_len);
+        let gv = select(vec4<u32>(0u), lanes_in[l1 * stride + c], (l1 < n_live) && (c < cur_len));
+        acc1 = gv ^ m4ri4_base_sv(fv.xy) ^ m4ri4_base_st(fv.zw);
+    }
+    if (c_base + 512u < out_len) {
+        let c = c_base + 512u;
+        let fv = select(vec4<u32>(0u), lanes_in[l0 * stride + c], c < cur_len);
+        let gv = select(vec4<u32>(0u), lanes_in[l1 * stride + c], (l1 < n_live) && (c < cur_len));
+        acc2 = gv ^ m4ri4_base_sv(fv.xy) ^ m4ri4_base_st(fv.zw);
+    }
+    if (c_base + 768u < out_len) {
+        let c = c_base + 768u;
+        let fv = select(vec4<u32>(0u), lanes_in[l0 * stride + c], c < cur_len);
+        let gv = select(vec4<u32>(0u), lanes_in[l1 * stride + c], (l1 < n_live) && (c < cur_len));
+        acc3 = gv ^ m4ri4_base_sv(fv.xy) ^ m4ri4_base_st(fv.zw);
+    }
+    workgroupBarrier();
+
+    let b_w = params.beta;
+    let b_u = vec4<u32>(b_w.zw, b_w.xy ^ f64_mul_x(b_w.zw));
+    let p_bl = f128_mul_nib_shifted(b_w, nib, val);
+    let p_bh = f128_mul_nib_shifted(b_u, nib, val);
+    s_v[tid] = p_bl.xy; s_v[256u + tid] = p_bl.zw;
+    s_t[tid] = p_bh.xy; s_t[256u + tid] = p_bh.zw;
+    workgroupBarrier();
+
+    if (c_base + 0u < out_len) {
+        let c = c_base + 0u;
+        let xfv = xmul_at_f128(l0 * stride, cur_len, c);
+        lanes_out[m * stride + c] = acc0 ^ m4ri4_base_sv(xfv.xy) ^ m4ri4_base_st(xfv.zw);
+    }
+    if (c_base + 256u < out_len) {
+        let c = c_base + 256u;
+        let xfv = xmul_at_f128(l0 * stride, cur_len, c);
+        lanes_out[m * stride + c] = acc1 ^ m4ri4_base_sv(xfv.xy) ^ m4ri4_base_st(xfv.zw);
+    }
+    if (c_base + 512u < out_len) {
+        let c = c_base + 512u;
+        let xfv = xmul_at_f128(l0 * stride, cur_len, c);
+        lanes_out[m * stride + c] = acc2 ^ m4ri4_base_sv(xfv.xy) ^ m4ri4_base_st(xfv.zw);
+    }
+    if (c_base + 768u < out_len) {
+        let c = c_base + 768u;
+        let xfv = xmul_at_f128(l0 * stride, cur_len, c);
+        lanes_out[m * stride + c] = acc3 ^ m4ri4_base_sv(xfv.xy) ^ m4ri4_base_st(xfv.zw);
+    }
 }
 
 // Entry 6: Reduce `n_wg_c` partials -> `n_vlanes * n_terms` F128s (`<= 156 KiB` readback!)
@@ -603,10 +772,10 @@ fn dense_table(
     let total = low * pairs;
     let step = params.n_wg_c * 128u;
 
-    var a0 = vec4<u32>(0u);
-    var a1 = vec4<u32>(0u);
-    var a2 = vec4<u32>(0u);
-    var a3 = vec4<u32>(0u);
+    var a0 = Unred128(vec4<u32>(0u), vec4<u32>(0u));
+    var a1 = Unred128(vec4<u32>(0u), vec4<u32>(0u));
+    var a2 = Unred128(vec4<u32>(0u), vec4<u32>(0u));
+    var a3 = Unred128(vec4<u32>(0u), vec4<u32>(0u));
 
     for (var idx: u32 = wid.x * 128u + tid; idx < total; idx = idx + step) {
         let c = idx >> log_pairs;
@@ -617,16 +786,16 @@ fn dense_table(
         let fv = lanes_in[base];
         let gv = lanes_in[base + 1u];
         let xfv = xmul_dense_f128(n_cols, stride, c, m << 1u);
-        a0 ^= f128_mul(w0, gv);
-        a1 ^= f128_mul(w0 ^ w1, fv);
-        a2 ^= f128_mul(w0, xfv);
-        a3 ^= f128_mul(w1, xfv);
+        a0 = f128_mul_add_unred(a0, w0, gv);
+        a1 = f128_mul_add_unred(a1, w0 ^ w1, fv);
+        a2 = f128_mul_add_unred(a2, w0, xfv);
+        a3 = f128_mul_add_unred(a3, w1, xfv);
     }
 
-    let s0 = reduce128_vec4(tid, a0);
-    let s1 = reduce128_vec4(tid, a1);
-    let s2 = reduce128_vec4(tid, a2);
-    let s3 = reduce128_vec4(tid, a3);
+    let s0 = reduce128_vec4(tid, finish_unred(a0));
+    let s1 = reduce128_vec4(tid, finish_unred(a1));
+    let s2 = reduce128_vec4(tid, finish_unred(a2));
+    let s3 = reduce128_vec4(tid, finish_unred(a3));
     if (tid == 0u) {
         let ob = wid.x * 4u;
         partials[ob + 0u] = s0;

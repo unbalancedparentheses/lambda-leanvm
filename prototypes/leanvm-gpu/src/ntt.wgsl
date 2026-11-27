@@ -379,6 +379,85 @@ fn ntt_stage(
                 s_lo[i0] = new_u.x; s_hi[i0] = new_u.y;
                 s_lo[i1] = new_w.x; s_hi[i1] = new_w.y;
             }
+        } else if (n_tw == 8u) {
+            let t0 = vec2<u32>(s_tw_lo[cur_tw_off + 0u], s_tw_hi[cur_tw_off + 0u]);
+            let t1 = vec2<u32>(s_tw_lo[cur_tw_off + 1u], s_tw_hi[cur_tw_off + 1u]);
+            s_m4[tid] = f64_mul_nib_shifted(t0, nib, val);
+            s_m4[256u + tid] = f64_mul_nib_shifted(t1, nib, val);
+            workgroupBarrier();
+            if (wg_grp_base + sg0 < n_groups && lane_ok && idx0 < 2u) {
+                let m0 = (sb0 << (d_layers - d)) | (pl0 & half_mask);
+                let r0 = (sg0 << d_layers) | m0;
+                let r1 = r0 | half;
+                let i0 = (r0 << 3u) | lane;
+                let i1 = (r1 << 3u) | lane;
+                let u = vec2<u32>(s_lo[i0], s_hi[i0]);
+                let w = vec2<u32>(s_lo[i1], s_hi[i1]);
+                let new_u = u ^ m4ri4_mul(idx0 * 256u, w);
+                let new_w = w ^ new_u;
+                s_lo[i0] = new_u.x; s_hi[i0] = new_u.y;
+                s_lo[i1] = new_w.x; s_hi[i1] = new_w.y;
+            }
+            workgroupBarrier();
+
+            let t2 = vec2<u32>(s_tw_lo[cur_tw_off + 2u], s_tw_hi[cur_tw_off + 2u]);
+            let t3 = vec2<u32>(s_tw_lo[cur_tw_off + 3u], s_tw_hi[cur_tw_off + 3u]);
+            s_m4[tid] = f64_mul_nib_shifted(t2, nib, val);
+            s_m4[256u + tid] = f64_mul_nib_shifted(t3, nib, val);
+            workgroupBarrier();
+            if (wg_grp_base + sg0 < n_groups && lane_ok && idx0 >= 2u) {
+                let m0 = (sb0 << (d_layers - d)) | (pl0 & half_mask);
+                let r0 = (sg0 << d_layers) | m0;
+                let r1 = r0 | half;
+                let i0 = (r0 << 3u) | lane;
+                let i1 = (r1 << 3u) | lane;
+                let u = vec2<u32>(s_lo[i0], s_hi[i0]);
+                let w = vec2<u32>(s_lo[i1], s_hi[i1]);
+                let new_u = u ^ m4ri4_mul((idx0 - 2u) * 256u, w);
+                let new_w = w ^ new_u;
+                s_lo[i0] = new_u.x; s_hi[i0] = new_u.y;
+                s_lo[i1] = new_w.x; s_hi[i1] = new_w.y;
+            }
+            workgroupBarrier();
+
+            let t4 = vec2<u32>(s_tw_lo[cur_tw_off + 4u], s_tw_hi[cur_tw_off + 4u]);
+            let t5 = vec2<u32>(s_tw_lo[cur_tw_off + 5u], s_tw_hi[cur_tw_off + 5u]);
+            s_m4[tid] = f64_mul_nib_shifted(t4, nib, val);
+            s_m4[256u + tid] = f64_mul_nib_shifted(t5, nib, val);
+            workgroupBarrier();
+            if (wg_grp_base + sg1 < n_groups && lane_ok && idx1 < 6u) {
+                let m0 = (sb1 << (d_layers - d)) | (pl1 & half_mask);
+                let r0 = (sg1 << d_layers) | m0;
+                let r1 = r0 | half;
+                let i0 = (r0 << 3u) | lane;
+                let i1 = (r1 << 3u) | lane;
+                let u = vec2<u32>(s_lo[i0], s_hi[i0]);
+                let w = vec2<u32>(s_lo[i1], s_hi[i1]);
+                let new_u = u ^ m4ri4_mul((idx1 - 4u) * 256u, w);
+                let new_w = w ^ new_u;
+                s_lo[i0] = new_u.x; s_hi[i0] = new_u.y;
+                s_lo[i1] = new_w.x; s_hi[i1] = new_w.y;
+            }
+            workgroupBarrier();
+
+            let t6 = vec2<u32>(s_tw_lo[cur_tw_off + 6u], s_tw_hi[cur_tw_off + 6u]);
+            let t7 = vec2<u32>(s_tw_lo[cur_tw_off + 7u], s_tw_hi[cur_tw_off + 7u]);
+            s_m4[tid] = f64_mul_nib_shifted(t6, nib, val);
+            s_m4[256u + tid] = f64_mul_nib_shifted(t7, nib, val);
+            workgroupBarrier();
+            if (wg_grp_base + sg1 < n_groups && lane_ok && idx1 >= 6u) {
+                let m0 = (sb1 << (d_layers - d)) | (pl1 & half_mask);
+                let r0 = (sg1 << d_layers) | m0;
+                let r1 = r0 | half;
+                let i0 = (r0 << 3u) | lane;
+                let i1 = (r1 << 3u) | lane;
+                let u = vec2<u32>(s_lo[i0], s_hi[i0]);
+                let w = vec2<u32>(s_lo[i1], s_hi[i1]);
+                let new_u = u ^ m4ri4_mul((idx1 - 6u) * 256u, w);
+                let new_w = w ^ new_u;
+                s_lo[i0] = new_u.x; s_hi[i0] = new_u.y;
+                s_lo[i1] = new_w.x; s_hi[i1] = new_w.y;
+            }
         } else {
             let tw0 = vec2<u32>(s_tw_lo[cur_tw_off + idx0], s_tw_hi[cur_tw_off + idx0]);
             let tw1 = vec2<u32>(s_tw_lo[cur_tw_off + idx1], s_tw_hi[cur_tw_off + idx1]);
