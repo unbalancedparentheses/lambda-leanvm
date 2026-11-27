@@ -10,3 +10,4 @@ import WarpLean.Char2Multiplicity
 import WarpLean.Factor641FRS
 import WarpLean.CrossCheck
 import WarpLean.CapacityMCA
+import WarpLean.BatchedGKR

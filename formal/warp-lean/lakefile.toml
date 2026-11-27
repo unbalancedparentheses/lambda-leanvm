@@ -4,3 +4,7 @@ defaultTargets = ["WarpLean"]
 
 [[lean_lib]]
 name = "WarpLean"
+
+[[lean_exe]]
+name = "warp_crosscheck"
+root = "WarpLean.CrossCheckMain"

@@ -176,3 +176,13 @@ and ZERO `sorryAx`, ZERO custom axioms, ZERO `Lean.ofReduceBool`.
 #print axioms WarpLean.CapacityMCA.factor641_r15_wrap_plus1bit_queries
 #print axioms WarpLean.CapacityMCA.warp_then_wrap_100b_qrom
 #print axioms WarpLean.CapacityMCA.warp_then_wrap_128b_qrom
+
+-- 13. BatchedGKR (Milestone 6)
+#print axioms WarpLean.vecToPoly_length
+#print axioms WarpLean.allZero_vecToPoly_iff
+#print axioms WarpLean.evalPoly_vecToPoly
+#print axioms WarpLean.vandermondeCombine_sub
+#print axioms WarpLean.batched_gkr_rlc_root_bound
+#print axioms WarpLean.batched_gkr_total_rbr_bound
+#print axioms WarpLean.batched_gkr_multilayer_rbr
+#print axioms WarpLean.KeccakWarpBatchedGKR.keccak_warp_m8_batched_gkr_100b_128b

@@ -8,6 +8,12 @@ Chronological log of all verified research, engineering, hardware, and formal ve
 
 ## [Committed & Verified] — 2026-11-27
 
+### Track 4 M6: 152 `leanchecker`-Verified Lean 4 Theorems (`BatchedGKR` RLC Soundness) + Live Rust→Lean `warp_crosscheck`
+- Added [`WarpLean/BatchedGKR.lean`](formal/warp-lean/WarpLean/BatchedGKR.lean) & [`WarpLean/CrossCheckMain.lean`](formal/warp-lean/WarpLean/CrossCheckMain.lean) (`lake exe warp_crosscheck`) + [`notes/track4-milestone6-batched-gkr-and-crosscheck-exe.md`](notes/track4-milestone6-batched-gkr-and-crosscheck-exe.md).
+- **152 `leanchecker`-verified theorems** across 13 zero-Mathlib modules (`0 sorry`, `0 warnings`, `0 native_decide`, standard axioms only):
+  - Proved Vandermonde RLC root bound (`batched_gkr_rlc_root_bound`), joint RLC + adaptive $\mu$-round sumcheck union bound (`batched_gkr_total_rbr_bound`), and concrete `Keccak-WARP-v1` $M=8$ instantiation over `E256` (RLC error $\le 7/2^{256} < 2^{-253}$, combined Depth-12 Batched GKR + wiring $\le 775/2^{256} < 2^{-246}$, clearing 100b QROM with 46b headroom / `0` grind and 128b QROM with exact minimum `10` grind bits).
+- **Live Rust JSON → Lean 4 Verifier (`lake exe warp_crosscheck`):** parses [`warp_step_crosscheck.json`](prototypes/keccak-warp-v1/test_vectors/warp_step_crosscheck.json) directly from Rust and verifies **10/10 cases PASS** (5 `gf2_lean_direct` via kernel-proved `verifyWarpStep` + 5 live Rust $M=4$ `E256` WARP valid/tamper transcripts).
+
 ### Track 2 GPU M2: `2,468 sigs/s` (`4.54 s`) RX 9060 XT `Keccak-WARP-v1` + Verified E2E `e2e_xmss_gpu`
 - Upgraded [`prototypes/keccak-warp-gpu/`](prototypes/keccak-warp-gpu/) + added [`src/bin/e2e_xmss_gpu.rs`](prototypes/keccak-warp-gpu/src/bin/e2e_xmss_gpu.rs) and [`notes/track2-wgpu-keccak-warp-v2.md`](notes/track2-wgpu-keccak-warp-v2.md).
 - **7/7 bit-exact verification suites PASS (0 mismatches)** on AMD RX 9060 XT (incl. Track 2 M7 lane-aligned Keccak-384 Merkle + full 12-layer `E256` Keccak GKR at `b=5, 6, 12`).
