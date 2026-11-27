@@ -3,7 +3,7 @@ import WarpLean
 /-!
 # Kernel Axiom Audit for `WarpLean`
 
-Prints the exact axiom dependencies of every core theorem across all six modules.
+Prints the exact axiom dependencies of every core theorem across all eight modules.
 Expected axioms: at most Lean 4's three standard logical axioms
   `{propext, Classical.choice, Quot.sound}`
 and ZERO `sorryAx`, ZERO custom axioms, ZERO `Lean.ofReduceBool`.
@@ -84,3 +84,33 @@ and ZERO `sorryAx`, ZERO custom axioms, ZERO `Lean.ofReduceBool`.
 #print axioms WarpLean.KeccakWarpTreeParams.keccak_warp_v1_tree_soundness_128b
 #print axioms WarpLean.KeccakWarpTreeParams.keccak_warp_v1_tree_spot_100b
 #print axioms WarpLean.KeccakWarpTreeParams.keccak_warp_v1_tree_spot_128b
+
+-- 7. FiatShamirBCS (Milestone 3)
+#print axioms WarpLean.collision_pair_count
+#print axioms WarpLean.unorderedPairs_le_sq
+#print axioms WarpLean.bcs_rom_soundness_bound
+#print axioms WarpLean.bcs_rom_clears_target
+#print axioms WarpLean.bcs_rom_with_grinding
+#print axioms WarpLean.bcs_qrom_parameter_bridge
+#print axioms WarpLean.bcs_qrom_split_bridge
+#print axioms WarpLean.KeccakWarpQROM.spot_check_100b_depth4
+#print axioms WarpLean.KeccakWarpQROM.spot_check_128b_depth4
+#print axioms WarpLean.KeccakWarpQROM.keccak_warp_qrom_depth4_fixed_100b
+#print axioms WarpLean.KeccakWarpQROM.keccak_warp_qrom_depth4_fixed_128b
+#print axioms WarpLean.KeccakWarpQROM.keccak_warp_qrom_depth4_full_100b
+#print axioms WarpLean.KeccakWarpQROM.keccak_warp_qrom_depth4_full_128b
+#print axioms WarpLean.KeccakWarpQROM.keccak_warp_qrom_depth4_strict_127b
+
+-- 8. VerifiedVerifier (Milestone 3)
+#print axioms WarpLean.allFin_eq_true_iff
+#print axioms WarpLean.checkSumcheckRounds_honest
+#print axioms WarpLean.checkSumcheckRounds_deg
+#print axioms WarpLean.checkSumcheckRounds_accepts
+#print axioms WarpLean.verifyWarpStep_complete
+#print axioms WarpLean.verifyWarpStep_sound
+#print axioms WarpLean.verifyWarpStep_sumcheck_rbr_bound
+#print axioms WarpLean.SmokeTests.smoke_test_valid_passes
+#print axioms WarpLean.SmokeTests.smoke_test_tampered_spot_fails
+#print axioms WarpLean.SmokeTests.smoke_test_tampered_sumcheck_fails
+#print axioms WarpLean.SmokeTests.smoke_test_tampered_claim_fails
+#print axioms WarpLean.SmokeTests.smoke_test_tampered_pow_fails
