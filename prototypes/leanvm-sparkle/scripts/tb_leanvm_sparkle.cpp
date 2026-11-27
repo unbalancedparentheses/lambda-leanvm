@@ -31,6 +31,8 @@
 #include "VLeanVMSparkle_AdditiveNTT_synth_fmaEPipe.h"
 #include "VLeanVMSparkle_AdditiveNTT_synth_macEPipe.h"
 #include "VLeanVMSparkle_ProverTile_synth_leanVMProverTile.h"
+#include "VLeanVMSparkle_AxiHbmShell_synth_leanVMAxiShell.h"
+#include <vector>
 
 template <typename T>
 static void tick(T* dut) {
@@ -523,6 +525,210 @@ static void test_leanvm_prover_tile() {
     std::printf("[PASS] Verilator RTL: leanvm_prover_tile.sv (END-TO-END Keccak->RMFE->E-MAC + Parallel NTT, 5/5 beats at 1 beat/cycle!)\n");
 }
 
+static void test_axi_hbm_shell_backpressure() {
+    auto* dut = new VLeanVMSparkle_AxiHbmShell_synth_leanVMAxiShell;
+
+    auto pack512 = [](uint32_t dst[16],
+                      uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1,
+                      uint64_t u, uint64_t v, uint64_t tw,
+                      bool clr, bool en, uint16_t pA, uint16_t pB, uint16_t tag) {
+        auto put64 = [&](int w, uint64_t val) {
+            dst[2 * w]     = (uint32_t)(val & 0xFFFFFFFFULL);
+            dst[2 * w + 1] = (uint32_t)(val >> 32);
+        };
+        put64(0, a0); put64(1, a1); put64(2, b0); put64(3, b1);
+        put64(4, u);  put64(5, v);  put64(6, tw);
+        uint64_t ctrl = (clr ? 1ULL : 0ULL)
+                      | (en  ? 2ULL : 0ULL)
+                      | ((uint64_t)pA  << 16)
+                      | ((uint64_t)pB  << 32)
+                      | ((uint64_t)tag << 48);
+        put64(7, ctrl);
+    };
+
+    auto get64 = [](const uint32_t src[16], int w) -> uint64_t {
+        return ((uint64_t)src[2 * w + 1] << 32) | (uint64_t)src[2 * w];
+    };
+
+    // Generate 300 rich test beats across 12 multi-beat TLAST packets (25 beats/packet)
+    const int N = 300;
+    struct InBeat {
+        bool tlast, clr, en;
+        uint64_t a0, a1, b0, b1, u, v, tw;
+        uint16_t pA, pB, tag;
+    };
+    struct OutBeat {
+        bool tlast;
+        uint64_t eProd0, eProd1, acc0, acc1, nttU, nttV, rmfe48;
+        uint16_t tag;
+    };
+
+    std::vector<InBeat> inputs(N);
+    std::vector<OutBeat> expected(N);
+    uint64_t rng = 0xD1B54A32D192ED03ULL;
+    auto next64 = [&]() {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng;
+    };
+
+    uint64_t refAcc0 = 0, refAcc1 = 0;
+    for (int i = 0; i < N; i++) {
+        InBeat b{};
+        b.a0 = next64(); b.a1 = next64(); b.b0 = next64(); b.b1 = next64();
+        b.u  = next64(); b.v  = next64(); b.tw = next64();
+        b.pA = (uint16_t)(next64() & 0xFFFF);
+        b.pB = (uint16_t)(next64() & 0xFFFF);
+        b.tag = (uint16_t)(0xA000u + i);
+        b.clr = (i % 25 == 0);              // clear GKR accumulator at start of every packet
+        b.en  = (i % 7 != 3);               // mix enabled & hold beats!
+        b.tlast = (i % 25 == 24);           // TLAST on every 25th beat (12 packets total)
+        inputs[i] = b;
+
+        uint64_t p0, p1;
+        mul_e_ref(b.a0, b.a1, b.b0, b.b1, p0, p1);
+        if (b.clr) { refAcc0 = b.en ? p0 : 0; refAcc1 = b.en ? p1 : 0; }
+        else if (b.en) { refAcc0 ^= p0; refAcc1 ^= p1; }
+        uint64_t tv = mul_k_ref(b.tw, b.v);
+        uint64_t nu = b.u ^ tv;
+        uint64_t nv = nu ^ b.v;
+        uint64_t rmfe = rmfe_pack_product_ref(b.pA, b.pB);
+        expected[i] = {b.tlast, p0, p1, refAcc0, refAcc1, nu, nv, rmfe, b.tag};
+    }
+
+    // Reset DUT
+    dut->rst = 1;
+    dut->_gen_s_axis_tvalid = 0;
+    dut->_gen_s_axis_tlast  = 0;
+    dut->_gen_m_axis_tready = 0;
+    std::memset(dut->_gen_s_axis_tdata.data(), 0, 64);
+    tick(dut);
+    dut->rst = 0;
+
+    int sendIdx = 0;
+    int recvIdx = 0;
+    int stallCycles = 0;
+    int bubbleCycles = 0;
+    int totalCycles = 0;
+    bool prevStalled = false;
+    bool prevOutLast = false;
+    uint32_t prevOutData[16] = {0};
+
+    // Stress loop: mix pseudo-random m_axis_tready stalls, 15-cycle burst stalls,
+    // and upstream s_axis_tvalid bubbles until all 300 output beats are received!
+    while (recvIdx < N && totalCycles < 5000) {
+        // Compute downstream m_axis_tready schedule:
+        //   - cycles 40..54 & 210..224: hard 15-cycle continuous burst stalls!
+        //   - otherwise: pseudo-random ~55% ready
+        bool mReady;
+        if ((totalCycles >= 40 && totalCycles < 55) || (totalCycles >= 210 && totalCycles < 225)) {
+            mReady = false;
+        } else {
+            mReady = ((next64() % 100) < 55);
+        }
+
+        // Upstream s_axis_tvalid: inject ~20% input bubbles between valid beats
+        // (once asserted, AXI4-Stream source holds beat valid until accepted!)
+        bool wantValid = (sendIdx < N);
+        bool injectBubble = (wantValid && !prevStalled && (totalCycles % 5 == 2));
+        bool sValid = wantValid && !injectBubble;
+
+        dut->_gen_m_axis_tready = mReady ? 1 : 0;
+        dut->_gen_s_axis_tvalid = sValid ? 1 : 0;
+        if (sValid) {
+            const InBeat& b = inputs[sendIdx];
+            dut->_gen_s_axis_tlast = b.tlast ? 1 : 0;
+            pack512(dut->_gen_s_axis_tdata.data(), b.a0, b.a1, b.b0, b.b1,
+                    b.u, b.v, b.tw, b.clr, b.en, b.pA, b.pB, b.tag);
+        } else {
+            dut->_gen_s_axis_tlast = 0;
+            std::memset(dut->_gen_s_axis_tdata.data(), 0, 64);
+            if (wantValid) bubbleCycles++;
+        }
+
+        // Evaluate combinational outputs (s_axis_tready, m_axis_tvalid, m_axis_tdata, m_axis_tlast)
+        // BEFORE rising clock edge!
+        dut->clk = 0;
+        dut->eval();
+
+        // Check ARM AXI4-Stream §2.2.1 stability if previous cycle was stalled!
+        if (prevStalled) {
+            if (!dut->m_axis_tvalid || (bool)dut->m_axis_tlast != prevOutLast ||
+                std::memcmp(dut->m_axis_tdata.data(), prevOutData, 64) != 0) {
+                std::fprintf(stderr, "[FAIL] AXI4-Stream stability violated at cycle %d!\n", totalCycles);
+                std::exit(1);
+            }
+        }
+
+        bool fireIn  = sValid && (bool)dut->s_axis_tready;
+        bool fireOut = (bool)dut->m_axis_tvalid && mReady;
+        bool curStalled = (bool)dut->m_axis_tvalid && !mReady;
+
+        if (curStalled) {
+            stallCycles++;
+            prevOutLast = (bool)dut->m_axis_tlast;
+            std::memcpy(prevOutData, dut->m_axis_tdata.data(), 64);
+        }
+
+        if (fireOut) {
+            if (recvIdx >= N) {
+                std::fprintf(stderr, "[FAIL] Duplicate output beat beyond N=%d!\n", N);
+                std::exit(1);
+            }
+            const OutBeat& w = expected[recvIdx];
+            uint64_t gE0   = get64(dut->m_axis_tdata.data(), 0);
+            uint64_t gE1   = get64(dut->m_axis_tdata.data(), 1);
+            uint64_t gAcc0 = get64(dut->m_axis_tdata.data(), 2);
+            uint64_t gAcc1 = get64(dut->m_axis_tdata.data(), 3);
+            uint64_t gNU   = get64(dut->m_axis_tdata.data(), 4);
+            uint64_t gNV   = get64(dut->m_axis_tdata.data(), 5);
+            uint64_t gMeta = get64(dut->m_axis_tdata.data(), 6);
+            uint64_t gRes  = get64(dut->m_axis_tdata.data(), 7);
+            uint64_t gRmfe = gMeta & 0xFFFFFFFFFFFFULL;
+            uint16_t gTag  = (uint16_t)(gMeta >> 48);
+            bool     gLast = (bool)dut->m_axis_tlast;
+            if (gE0 != w.eProd0 || gE1 != w.eProd1 ||
+                gAcc0 != w.acc0 || gAcc1 != w.acc1 ||
+                gNU != w.nttU   || gNV != w.nttV   ||
+                gRmfe != w.rmfe48 || gTag != w.tag ||
+                gLast != w.tlast  || gRes != 0ULL) {
+                std::fprintf(stderr, "[FAIL] axi_hbm_shell beat %d (cyc %d) mismatch!\n"
+                             "  eProd: (%016llx,%016llx) vs (%016llx,%016llx)\n"
+                             "  acc:   (%016llx,%016llx) vs (%016llx,%016llx)\n"
+                             "  ntt:   (%016llx,%016llx) vs (%016llx,%016llx)\n"
+                             "  rmfe:  %012llx vs %012llx | tag: %04x vs %04x | last: %d vs %d\n",
+                             recvIdx, totalCycles,
+                             (unsigned long long)gE0, (unsigned long long)gE1,
+                             (unsigned long long)w.eProd0, (unsigned long long)w.eProd1,
+                             (unsigned long long)gAcc0, (unsigned long long)gAcc1,
+                             (unsigned long long)w.acc0, (unsigned long long)w.acc1,
+                             (unsigned long long)gNU, (unsigned long long)gNV,
+                             (unsigned long long)w.nttU, (unsigned long long)w.nttV,
+                             (unsigned long long)gRmfe, (unsigned long long)w.rmfe48,
+                             gTag, w.tag, (int)gLast, (int)w.tlast);
+                std::exit(1);
+            }
+            recvIdx++;
+        }
+
+        // Rising clock edge commits accepted beats
+        dut->clk = 1;
+        dut->eval();
+
+        if (fireIn) sendIdx++;
+        prevStalled = curStalled;
+        totalCycles++;
+    }
+
+    if (recvIdx != N || sendIdx != N) {
+        std::fprintf(stderr, "[FAIL] axi_hbm_shell incomplete: sent=%d recv=%d / %d\n", sendIdx, recvIdx, N);
+        std::exit(1);
+    }
+
+    delete dut;
+    std::printf("[PASS] Verilator RTL: leanvm_u280_shell.sv (AXI4-Stream 512b BACKPRESSURE STRESS: "
+                "%d/300 beats, 12 TLAST packets, %d stall cyc, %d bubble cyc, %d total cyc — 0 drops, 0 dups, 100%% ARM AXI §2.2.1 stable!)\n",
+                recvIdx, stallCycles, bubbleCycles, totalCycles);
+}
+
 int main() {
     test_mul_k_pipe();
     test_mul_e_pipe();
@@ -531,6 +737,7 @@ int main() {
     test_ntt_butterfly_pipe();
     test_fma_and_mac_e_pipe();
     test_leanvm_prover_tile();
-    std::printf("\n=== ALL 11 SPARKLE-EMITTED SYSTEMVERILOG MODULES PASSED VERILATOR CO-SIMULATION ===\n");
+    test_axi_hbm_shell_backpressure();
+    std::printf("\n=== ALL 12 SPARKLE-EMITTED SYSTEMVERILOG MODULES PASSED VERILATOR CO-SIMULATION ===\n");
     return 0;
 }

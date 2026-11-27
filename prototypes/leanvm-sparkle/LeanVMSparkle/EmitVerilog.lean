@@ -1,6 +1,6 @@
 /-
   EmitVerilog — Synthesize all Track 3 leanVM Accelerator Units (Units 1–4 +
-  Top-Level Streaming Prover Tile) to SystemVerilog under `build/verilog/`.
+  ProverTile + 512-bit AXI4-Stream HBM2 U280 Shell) to SystemVerilog under `build/verilog/`.
 
   Run with:
     lake env lean LeanVMSparkle/EmitVerilog.lean
@@ -13,6 +13,7 @@ open LeanVMSparkle.AffineGFNI
 open LeanVMSparkle.KeccakPipe
 open LeanVMSparkle.AdditiveNTT
 open LeanVMSparkle.ProverTile
+open LeanVMSparkle.AxiHbmShell
 
 set_option maxHeartbeats 8000000
 set_option maxRecDepth 100000
@@ -38,5 +39,8 @@ set_option maxRecDepth 100000
 #writeVerilogDesign synth_fmaEPipe "build/verilog/fma_e_pipe.sv"
 #writeVerilogDesign synth_macEPipe "build/verilog/mac_e_pipe.sv"
 
--- Top-Level Streaming leanVM Keccak GKR + PCS Prover Tile (Units 1 + 2 + 3 + 4!)
+-- Top-Level Streaming leanVM Keccak GKR + PCS Prover Tile (Units 1 + 2 + 3 + 4)
 #writeVerilogDesign synth_leanVMProverTile "build/verilog/leanvm_prover_tile.sv"
+
+-- FPGA-Ready 512-Bit AXI4-Stream + HBM2 Alveo U280 / AWS F2 Shell
+#writeVerilogDesign synth_leanVMAxiShell "build/verilog/leanvm_u280_shell.sv"
