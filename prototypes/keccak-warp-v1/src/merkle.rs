@@ -209,8 +209,22 @@ impl MerkleTree {
         let num_real_leaves = leaf_digests.len();
         assert!(num_real_leaves >= 1);
         let num_leaves = num_real_leaves.next_power_of_two().max(2);
-        let mut nodes = vec![[0u8; DIGEST_BYTES]; 2 * num_leaves];
-        nodes[num_leaves..num_leaves + num_real_leaves].copy_from_slice(leaf_digests);
+        let total = 2 * num_leaves;
+        let mut nodes: Vec<Digest384> = Vec::with_capacity(total);
+        // SAFETY: `Digest384 = [u8; 48]` is POD; slot 0 and padding leaves are zeroed and every active node is written.
+        unsafe { nodes.set_len(total); }
+        nodes[0] = [0u8; DIGEST_BYTES];
+        if num_real_leaves >= 4096 {
+            nodes[num_leaves..num_leaves + num_real_leaves]
+                .par_chunks_mut(4096)
+                .zip(leaf_digests.par_chunks(4096))
+                .for_each(|(dst, src)| dst.copy_from_slice(src));
+        } else {
+            nodes[num_leaves..num_leaves + num_real_leaves].copy_from_slice(leaf_digests);
+        }
+        if num_real_leaves < num_leaves {
+            nodes[num_leaves + num_real_leaves..total].fill([0u8; DIGEST_BYTES]);
+        }
 
         let mut level_size = num_leaves / 2;
         while level_size >= 1 {

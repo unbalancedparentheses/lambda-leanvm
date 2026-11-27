@@ -163,130 +163,282 @@ impl AdditiveNtt {
         }
     }
 
+    /// Encode a message of length `2^log_msg` at rate `2^-log_inv_rate` directly into pre-allocated `out`
+    /// (`out.len() == msg.len() << log_inv_rate`), fusing coset replication + top butterfly level and
+    /// finishing each coset completely inside Zen-5's 1 MiB L2 cache (5x less DRAM traffic!).
+    pub fn encode_rs_k_into(&self, msg: &[K], log_inv_rate: usize, out: &mut [K]) {
+        assert!(msg.len().is_power_of_two());
+        let msg_len = msg.len();
+        let n = msg_len << log_inv_rate;
+        assert_eq!(out.len(), n);
+        let log_n = n.trailing_zeros() as usize;
+        assert!(log_n <= self.max_log_n);
+        if log_inv_rate == 0 {
+            out.copy_from_slice(msg);
+            self.forward_k(out);
+            return;
+        }
+        let log_msg = msg_len.trailing_zeros() as usize;
+        let num_cosets = 1usize << log_inv_rate;
+        if log_msg == 0 {
+            for c in 0..num_cosets {
+                out[c] = msg[0];
+            }
+            return;
+        }
+        // Process ONE coset at a time: fuse `copy(msg)` + top level `log_msg - 1` directly into
+        // `coset_out`, then finish levels `log_msg - 2 .. 0` while both halves are hot in L2 cache!
+        let half = msg_len >> 1;
+        let (msg_lo, msg_hi) = msg.split_at(half);
+        let top_tws = &self.coset_evals[log_msg - 1];
+        for c in 0..num_cosets {
+            let coset = &mut out[c * msg_len..(c + 1) * msg_len];
+            let (dst_lo, dst_hi) = coset.split_at_mut(half);
+            let tw = top_tws[c];
+            butterfly_k_copy(msg_lo, msg_hi, dst_lo, dst_hi, tw);
+            self.forward_k_coset_sub(dst_lo, log_msg - 1, c << 1);
+            self.forward_k_coset_sub(dst_hi, log_msg - 1, (c << 1) | 1);
+        }
+    }
+
+    /// Finish levels `start_log - 1 .. 0` on a single contiguous sub-block of length `1 << start_log`
+    /// whose global block index at level `start_log` is `block_idx`!
+    fn forward_k_coset_sub(&self, data: &mut [K], start_log: usize, block_idx: usize) {
+        if start_log == 0 {
+            return;
+        }
+        const L2_LOG: usize = 16; // 65536 * 8B = 512 KiB (< 1 MiB Zen-5 L2!)
+        const L1_LOG: usize = 12; // 4096 * 8B = 32 KiB (< 48 KiB Zen-5 L1d!)
+        let len = data.len();
+        for level in (L2_LOG.min(start_log)..start_log).rev() {
+            let half = 1 << level;
+            let step = half << 1;
+            let sub_blocks = len >> (level + 1);
+            let tw_offset = block_idx << (start_log - 1 - level);
+            let tws = &self.coset_evals[level];
+            for sb in 0..sub_blocks {
+                let tw = tws[tw_offset + sb];
+                let base = sb * step;
+                let (lo, hi) = data[base..base + step].split_at_mut(half);
+                butterfly_k_slice(lo, hi, tw);
+            }
+        }
+        let l2_log = start_log.min(L2_LOG);
+        let l2_len = 1usize << l2_log;
+        let num_l2 = len >> l2_log;
+        let l2_base_idx = block_idx << (start_log - l2_log);
+        let inner_log = l2_log.min(L1_LOG);
+        let l1_len = 1usize << inner_log;
+        let l1_per_l2 = l2_len >> inner_log;
+        for l2_sub in 0..num_l2 {
+            let l2_idx = l2_base_idx + l2_sub;
+            let l2_blk = &mut data[l2_sub * l2_len..(l2_sub + 1) * l2_len];
+            for level in (inner_log..l2_log).rev() {
+                let half = 1 << level;
+                let step = half << 1;
+                let sub_blocks = l2_len >> (level + 1);
+                let tw_offset = l2_idx << (l2_log - 1 - level);
+                let tws = &self.coset_evals[level];
+                for sb in 0..sub_blocks {
+                    let tw = tws[tw_offset + sb];
+                    let base = sb * step;
+                    let (lo, hi) = l2_blk[base..base + step].split_at_mut(half);
+                    butterfly_k_slice(lo, hi, tw);
+                }
+            }
+            for l1_sub in 0..l1_per_l2 {
+                let b_idx = l2_idx * l1_per_l2 + l1_sub;
+                let blk = &mut l2_blk[l1_sub * l1_len..(l1_sub + 1) * l1_len];
+                for level in (0..inner_log).rev() {
+                    let half = 1 << level;
+                    let step = half << 1;
+                    let sub_blocks = l1_len >> (level + 1);
+                    let tw_offset = b_idx << (inner_log - 1 - level);
+                    let tws = &self.coset_evals[level];
+                    for sb in 0..sub_blocks {
+                        let tw = tws[tw_offset + sb];
+                        let base = sb * step;
+                        let (lo, hi) = blk[base..base + step].split_at_mut(half);
+                        butterfly_k_slice(lo, hi, tw);
+                    }
+                }
+            }
+        }
+    }
+
     /// Encode a message of length `2^log_msg` at rate `2^-log_inv_rate` into a codeword of length
     /// `2^(log_msg + log_inv_rate)` over `K`.
     /// Skips the top `log_inv_rate` all-zero high-half butterfly levels via pure block replication!
     pub fn encode_rs_k(&self, msg: &[K], log_inv_rate: usize) -> Vec<K> {
-        assert!(msg.len().is_power_of_two());
-        let msg_len = msg.len();
-        let n = msg_len << log_inv_rate;
-        let log_n = n.trailing_zeros() as usize;
-        assert!(log_n <= self.max_log_n);
-        let mut out = vec![K::ZERO; n];
-        if log_inv_rate == 0 {
-            out.copy_from_slice(msg);
-            self.forward_k(&mut out);
-            return out;
-        }
-        // Top `log_inv_rate` levels: every high half is identically zero (`t = u, hi = u`),
-        // so all `2^log_inv_rate` coset blocks start as exact copies of `msg`!
-        let num_cosets = 1usize << log_inv_rate;
-        for c in 0..num_cosets {
-            out[c * msg_len..(c + 1) * msg_len].copy_from_slice(msg);
-        }
-        let log_msg = msg_len.trailing_zeros() as usize;
-        self.forward_k_from_level(&mut out, log_msg);
+        let n = msg.len() << log_inv_rate;
+        let mut out: Vec<K> = Vec::with_capacity(n);
+        // SAFETY: `K` is `Copy`/`repr(transparent)` u64 and every element in `0..n` is written below before reading.
+        unsafe { out.set_len(n); }
+        self.encode_rs_k_into(msg, log_inv_rate, &mut out);
         out
     }
 
-    /// Encode a message of length `2^log_msg` at rate `2^-log_inv_rate` over `E256`.
+    /// Encode a message of length `2^log_msg` at rate `2^-log_inv_rate` over `E256`
+    /// using L2-fused per-coset top butterfly + L2/L1 cache blocking!
     pub fn encode_rs_e256(&self, msg: &[E256], log_inv_rate: usize) -> Vec<E256> {
         assert!(msg.len().is_power_of_two());
         let msg_len = msg.len();
         let n = msg_len << log_inv_rate;
         let log_n = n.trailing_zeros() as usize;
         assert!(log_n <= self.max_log_n);
-        let mut out = vec![E256::ZERO; n];
+        let mut out: Vec<E256> = Vec::with_capacity(n);
+        // SAFETY: `E256` is `Copy` POD and every element in `0..n` is written below before reading.
+        unsafe { out.set_len(n); }
         if log_inv_rate == 0 {
             out.copy_from_slice(msg);
             self.forward_e256(&mut out);
             return out;
         }
-        let num_cosets = 1usize << log_inv_rate;
-        for c in 0..num_cosets {
-            out[c * msg_len..(c + 1) * msg_len].copy_from_slice(msg);
-        }
         let log_msg = msg_len.trailing_zeros() as usize;
-        self.forward_e256_from_level(&mut out, log_msg);
+        let num_cosets = 1usize << log_inv_rate;
+        if log_msg == 0 {
+            for c in 0..num_cosets {
+                out[c] = msg[0];
+            }
+            return out;
+        }
+        let half = msg_len >> 1;
+        let (msg_lo, msg_hi) = msg.split_at(half);
+        let top_tws = &self.coset_evals[log_msg - 1];
+        for c in 0..num_cosets {
+            let coset = &mut out[c * msg_len..(c + 1) * msg_len];
+            let (dst_lo, dst_hi) = coset.split_at_mut(half);
+            butterfly_e256_copy(msg_lo, msg_hi, dst_lo, dst_hi, top_tws[c]);
+            self.forward_e256_coset_sub(dst_lo, log_msg - 1, c << 1);
+            self.forward_e256_coset_sub(dst_hi, log_msg - 1, (c << 1) | 1);
+        }
         out
     }
 
-    fn forward_k_from_level(&self, data: &mut [K], start_log: usize) {
-        let n = data.len();
+    fn forward_e256_coset_sub(&self, data: &mut [E256], start_log: usize, block_idx: usize) {
         if start_log == 0 {
             return;
         }
-        const L1_LOG: usize = 12;
-        for level in (L1_LOG.min(start_log)..start_log).rev() {
+        const L2_LOG: usize = 14; // 16384 * 32B = 512 KiB (< 1 MiB Zen-5 L2!)
+        const L1_LOG: usize = 10; // 1024 * 32B = 32 KiB (< 48 KiB Zen-5 L1d!)
+        let len = data.len();
+        for level in (L2_LOG.min(start_log)..start_log).rev() {
             let half = 1 << level;
             let step = half << 1;
-            let num_blocks = n >> (level + 1);
+            let sub_blocks = len >> (level + 1);
+            let tw_offset = block_idx << (start_log - 1 - level);
             let tws = &self.coset_evals[level];
-            for block in 0..num_blocks {
-                let tw = tws[block];
-                let base = block * step;
-                let (lo, hi) = data[base..base + step].split_at_mut(half);
-                butterfly_k_slice(lo, hi, tw);
-            }
-        }
-        let inner_log = start_log.min(L1_LOG);
-        let blk_len = 1usize << inner_log;
-        let num_l1_blocks = n >> inner_log;
-        for b_idx in 0..num_l1_blocks {
-            let blk = &mut data[b_idx * blk_len..(b_idx + 1) * blk_len];
-            for level in (0..inner_log).rev() {
-                let half = 1 << level;
-                let step = half << 1;
-                let sub_blocks = blk_len >> (level + 1);
-                let tw_offset = b_idx << (inner_log - 1 - level);
-                let tws = &self.coset_evals[level];
-                for sb in 0..sub_blocks {
-                    let tw = tws[tw_offset + sb];
-                    let base = sb * step;
-                    let (lo, hi) = blk[base..base + step].split_at_mut(half);
-                    butterfly_k_slice(lo, hi, tw);
-                }
-            }
-        }
-    }
-
-    fn forward_e256_from_level(&self, data: &mut [E256], start_log: usize) {
-        let n = data.len();
-        if start_log == 0 {
-            return;
-        }
-        const L1_LOG: usize = 10;
-        for level in (L1_LOG.min(start_log)..start_log).rev() {
-            let half = 1 << level;
-            let step = half << 1;
-            let num_blocks = n >> (level + 1);
-            let tws = &self.coset_evals[level];
-            for block in 0..num_blocks {
-                let tw = tws[block];
-                let base = block * step;
+            for sb in 0..sub_blocks {
+                let tw = tws[tw_offset + sb];
+                let base = sb * step;
                 let (lo, hi) = data[base..base + step].split_at_mut(half);
                 butterfly_e256_slice(lo, hi, tw);
             }
         }
-        let inner_log = start_log.min(L1_LOG);
-        let blk_len = 1usize << inner_log;
-        let num_l1_blocks = n >> inner_log;
-        for b_idx in 0..num_l1_blocks {
-            let blk = &mut data[b_idx * blk_len..(b_idx + 1) * blk_len];
-            for level in (0..inner_log).rev() {
+        let l2_log = start_log.min(L2_LOG);
+        let l2_len = 1usize << l2_log;
+        let num_l2 = len >> l2_log;
+        let l2_base_idx = block_idx << (start_log - l2_log);
+        let inner_log = l2_log.min(L1_LOG);
+        let l1_len = 1usize << inner_log;
+        let l1_per_l2 = l2_len >> inner_log;
+        for l2_sub in 0..num_l2 {
+            let l2_idx = l2_base_idx + l2_sub;
+            let l2_blk = &mut data[l2_sub * l2_len..(l2_sub + 1) * l2_len];
+            for level in (inner_log..l2_log).rev() {
                 let half = 1 << level;
                 let step = half << 1;
-                let sub_blocks = blk_len >> (level + 1);
-                let tw_offset = b_idx << (inner_log - 1 - level);
+                let sub_blocks = l2_len >> (level + 1);
+                let tw_offset = l2_idx << (l2_log - 1 - level);
                 let tws = &self.coset_evals[level];
                 for sb in 0..sub_blocks {
                     let tw = tws[tw_offset + sb];
                     let base = sb * step;
-                    let (lo, hi) = blk[base..base + step].split_at_mut(half);
+                    let (lo, hi) = l2_blk[base..base + step].split_at_mut(half);
                     butterfly_e256_slice(lo, hi, tw);
                 }
             }
+            for l1_sub in 0..l1_per_l2 {
+                let b_idx = l2_idx * l1_per_l2 + l1_sub;
+                let blk = &mut l2_blk[l1_sub * l1_len..(l1_sub + 1) * l1_len];
+                for level in (0..inner_log).rev() {
+                    let half = 1 << level;
+                    let step = half << 1;
+                    let sub_blocks = l1_len >> (level + 1);
+                    let tw_offset = b_idx << (inner_log - 1 - level);
+                    let tws = &self.coset_evals[level];
+                    for sb in 0..sub_blocks {
+                        let tw = tws[tw_offset + sb];
+                        let base = sb * step;
+                        let (lo, hi) = blk[base..base + step].split_at_mut(half);
+                        butterfly_e256_slice(lo, hi, tw);
+                    }
+                }
+            }
         }
+    }
+}
+
+/// Out-of-place fused copy + top-level butterfly: `dst_lo = src_lo + src_hi * tw`, `dst_hi = dst_lo + src_hi`.
+#[inline(always)]
+fn butterfly_k_copy(src_lo: &[K], src_hi: &[K], dst_lo: &mut [K], dst_hi: &mut [K], tw: K) {
+    let half = src_lo.len();
+    if tw == K::ZERO {
+        dst_lo.copy_from_slice(src_lo);
+        for j in 0..half {
+            dst_hi[j] = src_lo[j] + src_hi[j];
+        }
+        return;
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq"
+    ))]
+    if half >= 8 {
+        unsafe {
+            use core::arch::x86_64::*;
+            let tw_b = _mm512_set1_epi64(tw.0 as i64);
+            let mut j = 0;
+            while j + 8 <= half {
+                let u = _mm512_loadu_si512(src_lo.as_ptr().add(j).cast());
+                let v = _mm512_loadu_si512(src_hi.as_ptr().add(j).cast());
+                let pe = _mm512_clmulepi64_epi128::<0x00>(v, tw_b);
+                let po = _mm512_clmulepi64_epi128::<0x01>(v, tw_b);
+                let plo = _mm512_unpacklo_epi64(pe, po);
+                let phi = _mm512_unpackhi_epi64(pe, po);
+                let s63 = _mm512_srli_epi64::<63>(phi);
+                let s61 = _mm512_srli_epi64::<61>(phi);
+                let s60 = _mm512_srli_epi64::<60>(phi);
+                let rv = _mm512_ternarylogic_epi64::<0x96>(
+                    phi,
+                    s63,
+                    _mm512_xor_si512(s61, s60),
+                );
+                let prod = _mm512_ternarylogic_epi64::<0x96>(
+                    plo,
+                    rv,
+                    _mm512_ternarylogic_epi64::<0x96>(
+                        _mm512_slli_epi64::<1>(rv),
+                        _mm512_slli_epi64::<3>(rv),
+                        _mm512_slli_epi64::<4>(rv),
+                    ),
+                );
+                let t = _mm512_xor_si512(u, prod);
+                let nh = _mm512_xor_si512(t, v);
+                _mm512_storeu_si512(dst_lo.as_mut_ptr().add(j).cast(), t);
+                _mm512_storeu_si512(dst_hi.as_mut_ptr().add(j).cast(), nh);
+                j += 8;
+            }
+            return;
+        }
+    }
+    for j in 0..half {
+        let u = src_lo[j];
+        let v = src_hi[j];
+        let t = u + v * tw;
+        dst_lo[j] = t;
+        dst_hi[j] = t + v;
     }
 }
 
@@ -296,6 +448,64 @@ fn butterfly_k_slice(lo: &mut [K], hi: &mut [K], tw: K) {
     if tw == K::ZERO {
         for j in 0..half {
             hi[j] += lo[j];
+        }
+    } else if half >= 8 {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        ))]
+        unsafe {
+            use core::arch::x86_64::*;
+            let tw_b = _mm512_set1_epi64(tw.0 as i64);
+            let mut j = 0;
+            while j + 8 <= half {
+                let u = _mm512_loadu_si512(lo.as_ptr().add(j).cast());
+                let v = _mm512_loadu_si512(hi.as_ptr().add(j).cast());
+                let pe = _mm512_clmulepi64_epi128::<0x00>(v, tw_b);
+                let po = _mm512_clmulepi64_epi128::<0x01>(v, tw_b);
+                let plo = _mm512_unpacklo_epi64(pe, po);
+                let phi = _mm512_unpackhi_epi64(pe, po);
+                let s63 = _mm512_srli_epi64::<63>(phi);
+                let s61 = _mm512_srli_epi64::<61>(phi);
+                let s60 = _mm512_srli_epi64::<60>(phi);
+                let rv = _mm512_ternarylogic_epi64::<0x96>(
+                    phi,
+                    s63,
+                    _mm512_xor_si512(s61, s60),
+                );
+                let prod = _mm512_ternarylogic_epi64::<0x96>(
+                    plo,
+                    rv,
+                    _mm512_ternarylogic_epi64::<0x96>(
+                        _mm512_slli_epi64::<1>(rv),
+                        _mm512_slli_epi64::<3>(rv),
+                        _mm512_slli_epi64::<4>(rv),
+                    ),
+                );
+                let t = _mm512_xor_si512(u, prod);
+                let nh = _mm512_xor_si512(t, v);
+                _mm512_storeu_si512(lo.as_mut_ptr().add(j).cast(), t);
+                _mm512_storeu_si512(hi.as_mut_ptr().add(j).cast(), nh);
+                j += 8;
+            }
+            return;
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        )))]
+        {
+            let mut j = 0;
+            while j + 4 <= half {
+                let u = K4::from_slice(&lo[j..]);
+                let v = K4::from_slice(&hi[j..]);
+                let t = u.add(v.mul_scalar(tw));
+                t.write_slice(&mut lo[j..]);
+                t.add(v).write_slice(&mut hi[j..]);
+                j += 4;
+            }
         }
     } else if half >= 4 {
         let mut j = 0;
@@ -314,6 +524,35 @@ fn butterfly_k_slice(lo: &mut [K], hi: &mut [K], tw: K) {
             let t = u + v * tw;
             lo[j] = t;
             hi[j] = t + v;
+        }
+    }
+}
+
+#[inline(always)]
+fn butterfly_e256_copy(src_lo: &[E256], src_hi: &[E256], dst_lo: &mut [E256], dst_hi: &mut [E256], tw: K) {
+    let half = src_lo.len();
+    if tw == K::ZERO {
+        dst_lo.copy_from_slice(src_lo);
+        for j in 0..half {
+            dst_hi[j] = src_lo[j] + src_hi[j];
+        }
+    } else if half >= 4 {
+        let mut j = 0;
+        while j + 4 <= half {
+            let u = E256x4::from_slice(&src_lo[j..]);
+            let v = E256x4::from_slice(&src_hi[j..]);
+            let t = u.add(v.mul_k(tw));
+            t.write_slice(&mut dst_lo[j..]);
+            t.add(v).write_slice(&mut dst_hi[j..]);
+            j += 4;
+        }
+    } else {
+        for j in 0..half {
+            let u = src_lo[j];
+            let v = src_hi[j];
+            let t = u + v * tw;
+            dst_lo[j] = t;
+            dst_hi[j] = t + v;
         }
     }
 }

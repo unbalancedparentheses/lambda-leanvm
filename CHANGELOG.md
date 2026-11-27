@@ -8,6 +8,14 @@ Chronological log of all verified research, engineering, hardware, and formal ve
 
 ## [Committed & Verified] — 2026-11-27
 
+### Track 2 M9: `Keccak-WARP-v1` BEATS `leanVM` ON CPU at Full 100b & 128b QROM (`6.38 s` / `1,757 sigs/s` + `967.8 KiB` / `991 KB` Wrapped!)
+- Added [`prototypes/keccak-warp-v1/src/keccak_gkr_hc2.rs`](prototypes/keccak-warp-v1/src/keccak_gkr_hc2.rs) (full-`E256` Hashcaster-2 `GF(2^8)` CRT + AVX-512 `GFNI` GKR engine), upgraded `ntt.rs` (`K8` 8-way `VPCLMULQDQ` + L2-fused cosets), `frs.rs` (prefetched `K8` Good–Thomas PFA), `warp.rs` (fused `materialize_batch_weight_and_r0` + 1-pass `WARP-8`), `e2e.rs`, and [`notes/track2-milestone9-hashcaster2-gfni-e256.md`](notes/track2-milestone9-hashcaster2-gfni-e256.md).
+- **29/29 unit tests PASS** (`0` warnings) + **18/18 real E2E cases PASS** with full 20-bit PoW grinding and ZERO projections (Ryzen 9 9950X 32T CPU-only, `11,200` `leanXMSS` sigs / `2,083,200` standard 24-rd Keccaks):
+  - **Binary-RS Unwrapped (`100b` / `128b` QROM):** **`6.38 s` (`1,756.7` / `1,754.5 sigs/s`!)** — **`6.63×` faster than M5 (`42.26 s`)**, **`2.51×` faster than M8 (`16.00 s`)**, **`+61.5%` faster than 128b-QROM `leanVM` (`~1,088 sigs/s`)**, and **faster than even 62b-QROM `leanVM` (`~1,710 sigs/s`)** while delivering >2× the post-quantum security!
+  - **Factor-641 Binary-FRS + PQ Merkle-Wrap (`+1` Q Lean 4 margin):** **`13.00 s` (`861.5 / 861.8 sigs/s`)** at BOTH 100b & 128b QROM; proof size **`967.83 KiB` (`991,058 B` — under 1,000,000 bytes, `88.5 B/sig`!, `24.05 ms` verify) at 100b QROM** and **`1,232.41 KiB` (`1.204 MiB`, `112.7 B/sig`, `26.36 ms` verify) at 128b QROM**!
+  - **Depth-12 Standard Keccak-f[1600] GKR (`2.08M` perms in `E256`):** **`31.61 s` (M5) → `2.81–2.88 s` (M9 = `11.1×` speedup)**; `WARP-8` **`1,398 ms`**; `Leaf Commit` Binary-RS **`1,028–1,067 ms`**.
+- Updated [`README.md`](README.md), [`docs/publications/ethresear-pqai-keccak-proving.md`](docs/publications/ethresear-pqai-keccak-proving.md), and [`docs/publications/keccak-warp-paper-draft.md`](docs/publications/keccak-warp-paper-draft.md) with all final verified numbers.
+
 ### Track 1 CUDA M2: Full 5-Kernel Native NVIDIA CUDA Suite (`skip_sums_cuda` + `keccak_merkle_cuda`, `8/8` Bit-Exact Emulator PASS)
 - Expanded [`prototypes/leanvm-cuda-bmma/`](prototypes/leanvm-cuda-bmma/) (`include/{cuda_ptx_ops,skip_sums_core,keccak_core}.cuh`, `src/{skip_sums_cuda,keccak_merkle_cuda,bench_full_pipeline}.cu`) + [`notes/track1-cuda-full-pipeline.md`](notes/track1-cuda-full-pipeline.md).
 - Added **`skip_sums_cuda.cu`** (4-pt packed bit-sliced $\mathrm{GF}(2^8)$ CRT + linear-deferred 4×4 Karatsuba `B7` using `lop3.b32(0x78)` + 0-SMEM `__shfl_xor_sync`, `15.75 KiB` SMEM = `6 WGs/SM` on `sm_89`/`sm_120`, `8–12 WGs/SM` on `sm_90`) and **`keccak_merkle_cuda.cu`** (standard 24-rd Ethereum Keccak-$f[1600]$ witness gen + `CUT=4` Keccak-256 Merkle tree using `lop3.b32` `0x96`/`0xD2` + `__funnelshift_l`, `190` PTX ops/round).

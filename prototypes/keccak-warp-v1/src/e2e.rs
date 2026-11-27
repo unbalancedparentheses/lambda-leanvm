@@ -23,8 +23,8 @@ use crate::merkle::{MerkleTree, PrunedMerklePublic, PrunedMerkleWitness};
 use crate::merkle_wrap::{MerkleWrapProof, prove_merkle_wrap, verify_merkle_wrap};
 use crate::ntt::AdditiveNtt;
 use crate::warp::{
-    WarpParams, WarpProof, commit_witness_frs, commit_witness_only, warp_accumulate_prove_batched,
-    warp_accumulate_verify_batched_ex,
+    WarpParams, WarpProof, commit_witness_frs_with_scratch, commit_witness_only_with_scratch,
+    warp_accumulate_prove_batched, warp_accumulate_verify_batched_ex,
 };
 use crate::whir_decider::{
     L0CodeMode, SecurityLevel, WhirConfig, WhirProof, prove_whir_decider, verify_whir_decider,
@@ -338,15 +338,25 @@ pub fn prove_xmss_warp_with_opt(
         None
     };
     let committed: Vec<_> = match pub_in.l0_mode {
-        L0CodeMode::BinaryRsJohnson => witnesses_k
-            .into_iter()
-            .map(|wk| commit_witness_only(&warp_params, ntt, wk))
-            .collect(),
-        L0CodeMode::Factor641BinaryFrsCapacity => {
-            let pfa = pfa_opt.or(owned_pfa.as_ref()).unwrap();
+        L0CodeMode::BinaryRsJohnson => {
+            let mut enc_scratch: Vec<K> = unsafe {
+                crate::keccak_gkr_hc2::alloc_huge_uninit(
+                    warp_params.lanes() * warp_params.block_len(),
+                )
+            };
             witnesses_k
                 .into_iter()
-                .map(|wk| commit_witness_frs(&warp_params, pfa, wk))
+                .map(|wk| commit_witness_only_with_scratch(&warp_params, ntt, wk, &mut enc_scratch))
+                .collect()
+        }
+        L0CodeMode::Factor641BinaryFrsCapacity => {
+            let pfa = pfa_opt.or(owned_pfa.as_ref()).unwrap();
+            let mut grids: Vec<Vec<K>> = (0..warp_params.lanes())
+                .map(|_| unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(pfa.n) })
+                .collect();
+            witnesses_k
+                .into_iter()
+                .map(|wk| commit_witness_frs_with_scratch(&warp_params, pfa, wk, &mut grids))
                 .collect()
         }
     };
@@ -763,15 +773,25 @@ pub fn prove_xmss_warp_wrapped_with_opt(
         None
     };
     let committed: Vec<_> = match pub_in.l0_mode {
-        L0CodeMode::BinaryRsJohnson => witnesses_k
-            .into_iter()
-            .map(|wk| commit_witness_only(&warp_params, ntt, wk))
-            .collect(),
-        L0CodeMode::Factor641BinaryFrsCapacity => {
-            let pfa = outer_pfa_opt.or(owned_pfa.as_ref()).unwrap();
+        L0CodeMode::BinaryRsJohnson => {
+            let mut enc_scratch: Vec<K> = unsafe {
+                crate::keccak_gkr_hc2::alloc_huge_uninit(
+                    warp_params.lanes() * warp_params.block_len(),
+                )
+            };
             witnesses_k
                 .into_iter()
-                .map(|wk| commit_witness_frs(&warp_params, pfa, wk))
+                .map(|wk| commit_witness_only_with_scratch(&warp_params, ntt, wk, &mut enc_scratch))
+                .collect()
+        }
+        L0CodeMode::Factor641BinaryFrsCapacity => {
+            let pfa = outer_pfa_opt.or(owned_pfa.as_ref()).unwrap();
+            let mut grids: Vec<Vec<K>> = (0..warp_params.lanes())
+                .map(|_| unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(pfa.n) })
+                .collect();
+            witnesses_k
+                .into_iter()
+                .map(|wk| commit_witness_frs_with_scratch(&warp_params, pfa, wk, &mut grids))
                 .collect()
         }
     };

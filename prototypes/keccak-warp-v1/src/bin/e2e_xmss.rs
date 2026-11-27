@@ -343,12 +343,15 @@ fn run_wrapped_case(
 }
 
 fn main() {
+    let _ = rayon::ThreadPoolBuilder::new()
+        .stack_size(8 * 1024 * 1024)
+        .build_global();
     println!(
-        "Keccak-WARP-v1 Milestone 8 End-to-End CPU Benchmark (Ryzen 9 9950X, Rayon threads = {})",
+        "Keccak-WARP-v1 Milestone 9 End-to-End CPU Benchmark (Ryzen 9 9950X, Rayon threads = {})",
         rayon::current_num_threads()
     );
     println!(
-        "Batched Single-GKR + AVX-512 GFNI/VPCLMULQDQ + Zero-Copy Fused WARP-8 + PQ Merkle-Wrap (ZERO projections!)"
+        "Hashcaster-2 GF(2^8) CRT + AVX-512 GFNI E256 GKR + 8-Way VPCLMULQDQ RS/FRS + Fused WARP-8 + PQ Merkle-Wrap (ZERO projections!)"
     );
     bench_e256_simd();
 
@@ -371,6 +374,27 @@ fn main() {
         "Initialized AdditiveNtt(22) + Factor-641 PFA plans (2.47M & 42.0M) in {:.1} ms\n",
         t_ntt.elapsed().as_secs_f64() * 1e3
     );
+
+    if std::env::var_os("KWARP_QUICK").is_some() {
+        run_unwrapped_case(
+            1400,
+            SecurityLevel::Qrom100,
+            L0CodeMode::BinaryRsJohnson,
+            &ntt,
+            None,
+            &pool,
+        );
+        run_wrapped_case(
+            1400,
+            SecurityLevel::Qrom100,
+            L0CodeMode::Factor641BinaryFrsCapacity,
+            &ntt,
+            Some(&pfa_42m),
+            Some(&pfa_2m),
+            &pool,
+        );
+        return;
+    }
 
     // 1. M7 Fast `5a`/`5b` Unwrapped — Binary-RS (Johnson)
     for &(sigs_per_batch, sec) in &[

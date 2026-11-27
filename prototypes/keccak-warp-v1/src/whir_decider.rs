@@ -10,8 +10,7 @@ use crate::codec::{ByteReader, ByteWriter, CodecError};
 use crate::field::{E256, E256x4, K, powers_e256};
 use crate::frs::{FrsL0Spec, K4};
 use crate::keccak384::{
-    DIGEST_BYTES, Digest384, Transcript, add_keccak_count, hash_leaf_384_raw,
-    hash_leaf_384_x8_raw,
+    Digest384, Transcript, add_keccak_count, hash_leaf_384_raw, hash_leaf_384_x8_raw,
 };
 use crate::keccak_gkr::Deg2Msg;
 use crate::merkle::{MerkleTree, PrunedMerklePublic, PrunedOpening};
@@ -1197,8 +1196,10 @@ fn prove_whir_decider_core(
             .par_iter()
             .map(|row| ntt.encode_rs_e256(row, next_rate))
             .collect();
-        let mut next_leaf_bytes = vec![0u8; next_block_len * next_stride];
-        let mut next_leaf_digests = vec![[0u8; DIGEST_BYTES]; next_block_len];
+        let mut next_leaf_bytes: Vec<u8> =
+            unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(next_block_len * next_stride) };
+        let mut next_leaf_digests: Vec<Digest384> =
+            unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(next_block_len) };
         let full8 = next_block_len / 8;
         if full8 > 0 {
             let perms: u64 = next_leaf_bytes[..full8 * 8 * next_stride]

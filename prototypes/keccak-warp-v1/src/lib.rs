@@ -8,6 +8,7 @@ pub mod field;
 pub mod frs;
 pub mod keccak384;
 pub mod keccak_gkr;
+pub mod keccak_gkr_hc2;
 pub mod merkle;
 pub mod merkle_wrap;
 pub mod ntt;
