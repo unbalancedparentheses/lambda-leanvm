@@ -3,10 +3,10 @@
 //! + `prove_gkr_turbo` (512-bit L1d-tiled `products`, 22-pt `skip`, Cyclic-5 `F128` `tables`+`tail`).
 
 use crate::transcript::ProverState;
-use keccak_gkr::witness::{BLOCK, block_lanes};
+use keccak_gkr::witness::BLOCK;
 use keccak_gkr::{Openings, OutputClaim, Shape, Witness};
 use leanvm_cpu_turbo::gkr_turbo::{GkrBreakdown, Scratch, prove_gkr_turbo_with_scratch};
-use leanvm_cpu_turbo::witness_turbo::TurboWitness;
+use leanvm_cpu_turbo::witness_turbo::{TurboWitness, block_lanes_avx512};
 use primitives::field::{F64, F128};
 use primitives::hash::STATE_LANES;
 use std::mem::MaybeUninit;
@@ -116,98 +116,137 @@ impl<F: FnMut(&[u64; STATE_LANES])> Steps for F {
     }
 }
 
-type Job = (usize, Vec<[u64; STATE_LANES]>);
-
-struct Sink<'a> {
-    jobs: Option<&'a std::sync::mpsc::Sender<Job>>,
+struct Sink {
     pending: Vec<[u64; STATE_LANES]>,
+    queued: Vec<(usize, Vec<[u64; STATE_LANES]>)>,
     inline: Vec<(usize, Vec<u64>)>,
     blocks: usize,
     steps: usize,
 }
 
-impl Sink<'_> {
-    fn dispatch(&mut self) {
+impl Sink {
+    fn flush_pending(&mut self) {
         let block = std::mem::replace(&mut self.pending, Vec::with_capacity(BLOCK));
-        match self.jobs {
-            Some(jobs) => jobs.send((self.blocks, block)).expect("the workers outlive the run"),
-            None => self.inline.push((self.blocks, block_lanes(DEPTH, &block))),
-        }
+        self.queued.push((self.blocks, block));
         self.blocks += 1;
+    }
+
+    fn flush_queued(&mut self) {
+        if self.queued.is_empty() {
+            return;
+        }
+        let queued = std::mem::take(&mut self.queued);
+        let done = parallel::map_collect(queued.len(), |i| (queued[i].0, block_lanes_avx512(DEPTH, &queued[i].1)));
+        self.inline.extend(done);
     }
 }
 
-impl Steps for Sink<'_> {
+impl Steps for Sink {
     fn step(&mut self, lanes: &[u64; STATE_LANES]) {
         self.pending.push(*lanes);
         self.steps += 1;
         if self.pending.len() == BLOCK {
-            self.dispatch();
+            self.flush_pending();
         }
     }
 
     fn steps(&mut self, runs: &[&[[u64; STATE_LANES]]]) {
-        let mut all = runs.iter().copied().flatten();
-        while !self.pending.is_empty()
-            && let Some(lanes) = all.next()
-        {
-            self.step(lanes);
+        // Fill any partial pending block first.
+        let mut run_idx = 0usize;
+        let mut elem_idx = 0usize;
+        while !self.pending.is_empty() && run_idx < runs.len() {
+            let r = runs[run_idx];
+            if elem_idx < r.len() {
+                let take = (BLOCK - self.pending.len()).min(r.len() - elem_idx);
+                self.pending.extend_from_slice(&r[elem_idx..elem_idx + take]);
+                self.steps += take;
+                elem_idx += take;
+                if self.pending.len() == BLOCK {
+                    self.flush_pending();
+                }
+            } else {
+                run_idx += 1;
+                elem_idx = 0;
+            }
         }
-        let rest: Vec<_> = all.collect();
-        let whole = rest.len() / BLOCK;
-        let done = parallel::map_collect(whole, |b| {
-            let block: Vec<_> = rest[b * BLOCK..(b + 1) * BLOCK].iter().map(|&&lanes| lanes).collect();
-            block_lanes(DEPTH, &block)
-        });
-        for lanes in done {
-            self.inline.push((self.blocks, lanes));
-            self.blocks += 1;
+        // Compute prefix sums of remaining run lengths for zero-copy parallel block indexing!
+        let mut rem_slices: Vec<&[[u64; STATE_LANES]]> = Vec::with_capacity(runs.len());
+        let mut offsets: Vec<usize> = Vec::with_capacity(runs.len() + 1);
+        let mut total = 0usize;
+        offsets.push(0);
+        if run_idx < runs.len() {
+            if elem_idx < runs[run_idx].len() {
+                let s = &runs[run_idx][elem_idx..];
+                rem_slices.push(s);
+                total += s.len();
+                offsets.push(total);
+            }
+            for &r in &runs[run_idx + 1..] {
+                if !r.is_empty() {
+                    rem_slices.push(r);
+                    total += r.len();
+                    offsets.push(total);
+                }
+            }
         }
-        self.steps += whole * BLOCK;
-        rest[whole * BLOCK..].iter().for_each(|lanes| self.step(lanes));
+        let whole = total / BLOCK;
+        if whole > 0 {
+            let done = parallel::map_collect(whole, |b| {
+                let mut block = [[0u64; STATE_LANES]; BLOCK];
+                let mut pos = b * BLOCK;
+                let mut filled = 0usize;
+                let mut si = offsets.partition_point(|&o| o <= pos) - 1;
+                while filled < BLOCK {
+                    let s = rem_slices[si];
+                    let off = pos - offsets[si];
+                    let take = (BLOCK - filled).min(s.len() - off);
+                    block[filled..filled + take].copy_from_slice(&s[off..off + take]);
+                    filled += take;
+                    pos += take;
+                    si += 1;
+                }
+                block_lanes_avx512(DEPTH, &block)
+            });
+            for lanes in done {
+                self.inline.push((self.blocks, lanes));
+                self.blocks += 1;
+            }
+            self.steps += whole * BLOCK;
+        }
+        // Copy any trailing `< BLOCK` elements into `pending`.
+        let mut pos = whole * BLOCK;
+        if pos < total {
+            let mut si = offsets.partition_point(|&o| o <= pos) - 1;
+            while pos < total {
+                let s = rem_slices[si];
+                let off = pos - offsets[si];
+                let take = s.len() - off;
+                self.pending.extend_from_slice(&s[off..]);
+                self.steps += take;
+                pos += take;
+                si += 1;
+            }
+        }
     }
 }
 
+/// Zero-thread-spawn AVX-512 Keccak witness collector using the existing rayon pool!
 pub(crate) fn while_executing<R>(run: impl FnOnce(&mut dyn Steps) -> R) -> (R, Blocks) {
-    let (jobs, queue) = std::sync::mpsc::channel::<Job>();
-    let queue = std::sync::Mutex::new(queue);
-    let workers = parallel::num_threads() / 2;
-    let (result, lanes, steps) = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut done = Vec::new();
-                    loop {
-                        let job = queue.lock().expect("a worker panicked").recv();
-                        let Ok((g, steps)) = job else { break };
-                        done.push((g, block_lanes(DEPTH, &steps)));
-                    }
-                    done
-                })
-            })
-            .collect();
-        let mut sink = Sink {
-            jobs: (workers > 0).then_some(&jobs),
-            pending: Vec::with_capacity(BLOCK),
-            inline: Vec::new(),
-            blocks: 0,
-            steps: 0,
-        };
-        let result = run(&mut sink);
-        sink.jobs = None;
-        if !sink.pending.is_empty() {
-            sink.dispatch();
-        }
-        let Sink { inline, steps, .. } = sink;
-        drop(jobs);
-        let mut lanes = inline;
-        for handle in handles {
-            lanes.extend(handle.join().expect("a witness worker panicked"));
-        }
-        lanes.sort_unstable_by_key(|&(g, _)| g);
-        let lanes = lanes.into_iter().map(|(_, lanes)| lanes).collect();
-        (result, lanes, steps)
-    });
+    let mut sink = Sink {
+        pending: Vec::with_capacity(BLOCK),
+        queued: Vec::new(),
+        inline: Vec::new(),
+        blocks: 0,
+        steps: 0,
+    };
+    let result = run(&mut sink);
+    if !sink.pending.is_empty() {
+        sink.flush_pending();
+    }
+    sink.flush_queued();
+    let Sink { mut inline, steps, .. } = sink;
+    inline.sort_unstable_by_key(|&(g, _)| g);
+    let lanes = inline.into_iter().map(|(_, lanes)| lanes).collect();
     (result, Blocks { lanes, steps })
 }
 

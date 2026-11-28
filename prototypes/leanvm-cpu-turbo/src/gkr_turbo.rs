@@ -43,20 +43,19 @@ fn mixed_points() -> [usize; MIXED] {
 use keccak_gkr::{Opening, Openings, OutputClaim, Shape, WordOpening};
 use primitives::bit_fold::{BLOCK as BF_ROWS, BitFold};
 use primitives::field::gf2_64::mul_wide;
-use primitives::field::{F64, F128, F128Unreduced, F128x8, powers};
+use primitives::field::{F64, F128, F128Unreduced, powers};
 use primitives::hash::STATE_LANES;
 use primitives::multilinear::{eq_table, interp, mle_eval, poly_eval};
 use primitives::stream::Stream;
 use primitives::transcript::ProverState;
 use verifier::keccak::{BITS, EMBED_BITS, LANE_BITS, LOCAL_BITS, PACK, PRODUCT_BITS, along, linear_transpose};
 
-use crate::gkr_products::{ProductSumsTurbo, coefficients as product_coefficients};
+use crate::gkr_products::{ProductAcc, ProductSumsTurbo, coefficients as product_coefficients};
 use crate::gkr_skip::SkipBlockTurbo;
 use crate::gkr_tables::{ROW, RoundF128, RowMapsF128, fold_row_f128};
 use crate::huge::uninit_huge_vec;
 use crate::witness_turbo::{TurboWitness, transpose64_avx512, with_advance_scratch};
 
-const PAYLOAD_BITS: usize = 48 * PACKS;
 const BLOCK_WORDS: usize = 8;
 
 /// Detailed GKR timing breakdown across all 12 layers + openings.
@@ -351,7 +350,8 @@ fn with_quad_rows<R>(len: usize, f: impl FnOnce(&mut [u64]) -> R) -> R {
     })
 }
 
-/// Pass 0 (`Tables`): Standard-basis `RowMapsF128` + Cyclic-5 `alpha` scaling + zero-spill `quad_sums` + NT `Stream::copy`.
+/// Pass 0 (`Tables`): Standard-basis `RowMapsF128` + Cyclic-5 `alpha` scaling + zero-spill `quad_sums` + L3-aware NT stores.
+#[allow(clippy::too_many_arguments)]
 fn pass_tables_tiled(
     witness: &TurboWitness,
     rounds: &[usize],
@@ -495,7 +495,7 @@ fn pass_fold_f128(
                 sums.add_weighted(terms, eq[groups * segment + t]);
                 let out = unsafe { ptr.slice((to.live * segment + r_start) * ROW, n * ROW) };
                 // Keep outputs that fit inside one 32 MiB CCD L3 (Passes 2..6: <= 13.1 MiB) temporal;
-                // stream larger passes (>= 16 MiB, Pass 1 = 52.4 MiB) to avoid RFO cache-line fetches.
+                // stream larger passes (>= 16 MiB, Pass 1 = 52.4 MiB) to avoid cross-CCD RFO fetches.
                 if to.len() * ROW * std::mem::size_of::<u64>() > (16 << 20) {
                     Stream::new().copy(out, &rows[..n * ROW]);
                 } else {
@@ -549,33 +549,20 @@ fn prove_layer(
         })
         .collect();
     let prod_kernel = ProductSumsTurbo::new(&claim.weights);
-    let prod_sums = parallel::map_reduce_with_state(
+    let prod_sums_f128 = parallel::map_reduce_with_state(
         n_tasks,
         || prod_kernel.scratch(),
-        || vec![F128x8::splat(F128::ZERO); PAYLOAD_BITS / 8],
+        ProductAcc::zero,
         |pscratch, sums, task| {
             let (seg, g) = (task / held, task % held);
             with_advance_scratch(|adv| {
                 let blk = witness.layer_into(rounds[seg], g, adv);
-                prod_kernel.block_sums(pscratch, blk);
+                prod_kernel.block_sums_acc(pscratch, blk, task_weights[task], sums);
             });
-            let wv = F128x8::splat(task_weights[task]);
-            for (sum, chunk) in sums.iter_mut().zip(pscratch.out.as_chunks::<8>().0) {
-                let v = F128x8::from_array(&chunk.map(F128::from_limbs));
-                *sum = *sum + wv * v;
-            }
         },
-        |mut a, b| {
-            for (x, y) in a.iter_mut().zip(b) {
-                *x = *x + y;
-            }
-            a
-        },
-    );
-    let mut prod_sums_f128 = Vec::with_capacity(PAYLOAD_BITS);
-    for chunk in prod_sums {
-        prod_sums_f128.extend_from_slice(&chunk.to_array());
-    }
+        ProductAcc::merge,
+    )
+    .finalize();
     let per_pack = product_coefficients(&prod_sums_f128);
     let pack_weights = eq_table(&claim.point[..SKIP + 1]);
     let product: [F128; PRODUCT_BITS] =

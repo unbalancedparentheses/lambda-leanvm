@@ -424,7 +424,8 @@ pub unsafe fn transpose64_avx512(a: &mut [u64; 64]) {
 }
 
 /// Fused `chi + iota` on `u` -> `state`, computing Theta column parities `c` in the SAME pass!
-/// Eliminates an entire `102.4 KiB` L2 read pass over `state` on every Keccak round!
+/// Eliminates an entire `102.4 KiB` L2 read pass over `state` on every Keccak round, with raw
+/// pointer indexing and hoisted `x == 0` Iota (ZERO bounds checks or inner-loop branches!).
 #[inline(always)]
 unsafe fn chi_iota_and_theta_c_avx512(
     u: &[__m512i],
@@ -433,6 +434,9 @@ unsafe fn chi_iota_and_theta_c_avx512(
     round: usize,
 ) {
     unsafe {
+        let up = u.as_ptr();
+        let sp = state.as_mut_ptr();
+        let cp = c.as_mut_ptr();
         let all_ones = _mm512_set1_epi64(-1i64);
         let rc = RC[round - 1];
         for x in 0..5 {
@@ -452,37 +456,60 @@ unsafe fn chi_iota_and_theta_c_avx512(
             let a4_1 = along(b4, 1);
             let a4_2 = along(b4, 2);
             let cb = 64 * x;
-            for z in 0..64 {
-                let mut s0 = _mm512_ternarylogic_epi64::<0xd2>(u[b0 + z], u[a0_1 + z], u[a0_2 + z]);
-                if x == 0 && ((rc >> z) & 1 == 1) {
-                    s0 = _mm512_xor_si512(s0, all_ones);
+            if x == 0 {
+                for z in 0..64 {
+                    let mut s0 = _mm512_ternarylogic_epi64::<0xd2>(*up.add(b0 + z), *up.add(a0_1 + z), *up.add(a0_2 + z));
+                    if (rc >> z) & 1 == 1 {
+                        s0 = _mm512_xor_si512(s0, all_ones);
+                    }
+                    let s1 = _mm512_ternarylogic_epi64::<0xd2>(*up.add(b1 + z), *up.add(a1_1 + z), *up.add(a1_2 + z));
+                    let s2 = _mm512_ternarylogic_epi64::<0xd2>(*up.add(b2 + z), *up.add(a2_1 + z), *up.add(a2_2 + z));
+                    let s3 = _mm512_ternarylogic_epi64::<0xd2>(*up.add(b3 + z), *up.add(a3_1 + z), *up.add(a3_2 + z));
+                    let s4 = _mm512_ternarylogic_epi64::<0xd2>(*up.add(b4 + z), *up.add(a4_1 + z), *up.add(a4_2 + z));
+                    *sp.add(b0 + z) = s0;
+                    *sp.add(b1 + z) = s1;
+                    *sp.add(b2 + z) = s2;
+                    *sp.add(b3 + z) = s3;
+                    *sp.add(b4 + z) = s4;
+                    let t = _mm512_ternarylogic_epi64::<0x96>(s0, s1, s2);
+                    *cp.add(cb + z) = _mm512_ternarylogic_epi64::<0x96>(t, s3, s4);
                 }
-                let s1 = _mm512_ternarylogic_epi64::<0xd2>(u[b1 + z], u[a1_1 + z], u[a1_2 + z]);
-                let s2 = _mm512_ternarylogic_epi64::<0xd2>(u[b2 + z], u[a2_1 + z], u[a2_2 + z]);
-                let s3 = _mm512_ternarylogic_epi64::<0xd2>(u[b3 + z], u[a3_1 + z], u[a3_2 + z]);
-                let s4 = _mm512_ternarylogic_epi64::<0xd2>(u[b4 + z], u[a4_1 + z], u[a4_2 + z]);
-                state[b0 + z] = s0;
-                state[b1 + z] = s1;
-                state[b2 + z] = s2;
-                state[b3 + z] = s3;
-                state[b4 + z] = s4;
-                let t = _mm512_ternarylogic_epi64::<0x96>(s0, s1, s2);
-                c[cb + z] = _mm512_ternarylogic_epi64::<0x96>(t, s3, s4);
+            } else {
+                for z in 0..64 {
+                    let s0 = _mm512_ternarylogic_epi64::<0xd2>(*up.add(b0 + z), *up.add(a0_1 + z), *up.add(a0_2 + z));
+                    let s1 = _mm512_ternarylogic_epi64::<0xd2>(*up.add(b1 + z), *up.add(a1_1 + z), *up.add(a1_2 + z));
+                    let s2 = _mm512_ternarylogic_epi64::<0xd2>(*up.add(b2 + z), *up.add(a2_1 + z), *up.add(a2_2 + z));
+                    let s3 = _mm512_ternarylogic_epi64::<0xd2>(*up.add(b3 + z), *up.add(a3_1 + z), *up.add(a3_2 + z));
+                    let s4 = _mm512_ternarylogic_epi64::<0xd2>(*up.add(b4 + z), *up.add(a4_1 + z), *up.add(a4_2 + z));
+                    *sp.add(b0 + z) = s0;
+                    *sp.add(b1 + z) = s1;
+                    *sp.add(b2 + z) = s2;
+                    *sp.add(b3 + z) = s3;
+                    *sp.add(b4 + z) = s4;
+                    let t = _mm512_ternarylogic_epi64::<0x96>(s0, s1, s2);
+                    *cp.add(cb + z) = _mm512_ternarylogic_epi64::<0x96>(t, s3, s4);
+                }
             }
         }
     }
 }
 
-/// Apply `theta (from precomputed c) + rho + pi` on `state` -> `u`.
+/// Apply `theta (from precomputed c) + rho + pi` on `state` -> `u` with split contiguous
+/// rotation runs and raw pointer indexing (ZERO bounds checks!).
 #[inline(always)]
 unsafe fn linear_from_c_avx512(state: &[__m512i], u: &mut [__m512i], c: &[__m512i], d: &mut [__m512i]) {
     unsafe {
+        let sp = state.as_ptr();
+        let up = u.as_mut_ptr();
+        let cp = c.as_ptr();
+        let dp = d.as_mut_ptr();
         for x in 0..5 {
             let cm = 64 * ((x + 4) % 5);
-            let cp = 64 * ((x + 1) % 5);
+            let cp_b = 64 * ((x + 1) % 5);
             let db = 64 * x;
-            for z in 0..64 {
-                d[db + z] = _mm512_xor_si512(c[cm + z], c[cp + ((z + 63) & 63)]);
+            *dp.add(db) = _mm512_xor_si512(*cp.add(cm), *cp.add(cp_b + 63));
+            for z in 1..64 {
+                *dp.add(db + z) = _mm512_xor_si512(*cp.add(cm + z), *cp.add(cp_b + z - 1));
             }
         }
         for lane in 0..STATE_LANES {
@@ -490,8 +517,12 @@ unsafe fn linear_from_c_avx512(state: &[__m512i], u: &mut [__m512i], c: &[__m512
             let dst_base = 64 * PI[lane];
             let src_base = 64 * lane;
             let d_base = 64 * (lane % 5);
-            for z in 0..64 {
-                u[dst_base + ((z + rot) & 63)] = _mm512_xor_si512(state[src_base + z], d[d_base + z]);
+            let split = 64 - rot;
+            for z in 0..split {
+                *up.add(dst_base + z + rot) = _mm512_xor_si512(*sp.add(src_base + z), *dp.add(d_base + z));
+            }
+            for z in split..64 {
+                *up.add(dst_base + z - split) = _mm512_xor_si512(*sp.add(src_base + z), *dp.add(d_base + z));
             }
         }
     }
@@ -530,6 +561,18 @@ unsafe fn advance_u_avx512(src_u: &[u64], from_round: usize, to_round: usize, sc
             linear_from_c_avx512(&scratch.state, &mut scratch.u_buf, &scratch.c, &mut scratch.d);
         }
     }
+}
+
+/// Fast fused AVX-512 `block_lanes` for `lean_vm_turbo` (ZERO per-block heap allocs, `vpternlogq` Chi+Theta!).
+pub fn block_lanes_avx512(depth: usize, inputs: &[[u64; STATE_LANES]]) -> Vec<u64> {
+    let slots = STATE_LANES * (ROUNDS / depth);
+    let mut out = vec![0u64; slots * BLOCK];
+    with_advance_scratch(|scratch| unsafe {
+        run_block_avx512(depth, 1, inputs, None, scratch, |s, w, words| {
+            out[s * BLOCK + 64 * w..][..64].copy_from_slice(words);
+        });
+    });
+    out
 }
 
 unsafe fn run_block_avx512(

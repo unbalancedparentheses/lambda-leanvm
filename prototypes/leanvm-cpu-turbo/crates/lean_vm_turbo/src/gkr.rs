@@ -24,7 +24,7 @@ use primitives::multilinear::{eq_table, interp};
 use primitives::stream::Stream;
 use verifier::N_BUS_TREES;
 
-/// Non-temporal store cutoff: keep outputs <= 32 MiB hot in Zen 5's 64 MiB L3.
+/// Non-temporal store cutoff: keep outputs <= 32 MiB hot in one CCD's 32 MiB L3 (avoiding RFO > 32 MiB!).
 const STREAM_CUTOFF_BYTES: usize = 32 << 20;
 
 fn window_rows(total: usize) -> usize {
@@ -737,7 +737,7 @@ fn fold_and_message(
 mod vertical {
     use core::arch::x86_64::*;
     use std::mem::MaybeUninit;
-    use std::ops::{Add, BitXor, BitXorAssign, Mul};
+    use std::ops::{Add, Mul};
     use std::ops::Range;
     use std::sync::OnceLock;
 
@@ -903,39 +903,94 @@ mod vertical {
     // SAFETY: two `__m512i`, plain data with no padding.
     unsafe impl primitives::Plain for V128 {}
 
+    #[inline(always)]
+    fn sum_lanes_u128(v: __m512i) -> u128 {
+        unsafe {
+            let lo = _mm512_castsi512_si256(v);
+            let hi = _mm512_extracti64x4_epi64::<1>(v);
+            let x = _mm256_xor_si256(lo, hi);
+            let a = _mm256_castsi256_si128(x);
+            let b = _mm256_extracti128_si256::<1>(x);
+            std::mem::transmute::<__m128i, u128>(_mm_xor_si128(a, b))
+        }
+    }
+
+    /// 3-ZMM unreduced Karatsuba accumulator `[p0, p1, pm]`: defers ALL `times_x_wide`, `d0` folding,
+    /// and `gf2_64::reduce` until `Message::flush()` (once per 512 groups instead of 5× per group!).
     #[derive(Clone, Copy)]
-    pub(super) struct VSum(pub [__m512i; 2]);
+    pub(super) struct VSum(pub [__m512i; 3]);
 
     impl VSum {
         const ZERO: Self = Self(unsafe { std::mem::zeroed() });
 
+        #[inline(always)]
+        fn mul_acc(&mut self, a: V128, b: V128) {
+            let [a0, a1] = a.0;
+            let [b0, b1] = b.0;
+            let a01 = xor(a0, a1);
+            let b01 = xor(b0, b1);
+            unsafe {
+                self.0[0] = _mm512_ternarylogic_epi64::<0x96>(
+                    self.0[0],
+                    _mm512_clmulepi64_epi128::<0x00>(a0, b0),
+                    _mm512_clmulepi64_epi128::<0x11>(a0, b0),
+                );
+                self.0[1] = _mm512_ternarylogic_epi64::<0x96>(
+                    self.0[1],
+                    _mm512_clmulepi64_epi128::<0x00>(a1, b1),
+                    _mm512_clmulepi64_epi128::<0x11>(a1, b1),
+                );
+                self.0[2] = _mm512_ternarylogic_epi64::<0x96>(
+                    self.0[2],
+                    _mm512_clmulepi64_epi128::<0x00>(a01, b01),
+                    _mm512_clmulepi64_epi128::<0x11>(a01, b01),
+                );
+            }
+        }
+
         #[inline]
         fn reduce(self) -> F128 {
-            let [c0, c1] = self.0.map(|s| {
-                let words: [u64; 8] = unsafe { std::mem::transmute(s) };
-                let (lo, hi) = (
-                    words[0] ^ words[2] ^ words[4] ^ words[6],
-                    words[1] ^ words[3] ^ words[5] ^ words[7],
+            let s0 = sum_lanes_u128(self.0[0]);
+            let s1 = sum_lanes_u128(self.0[1]);
+            let sm = sum_lanes_u128(self.0[2]);
+            let d0 = s0 ^ s1;
+            let d1 = sm ^ d0 ^ (s1 << 1);
+            F128::new(
+                primitives::field::gf2_64::reduce(d0),
+                primitives::field::gf2_64::reduce(d1),
+            )
+        }
+    }
+
+    /// 2-ZMM unreduced base-field product accumulator `[c0, c1]` for `add_message_base`.
+    #[derive(Clone, Copy)]
+    pub(super) struct VSumBase(pub [__m512i; 2]);
+
+    impl VSumBase {
+        const ZERO: Self = Self(unsafe { std::mem::zeroed() });
+
+        #[inline(always)]
+        fn mul_acc(&mut self, a: V128, k: V64) {
+            unsafe {
+                self.0[0] = _mm512_ternarylogic_epi64::<0x96>(
+                    self.0[0],
+                    _mm512_clmulepi64_epi128::<0x00>(a.0[0], k.0),
+                    _mm512_clmulepi64_epi128::<0x11>(a.0[0], k.0),
                 );
-                primitives::field::gf2_64::reduce(u128::from(hi) << 64 | u128::from(lo))
-            });
-            F128::new(c0, c1)
+                self.0[1] = _mm512_ternarylogic_epi64::<0x96>(
+                    self.0[1],
+                    _mm512_clmulepi64_epi128::<0x00>(a.0[1], k.0),
+                    _mm512_clmulepi64_epi128::<0x11>(a.0[1], k.0),
+                );
+            }
         }
-    }
 
-    impl BitXor for VSum {
-        type Output = Self;
-        #[inline(always)]
-        fn bitxor(self, rhs: Self) -> Self {
-            Self([xor(self.0[0], rhs.0[0]), xor(self.0[1], rhs.0[1])])
-        }
-    }
-
-    impl BitXorAssign for VSum {
-        #[inline(always)]
-        fn bitxor_assign(&mut self, rhs: Self) {
-            self.0[0] = xor(self.0[0], rhs.0[0]);
-            self.0[1] = xor(self.0[1], rhs.0[1]);
+        #[inline]
+        fn reduce(self) -> F128 {
+            F128::new(
+                primitives::field::gf2_64::reduce(sum_lanes_u128(self.0[0])),
+                primitives::field::gf2_64::reduce(sum_lanes_u128(self.0[1])),
+            )
         }
     }
 
@@ -1026,18 +1081,23 @@ mod vertical {
         }
 
         #[inline(always)]
-        fn mul_sum_base(self, k: V64) -> VSum {
+        fn mul_with_sum(self, b: Self, b01: __m512i) -> Self {
+            let [a0, a1] = self.0;
+            let [b0, b1] = b.0;
+            let a01 = xor(a0, a1);
             unsafe {
-                VSum([
-                    xor(
-                        _mm512_clmulepi64_epi128::<0x00>(self.0[0], k.0),
-                        _mm512_clmulepi64_epi128::<0x11>(self.0[0], k.0),
-                    ),
-                    xor(
-                        _mm512_clmulepi64_epi128::<0x00>(self.0[1], k.0),
-                        _mm512_clmulepi64_epi128::<0x11>(self.0[1], k.0),
-                    ),
-                ])
+                let p00_e = _mm512_clmulepi64_epi128::<0x00>(a0, b0);
+                let p11_e = _mm512_clmulepi64_epi128::<0x00>(a1, b1);
+                let p22_e = _mm512_clmulepi64_epi128::<0x00>(a01, b01);
+                let d0_e = xor(p00_e, p11_e);
+                let d1_e = _mm512_ternarylogic_epi64::<0x96>(p22_e, d0_e, times_x_wide(p11_e));
+
+                let p00_o = _mm512_clmulepi64_epi128::<0x11>(a0, b0);
+                let p11_o = _mm512_clmulepi64_epi128::<0x11>(a1, b1);
+                let p22_o = _mm512_clmulepi64_epi128::<0x11>(a01, b01);
+                let d0_o = xor(p00_o, p11_o);
+                let d1_o = _mm512_ternarylogic_epi64::<0x96>(p22_o, d0_o, times_x_wide(p11_o));
+                Self([reduce_halves512(d0_e, d0_o), reduce_halves512(d1_e, d1_o)])
             }
         }
 
@@ -1051,21 +1111,15 @@ mod vertical {
                 let p11_e = _mm512_clmulepi64_epi128::<0x00>(a1, b1);
                 let p22_e = _mm512_clmulepi64_epi128::<0x00>(a01, b01);
                 let d0_e = xor(p00_e, p11_e);
-                let even = [d0_e, xor(xor(p22_e, d0_e), times_x_wide(p11_e))];
+                let even = [d0_e, _mm512_ternarylogic_epi64::<0x96>(p22_e, d0_e, times_x_wide(p11_e))];
 
                 let p00_o = _mm512_clmulepi64_epi128::<0x11>(a0, b0);
                 let p11_o = _mm512_clmulepi64_epi128::<0x11>(a1, b1);
                 let p22_o = _mm512_clmulepi64_epi128::<0x11>(a01, b01);
                 let d0_o = xor(p00_o, p11_o);
-                let odd = [d0_o, xor(xor(p22_o, d0_o), times_x_wide(p11_o))];
+                let odd = [d0_o, _mm512_ternarylogic_epi64::<0x96>(p22_o, d0_o, times_x_wide(p11_o))];
                 (even, odd)
             }
-        }
-
-        #[inline(always)]
-        fn mul_sum(self, b: Self) -> VSum {
-            let (even, odd) = self.products(b);
-            VSum([xor(even[0], odd[0]), xor(even[1], odd[1])])
         }
     }
 
@@ -1124,11 +1178,12 @@ mod vertical {
         }
     }
 
-    /// 5-Point Toom-3 at `{0, 1, ∞, x, x+1}` for extension-field `Group` (`5` `mul_sum`s instead of `6`!).
+    /// 5-Point Toom-3 at `{0, 1, ∞, x, x+1}` for extension-field `Group` with 3-ZMM unreduced `VSum`!
     #[inline(always)]
     fn add_message(g: Group, eq: V128, acc: &mut [VSum; 5]) {
-        let a0 = eq * g[0];
-        let d0 = eq * (g[0] + g[4]);
+        let eq01 = xor(eq.0[0], eq.0[1]);
+        let a0 = g[0].mul_with_sum(eq, eq01);
+        let d0 = (g[0] + g[4]).mul_with_sum(eq, eq01);
         let l0 = a0 * g[1];
         let l1_pt = (a0 + d0) * g[5];
         let l2 = d0 * (g[1] + g[5]);
@@ -1144,16 +1199,16 @@ mod vertical {
         let lx1 = lx + l0 + l1_pt;
         let rx1 = rx + r0 + r1_pt;
 
-        acc[0] ^= l0.mul_sum(r0);
-        acc[1] ^= l1_pt.mul_sum(r1_pt);
-        acc[2] ^= l2.mul_sum(r2);
-        acc[3] ^= lx.mul_sum(rx);
-        acc[4] ^= lx1.mul_sum(rx1);
+        acc[0].mul_acc(l0, r0);
+        acc[1].mul_acc(l1_pt, r1_pt);
+        acc[2].mul_acc(l2, r2);
+        acc[3].mul_acc(lx, rx);
+        acc[4].mul_acc(lx1, rx1);
     }
 
     /// 5-Point Toom-3 for PURE BASE-FIELD `F64` count-tree Round 0 (`46` vs `84` `VPCLMULQDQ`!).
     #[inline(always)]
-    fn add_message_base(g: [V64; 8], eq: V128, acc: &mut [VSum; 5]) {
+    fn add_message_base(g: [V64; 8], eq: V128, acc: &mut [VSumBase; 5]) {
         let a0 = eq.mul_base(g[0]);
         let d0 = eq.mul_base(g[0] + g[4]);
         let l0 = a0.mul_base(g[1]);
@@ -1171,17 +1226,26 @@ mod vertical {
         let lx1 = lx + l0 + l1_pt;
         let rx1 = rx + r0 + r1_pt;
 
-        acc[0] ^= l0.mul_sum_base(r0);
-        acc[1] ^= l1_pt.mul_sum_base(r1_pt);
-        acc[2] ^= l2.mul_sum_base(r2);
-        acc[3] ^= lx.mul_sum_base(rx);
-        acc[4] ^= lx1.mul_sum_base(rx1);
+        acc[0].mul_acc(l0, r0);
+        acc[1].mul_acc(l1_pt, r1_pt);
+        acc[2].mul_acc(l2, r2);
+        acc[3].mul_acc(lx, rx);
+        acc[4].mul_acc(lx1, rx1);
     }
 
     #[inline(always)]
     fn inv_x2_plus_x() -> F64 {
         static INV: OnceLock<F64> = OnceLock::new();
         *INV.get_or_init(|| F64(6).inv())
+    }
+
+    #[inline(always)]
+    fn interpolate_toom5([q0, q1, c4, qx, qx1]: [F128; 5], eq_hi: F128) -> [F128; 4] {
+        let inv = inv_x2_plus_x();
+        let diff = q0 + q1;
+        let c3 = (qx + qx1 + diff).mul_base(inv);
+        let c2 = (qx + q0 + diff.mul_base(F64(2)) + c3.mul_base(F64(10)) + c4.mul_base(F64(18))).mul_base(inv);
+        primitives::field::mul4([eq_hi; 4], [diff, c2, c3, c4])
     }
 
     struct Message<'a> {
@@ -1217,6 +1281,44 @@ mod vertical {
             add_message(*group, eq, &mut self.sums);
         }
 
+        fn flush(&mut self) {
+            let pts = std::mem::replace(&mut self.sums, [VSum::ZERO; 5]).map(VSum::reduce);
+            self.total = add4(self.total, interpolate_toom5(pts, self.eq.hi[self.block]));
+        }
+
+        fn finish(mut self) -> [F128; 4] {
+            self.flush();
+            self.total
+        }
+    }
+
+    struct MessageBase<'a> {
+        eq: &'a SplitEq,
+        block: usize,
+        sums: [VSumBase; 5],
+        total: [F128; 4],
+    }
+
+    impl<'a> MessageBase<'a> {
+        fn new(eq: &'a SplitEq, first: usize) -> Self {
+            Self {
+                eq,
+                block: first >> (eq.lo_bits - 3),
+                sums: [VSumBase::ZERO; 5],
+                total: [F128::ZERO; 4],
+            }
+        }
+
+        #[inline(always)]
+        fn eq_at(&mut self, g: usize) -> V128 {
+            let shift = self.eq.lo_bits - 3;
+            if g >> shift != self.block {
+                self.flush();
+                self.block = g >> shift;
+            }
+            self.eq.lo8[g & ((1 << shift) - 1)]
+        }
+
         #[inline(always)]
         fn add_base(&mut self, g: usize, group: &[V64; 8]) {
             let eq = self.eq_at(g);
@@ -1224,13 +1326,8 @@ mod vertical {
         }
 
         fn flush(&mut self) {
-            let [q0, q1, c4, qx, qx1] = std::mem::replace(&mut self.sums, [VSum::ZERO; 5]).map(VSum::reduce);
-            let inv = inv_x2_plus_x();
-            let diff = q0 + q1;
-            let c3 = (qx + qx1 + diff).mul_base(inv);
-            let c2 = (qx + q0 + diff.mul_base(F64(2)) + c3.mul_base(F64(10)) + c4.mul_base(F64(18))).mul_base(inv);
-            let scaled = primitives::field::mul4([self.eq.hi[self.block]; 4], [diff, c2, c3, c4]);
-            self.total = add4(self.total, scaled);
+            let pts = std::mem::replace(&mut self.sums, [VSumBase::ZERO; 5]).map(VSumBase::reduce);
+            self.total = add4(self.total, interpolate_toom5(pts, self.eq.hi[self.block]));
         }
 
         fn finish(mut self) -> [F128; 4] {
@@ -1240,8 +1337,8 @@ mod vertical {
     }
 
     #[inline(always)]
-    fn fold_pairs(a: &Group, b: &Group, r: V128) -> Group {
-        let fold = |g: &Group, c: usize| g[c] + r * (g[c] + g[4 + c]);
+    fn fold_pairs(a: &Group, b: &Group, r: V128, r01: __m512i) -> Group {
+        let fold = |g: &Group, c: usize| g[c] + (g[c] + g[4 + c]).mul_with_sum(r, r01);
         let mut out = [V128::splat(F128::ZERO); 8];
         for c in 0..4 {
             (out[c], out[4 + c]) = V128::even_odd(fold(a, c), fold(b, c));
@@ -1278,70 +1375,56 @@ mod vertical {
                 Data::Groups(groups) => groups.len(),
             }
         }
+    }
 
-        #[inline(always)]
-        fn get(&self, g: usize) -> Group {
-            let ones = [V128::splat(F128::ONE); 8];
-            if covered(self.ones, 16 * g..16 * g + 16) {
-                return ones;
-            }
-            match self.data {
-                Data::Rows(values) => load(values, g),
-                Data::BaseRows(values) => load_base(values, g).map(V64::to_v128),
-                Data::Groups(groups) => groups
-                    .get(g)
-                    .copied()
-                    .map(|group| unsafe { group.assume_init() })
-                    .unwrap_or(ones),
-            }
+    /// O(1) amortized monotonic cursor check for `rows = (16*g..16*g+16)` against sorted `ones`.
+    #[inline(always)]
+    fn advance_covered(ones: &[Range<usize>], cursor: &mut usize, start: usize, end: usize) -> bool {
+        while *cursor < ones.len() && ones[*cursor].end <= start {
+            *cursor += 1;
         }
-
-        #[inline(always)]
-        fn get_base(&self, g: usize) -> [V64; 8] {
-            let ones = [V64::splat(F64::ONE); 8];
-            if covered(self.ones, 16 * g..16 * g + 16) {
-                return ones;
-            }
-            match self.data {
-                Data::BaseRows(values) => load_base(values, g),
-                _ => unreachable!(),
-            }
-        }
+        *cursor < ones.len() && ones[*cursor].start <= start && ones[*cursor].end >= end
     }
 
     /// Single-dispatch batched Round-0 message across ALL 3 bus trees!
     pub(super) fn message_all(inputs: [Input; N_BUS_TREES], eq: &SplitEq) -> [[F128; 4]; N_BUS_TREES] {
         let lens = inputs.each_ref().map(Input::len);
+        let total_groups: usize = lens.iter().sum();
+        let task_sz = if total_groups >= 8192 { 128 } else { TASK };
         let tasks: Vec<(usize, usize)> = (0..N_BUS_TREES)
-            .flat_map(|t| (0..lens[t]).step_by(TASK).map(move |g| (t, g)))
+            .flat_map(|t| (0..lens[t]).step_by(task_sz).map(move |g| (t, g)))
             .collect();
         let task = |i: usize| {
             let (t, first) = tasks[i];
-            let end = (first + TASK).min(lens[t]);
-            let mut message = Message::new(eq, first);
-            match inputs[t].data {
+            let end = (first + task_sz).min(lens[t]);
+            let ones = inputs[t].ones;
+            let mut cursor = ones.partition_point(|r| r.end <= 16 * first);
+            let mut messages = [[F128::ZERO; 4]; N_BUS_TREES];
+            messages[t] = match inputs[t].data {
                 Data::BaseRows(values) => {
+                    let mut message = MessageBase::new(eq, first);
                     for g in first..end {
-                        if !covered(inputs[t].ones, 16 * g..16 * g + 16) {
+                        if !advance_covered(ones, &mut cursor, 16 * g, 16 * g + 16) {
                             message.add_base(g, &load_base(values, g));
                         }
                     }
+                    message.finish()
                 }
                 Data::Rows(values) => {
+                    let mut message = Message::new(eq, first);
                     for g in first..end {
-                        if !covered(inputs[t].ones, 16 * g..16 * g + 16) {
+                        if !advance_covered(ones, &mut cursor, 16 * g, 16 * g + 16) {
                             message.add(g, &load(values, g));
                         }
                     }
+                    message.finish()
                 }
                 Data::Groups(_) => unreachable!("message_all is only called on round 0"),
-            }
-            let mut messages = [[F128::ZERO; 4]; N_BUS_TREES];
-            messages[t] = message.finish();
+            };
             messages
         };
         let add = |a: [[F128; 4]; N_BUS_TREES], b: [[F128; 4]; N_BUS_TREES]| std::array::from_fn(|t| add4(a[t], b[t]));
-        if lens.iter().sum::<usize>() > 4 * TASK {
+        if total_groups > 4 * TASK {
             parallel::map_reduce(tasks.len(), || [[F128::ZERO; 4]; N_BUS_TREES], task, add)
         } else {
             (0..tasks.len()).map(task).fold([[F128::ZERO; 4]; N_BUS_TREES], add)
@@ -1356,8 +1439,10 @@ mod vertical {
     ) -> [[F128; 4]; N_BUS_TREES] {
         const PARALLEL: usize = 8 * TASK;
         let n_out = inputs.each_ref().map(|input| input.len().div_ceil(2));
-        let total_out_bytes = n_out.iter().sum::<usize>() * std::mem::size_of::<Group>();
+        let total_out: usize = n_out.iter().sum();
+        let total_out_bytes = total_out * std::mem::size_of::<Group>();
         let use_stream = total_out_bytes > STREAM_CUTOFF_BYTES;
+        let task_sz = if total_out >= 8192 { 128 } else { TASK };
         let mut outs = outs;
         let dst: [parallel::SendPtr<MaybeUninit<Group>>; N_BUS_TREES] = std::array::from_fn(|t| {
             let out = &mut *outs[t];
@@ -1370,46 +1455,105 @@ mod vertical {
             parallel::SendPtr(out.as_mut_ptr())
         });
         let tasks: Vec<(usize, usize)> = (0..N_BUS_TREES)
-            .flat_map(|t| (0..n_out[t]).step_by(TASK).map(move |g| (t, g)))
+            .flat_map(|t| (0..n_out[t]).step_by(task_sz).map(move |g| (t, g)))
             .collect();
         let r = V128::splat(challenge);
+        let r01 = xor(r.0[0], r.0[1]);
         let ones = inputs.each_ref().map(|input| coarsen(input.ones, 1));
-        let is_base = inputs.each_ref().map(|input| matches!(input.data, Data::BaseRows(_)));
         let task = |i: usize| {
             let (t, first) = tasks[i];
-            let stream = Stream::new();
+            let end = (first + task_sz).min(n_out[t]);
+            let stream = use_stream.then(Stream::new);
             let mut message = Message::new(eq, first);
-            if is_base[t] {
-                for g in first..(first + TASK).min(n_out[t]) {
-                    if covered(&ones[t], 16 * g..16 * g + 16) {
-                        continue;
-                    }
-                    let pairs = fold_pairs_base(&inputs[t].get_base(2 * g), &inputs[t].get_base(2 * g + 1), r);
-                    unsafe {
-                        let slot = dst[t].slice(g, 1);
-                        if use_stream {
-                            stream.copy(slot, std::slice::from_ref(&pairs));
-                        } else {
-                            slot[0].write(pairs);
+            let ones_out = &ones[t];
+            let ones_in = inputs[t].ones;
+            let mut cur_out = ones_out.partition_point(|r| r.end <= 16 * first);
+            let mut cur_in = ones_in.partition_point(|r| r.end <= 32 * first);
+            let ones_group = [V128::splat(F128::ONE); 8];
+            let ones_base = [V64::splat(F64::ONE); 8];
+            match inputs[t].data {
+                Data::BaseRows(values) => {
+                    for g in first..end {
+                        if advance_covered(ones_out, &mut cur_out, 16 * g, 16 * g + 16) {
+                            continue;
                         }
+                        let a = if advance_covered(ones_in, &mut cur_in, 32 * g, 32 * g + 16) {
+                            ones_base
+                        } else {
+                            load_base(values, 2 * g)
+                        };
+                        let b = if advance_covered(ones_in, &mut cur_in, 32 * g + 16, 32 * g + 32) {
+                            ones_base
+                        } else {
+                            load_base(values, 2 * g + 1)
+                        };
+                        let pairs = fold_pairs_base(&a, &b, r);
+                        unsafe {
+                            if let Some(ref st) = stream {
+                                st.copy_lines(dst[t].0.add(g).cast::<Group>(), &pairs);
+                            } else {
+                                dst[t].0.add(g).write(MaybeUninit::new(pairs));
+                            }
+                        }
+                        message.add(g, &pairs);
                     }
-                    message.add(g, &pairs);
                 }
-            } else {
-                for g in first..(first + TASK).min(n_out[t]) {
-                    if covered(&ones[t], 16 * g..16 * g + 16) {
-                        continue;
-                    }
-                    let pairs = fold_pairs(&inputs[t].get(2 * g), &inputs[t].get(2 * g + 1), r);
-                    unsafe {
-                        let slot = dst[t].slice(g, 1);
-                        if use_stream {
-                            stream.copy(slot, std::slice::from_ref(&pairs));
-                        } else {
-                            slot[0].write(pairs);
+                Data::Rows(values) => {
+                    for g in first..end {
+                        if advance_covered(ones_out, &mut cur_out, 16 * g, 16 * g + 16) {
+                            continue;
                         }
+                        let a = if advance_covered(ones_in, &mut cur_in, 32 * g, 32 * g + 16) {
+                            ones_group
+                        } else {
+                            load(values, 2 * g)
+                        };
+                        let b = if advance_covered(ones_in, &mut cur_in, 32 * g + 16, 32 * g + 32) {
+                            ones_group
+                        } else {
+                            load(values, 2 * g + 1)
+                        };
+                        let pairs = fold_pairs(&a, &b, r, r01);
+                        unsafe {
+                            if let Some(ref st) = stream {
+                                st.copy_lines(dst[t].0.add(g).cast::<Group>(), &pairs);
+                            } else {
+                                dst[t].0.add(g).write(MaybeUninit::new(pairs));
+                            }
+                        }
+                        message.add(g, &pairs);
                     }
-                    message.add(g, &pairs);
+                }
+                Data::Groups(groups) => {
+                    let glen = groups.len();
+                    for g in first..end {
+                        if advance_covered(ones_out, &mut cur_out, 16 * g, 16 * g + 16) {
+                            continue;
+                        }
+                        let a: &Group = if 2 * g >= glen
+                            || advance_covered(ones_in, &mut cur_in, 32 * g, 32 * g + 16)
+                        {
+                            &ones_group
+                        } else {
+                            unsafe { groups.get_unchecked(2 * g).assume_init_ref() }
+                        };
+                        let b: &Group = if 2 * g + 1 >= glen
+                            || advance_covered(ones_in, &mut cur_in, 32 * g + 16, 32 * g + 32)
+                        {
+                            &ones_group
+                        } else {
+                            unsafe { groups.get_unchecked(2 * g + 1).assume_init_ref() }
+                        };
+                        let pairs = fold_pairs(a, b, r, r01);
+                        unsafe {
+                            if let Some(ref st) = stream {
+                                st.copy_lines(dst[t].0.add(g).cast::<Group>(), &pairs);
+                            } else {
+                                dst[t].0.add(g).write(MaybeUninit::new(pairs));
+                            }
+                        }
+                        message.add(g, &pairs);
+                    }
                 }
             }
             let mut messages = [[F128::ZERO; 4]; N_BUS_TREES];
@@ -1417,7 +1561,7 @@ mod vertical {
             messages
         };
         let add = |a: [[F128; 4]; N_BUS_TREES], b: [[F128; 4]; N_BUS_TREES]| std::array::from_fn(|t| add4(a[t], b[t]));
-        if n_out.iter().sum::<usize>() > PARALLEL {
+        if total_out > PARALLEL {
             parallel::map_reduce(tasks.len(), || [[F128::ZERO; 4]; N_BUS_TREES], task, add)
         } else {
             (0..tasks.len()).map(task).fold([[F128::ZERO; 4]; N_BUS_TREES], add)

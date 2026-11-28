@@ -9,7 +9,7 @@
 
 use core::arch::x86_64::*;
 
-use primitives::bits::transpose_bytes16x16_per_lane256;
+use primitives::field::gf2_64x2::x86_64::{reduce_halves512, times_x512};
 use primitives::field::F128;
 use verifier::keccak::{BITS, EMBED_BITS, PRODUCT_BITS};
 
@@ -266,13 +266,62 @@ pub struct ProductSumsTurbo {
     matrices: Vec<[u64; WEIGHT_BYTES]>,
 }
 
-/// Tile size in active lane bytes for L1d-resident staging (20 * 24 * 64 B = 30.7 KiB < 48 KiB L1d!).
-const TILE_BYTES: usize = 20;
+/// Tile size in active lane bytes for L1d-resident staging (10 * 24 * 64 B + 24.5 KiB acc < 48 KiB L1d!).
+const TILE_BYTES: usize = 10;
+
+/// Unreduced 6-ZMM Karatsuba accumulator for all `PAYLOAD_BITS = 1536` (`192 × 8`) outputs.
+///
+/// Deferring `times_x512` and `reduce_halves512` to end-of-layer eliminates `4,096×` reductions
+/// AND eliminates the `24.5 KiB` `s.out` write/read round-trip on every single block!
+pub struct ProductAcc {
+    lanes: Vec<[__m512i; 6]>,
+}
+
+impl ProductAcc {
+    pub fn zero() -> Self {
+        let z = unsafe { _mm512_setzero_si512() };
+        Self {
+            lanes: vec![[z; 6]; PAYLOAD_BITS / 8],
+        }
+    }
+
+    pub fn merge(mut self, other: Self) -> Self {
+        unsafe {
+            for (a, b) in self.lanes.iter_mut().zip(other.lanes) {
+                for k in 0..6 {
+                    a[k] = _mm512_xor_si512(a[k], b[k]);
+                }
+            }
+        }
+        self
+    }
+
+    pub fn finalize(self) -> Vec<F128> {
+        let mut out = Vec::with_capacity(PAYLOAD_BITS);
+        unsafe {
+            for [p0_e, p0_o, p1_e, p1_o, pm_e, pm_o] in self.lanes {
+                let d0_e = _mm512_xor_si512(p0_e, p1_e);
+                let d0_o = _mm512_xor_si512(p0_o, p1_o);
+                let d1_e = _mm512_ternarylogic_epi64::<0x96>(pm_e, d0_e, times_x512(p1_e));
+                let d1_o = _mm512_ternarylogic_epi64::<0x96>(pm_o, d0_o, times_x512(p1_o));
+                let r0 = reduce_halves512(d0_e, d0_o);
+                let r1 = reduce_halves512(d1_e, d1_o);
+                let mut lo = [0u64; 8];
+                let mut hi = [0u64; 8];
+                _mm512_storeu_si512(lo.as_mut_ptr().cast(), r0);
+                _mm512_storeu_si512(hi.as_mut_ptr().cast(), r1);
+                for k in 0..8 {
+                    out.push(F128::new(lo[k], hi[k]));
+                }
+            }
+        }
+        out
+    }
+}
 
 pub struct ProductScratch {
     staged: Vec<__m512i>,
     acc: Box<[[__m512i; WEIGHT_BYTES]; STAGED_ZMM]>,
-    pub out: Box<[[u64; 2]; PAYLOAD_BITS]>,
 }
 
 impl ProductSumsTurbo {
@@ -305,17 +354,22 @@ impl ProductSumsTurbo {
         ProductScratch {
             staged: vec![zero; STAGED_ZMM * (TILE_BYTES + 5)],
             acc: Box::new([[zero; WEIGHT_BYTES]; STAGED_ZMM]),
-            out: Box::new([[0u64; 2]; PAYLOAD_BITS]),
         }
     }
 
-    pub fn block_sums(&self, s: &mut ProductScratch, block: &[u64]) {
-        // SAFETY: AVX-512F/BW and GFNI enabled via target-cpu=native on Zen 5.
-        unsafe { self.block_sums_avx512(s, block) };
+    pub fn block_sums_acc(&self, s: &mut ProductScratch, block: &[u64], weight: F128, out_acc: &mut ProductAcc) {
+        // SAFETY: AVX-512F/BW/GFNI/VPCLMULQDQ enabled via target-cpu=native on Zen 5.
+        unsafe { self.block_sums_avx512(s, block, weight, out_acc) };
     }
 
-    #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "gfni")]
-    unsafe fn block_sums_avx512(&self, s: &mut ProductScratch, block: &[u64]) {
+    #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "gfni", enable = "vpclmulqdq")]
+    unsafe fn block_sums_avx512(
+        &self,
+        s: &mut ProductScratch,
+        block: &[u64],
+        weight: F128,
+        out_acc: &mut ProductAcc,
+    ) {
         let zero = _mm512_setzero_si512();
         for pair_acc in s.acc.iter_mut() {
             *pair_acc = [zero; WEIGHT_BYTES];
@@ -398,23 +452,26 @@ impl ProductSumsTurbo {
             }
         }
 
-        // Transpose 16 output byte-planes per ZMM half to field elements.
+        // Fused 512-bit byte-plane transpose + unreduced Karatsuba weighted accumulation!
+        let [wl0, wl1] = weight.to_limbs();
+        let w0 = _mm512_set1_epi64(wl0 as i64);
+        let w1 = _mm512_set1_epi64(wl1 as i64);
+        let ws = _mm512_set1_epi64((wl0 ^ wl1) as i64);
         for (pair, pair_acc) in s.acc.iter().enumerate() {
-            let lo_planes: [__m256i; WEIGHT_BYTES] =
-                std::array::from_fn(|b| _mm512_castsi512_si256(pair_acc[b]));
-            let hi_planes: [__m256i; WEIGHT_BYTES] =
-                std::array::from_fn(|b| _mm512_extracti64x4_epi64::<1>(pair_acc[b]));
-            for (h, mut sums) in [lo_planes, hi_planes].into_iter().enumerate() {
-                let r = 2 * pair + h;
-                transpose_bytes16x16_per_lane256(&mut sums);
-                for (k, &sum) in sums.iter().enumerate() {
-                    let h0 = _mm256_castsi256_si128(sum);
-                    let h1 = _mm256_extracti128_si256::<1>(sum);
-                    unsafe {
-                        _mm_storeu_si128(s.out[32 * r + k].as_mut_ptr().cast(), h0);
-                        _mm_storeu_si128(s.out[32 * r + 16 + k].as_mut_ptr().cast(), h1);
-                    }
-                }
+            let words0 = byte_planes_to_words_512(pair_acc[0..8].try_into().unwrap());
+            let words1 = byte_planes_to_words_512(pair_acc[8..16].try_into().unwrap());
+            let dst = &mut out_acc.lanes[8 * pair..8 * pair + 8];
+            for r in 0..8 {
+                let v0 = words0[r];
+                let v1 = words1[r];
+                let vs = _mm512_xor_si512(v0, v1);
+                let lane = &mut dst[r];
+                lane[0] = _mm512_xor_si512(lane[0], _mm512_clmulepi64_epi128::<0x00>(w0, v0));
+                lane[1] = _mm512_xor_si512(lane[1], _mm512_clmulepi64_epi128::<0x11>(w0, v0));
+                lane[2] = _mm512_xor_si512(lane[2], _mm512_clmulepi64_epi128::<0x00>(w1, v1));
+                lane[3] = _mm512_xor_si512(lane[3], _mm512_clmulepi64_epi128::<0x11>(w1, v1));
+                lane[4] = _mm512_xor_si512(lane[4], _mm512_clmulepi64_epi128::<0x00>(ws, vs));
+                lane[5] = _mm512_xor_si512(lane[5], _mm512_clmulepi64_epi128::<0x11>(ws, vs));
             }
         }
     }
@@ -429,34 +486,108 @@ impl ProductSumsTurbo {
         matrices: &[[u64; WEIGHT_BYTES]],
         acc: &mut [[__m512i; WEIGHT_BYTES]; STAGED_ZMM],
     ) {
-        for (pair, pair_acc) in acc.iter_mut().enumerate() {
-            let row = unsafe { staged.as_ptr().add(pair * stride) };
-            let mut sums = *pair_acc;
-            let mut a = 0usize;
-            while a + 1 < tile_len {
-                let c0 = unsafe { *row.add(a) };
-                let c1 = unsafe { *row.add(a + 1) };
-                let m0 = &matrices[a];
-                let m1 = &matrices[a + 1];
-                for (b, ab) in sums.iter_mut().enumerate() {
-                    let g0 = _mm512_gf2p8affine_epi64_epi8::<0>(c0, _mm512_set1_epi64(m0[b] as i64));
-                    let g1 = _mm512_gf2p8affine_epi64_epi8::<0>(c1, _mm512_set1_epi64(m1[b] as i64));
-                    *ab = _mm512_ternarylogic_epi64::<0x96>(*ab, g0, g1);
+        // Paired 2-pair accumulation (b=0..8 then b=8..16): 16 ZMM accs + 4 c + 2 mv = 22 ZMMs (0 spills!),
+        // halving `vpbroadcastq` broadcasts from 76,800 -> 38,400 per block!
+        for pair in (0..STAGED_ZMM).step_by(2) {
+            let row0 = unsafe { staged.as_ptr().add(pair * stride) };
+            let row1 = unsafe { staged.as_ptr().add((pair + 1) * stride) };
+            for b_base in [0usize, 8usize] {
+                let mut sums0: [__m512i; 8] = std::array::from_fn(|k| acc[pair][b_base + k]);
+                let mut sums1: [__m512i; 8] = std::array::from_fn(|k| acc[pair + 1][b_base + k]);
+                let mut a = 0usize;
+                while a + 1 < tile_len {
+                    let c00 = unsafe { *row0.add(a) };
+                    let c01 = unsafe { *row0.add(a + 1) };
+                    let c10 = unsafe { *row1.add(a) };
+                    let c11 = unsafe { *row1.add(a + 1) };
+                    let m0 = &matrices[a];
+                    let m1 = &matrices[a + 1];
+                    for k in 0..8 {
+                        let b = b_base + k;
+                        let mv0 = _mm512_set1_epi64(m0[b] as i64);
+                        let mv1 = _mm512_set1_epi64(m1[b] as i64);
+                        let g00 = _mm512_gf2p8affine_epi64_epi8::<0>(c00, mv0);
+                        let g01 = _mm512_gf2p8affine_epi64_epi8::<0>(c01, mv1);
+                        sums0[k] = _mm512_ternarylogic_epi64::<0x96>(sums0[k], g00, g01);
+                        let g10 = _mm512_gf2p8affine_epi64_epi8::<0>(c10, mv0);
+                        let g11 = _mm512_gf2p8affine_epi64_epi8::<0>(c11, mv1);
+                        sums1[k] = _mm512_ternarylogic_epi64::<0x96>(sums1[k], g10, g11);
+                    }
+                    a += 2;
                 }
-                a += 2;
-            }
-            if a < tile_len {
-                let c0 = unsafe { *row.add(a) };
-                let m0 = &matrices[a];
-                for (b, ab) in sums.iter_mut().enumerate() {
-                    *ab = _mm512_xor_si512(
-                        *ab,
-                        _mm512_gf2p8affine_epi64_epi8::<0>(c0, _mm512_set1_epi64(m0[b] as i64)),
-                    );
+                if a < tile_len {
+                    let c00 = unsafe { *row0.add(a) };
+                    let c10 = unsafe { *row1.add(a) };
+                    let m0 = &matrices[a];
+                    for k in 0..8 {
+                        let b = b_base + k;
+                        let mv0 = _mm512_set1_epi64(m0[b] as i64);
+                        sums0[k] = _mm512_xor_si512(sums0[k], _mm512_gf2p8affine_epi64_epi8::<0>(c00, mv0));
+                        sums1[k] = _mm512_xor_si512(sums1[k], _mm512_gf2p8affine_epi64_epi8::<0>(c10, mv0));
+                    }
+                }
+                for k in 0..8 {
+                    acc[pair][b_base + k] = sums0[k];
+                    acc[pair + 1][b_base + k] = sums1[k];
                 }
             }
-            *pair_acc = sums;
         }
+    }
+}
+
+#[inline(always)]
+fn transpose_lanes_512(x: [__m512i; 4]) -> [__m512i; 4] {
+    unsafe {
+        let t0 = _mm512_shuffle_i64x2::<0b01_00_01_00>(x[0], x[1]);
+        let t1 = _mm512_shuffle_i64x2::<0b11_10_11_10>(x[0], x[1]);
+        let t2 = _mm512_shuffle_i64x2::<0b01_00_01_00>(x[2], x[3]);
+        let t3 = _mm512_shuffle_i64x2::<0b11_10_11_10>(x[2], x[3]);
+        [
+            _mm512_shuffle_i64x2::<0b10_00_10_00>(t0, t2),
+            _mm512_shuffle_i64x2::<0b11_01_11_01>(t0, t2),
+            _mm512_shuffle_i64x2::<0b10_00_10_00>(t1, t3),
+            _mm512_shuffle_i64x2::<0b11_01_11_01>(t1, t3),
+        ]
+    }
+}
+
+#[inline(always)]
+fn byte_planes_to_words_512(a: &[__m512i; 8]) -> [__m512i; 8] {
+    unsafe {
+        let u: [__m512i; 8] = std::array::from_fn(|i| {
+            let (x, y) = (a[2 * (i / 2)], a[2 * (i / 2) + 1]);
+            if i % 2 == 0 {
+                _mm512_unpacklo_epi8(x, y)
+            } else {
+                _mm512_unpackhi_epi8(x, y)
+            }
+        });
+        let v: [__m512i; 8] = std::array::from_fn(|i| {
+            let (s, half) = (i / 4, (i % 4) / 2);
+            let (x, y) = if i % 2 == 0 {
+                (u[s], u[2 + s])
+            } else {
+                (u[4 + s], u[6 + s])
+            };
+            if half == 0 {
+                _mm512_unpacklo_epi16(x, y)
+            } else {
+                _mm512_unpackhi_epi16(x, y)
+            }
+        });
+        let w: [__m512i; 8] = std::array::from_fn(|i| {
+            let (j, hi) = (i / 2, i % 2);
+            let (s, h) = (j / 2, j % 2);
+            let (x, y) = (v[4 * s + 2 * h], v[4 * s + 2 * h + 1]);
+            if hi == 0 {
+                _mm512_unpacklo_epi32(x, y)
+            } else {
+                _mm512_unpackhi_epi32(x, y)
+            }
+        });
+        let lo = transpose_lanes_512([w[0], w[1], w[2], w[3]]);
+        let hi = transpose_lanes_512([w[4], w[5], w[6], w[7]]);
+        [lo[0], hi[0], lo[1], hi[1], lo[2], hi[2], lo[3], hi[3]]
     }
 }
 

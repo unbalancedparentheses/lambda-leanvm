@@ -221,28 +221,75 @@ impl LeafBlock {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "vpclmulqdq"))]
     unsafe fn fill_lanes(&self, z0: usize, out: &mut [MaybeUninit<F128>], cols: &[&[F64]]) -> usize {
         use lanes::{E, K, Mixed, N};
-        let load = |source: &[F64], z: usize| K::load(source[z..z + N].try_into().unwrap());
-        let mut index = K::new(std::array::from_fn(|i| g_pow(z0 + i)));
-        let step = K::splat(g_pow(N));
-        let coeffs: Vec<E> = self.terms.iter().map(|&(_, c)| E::splat(c)).collect();
-        let constant = E::splat(self.const_part);
+        let load = |source: &[F64], off: usize| K::load(source[off..off + N].try_into().unwrap());
         let (chunks, _) = out.as_chunks_mut::<N>();
-        for (k, slot) in chunks.iter_mut().enumerate() {
-            let z = z0 + N * k;
-            let mut acc = Mixed::ZERO;
-            for (&(source, _), &c) in self.terms.iter().zip(&coeffs) {
-                match source {
-                    Source::Col(i) => acc.add(c, load(cols[i], z)),
-                    Source::Prod(i, j) => acc.add(c, load(cols[i], z) * load(cols[j], z)),
-                    Source::Index => acc.add(c, index),
+        let n_chunks = chunks.len();
+        if n_chunks == 0 {
+            return 0;
+        }
+        let n_rows = N * n_chunks;
+        let mut col_terms: Vec<(&[F64], E)> = Vec::with_capacity(self.terms.len());
+        let mut prod_terms: Vec<(&[F64], &[F64], E)> = Vec::new();
+        let mut index_coeff: Option<E> = None;
+        for &(source, c) in &self.terms {
+            let cv = E::splat(c);
+            match source {
+                Source::Col(i) => col_terms.push((&cols[i][z0..z0 + n_rows], cv)),
+                Source::Prod(i, j) => prod_terms.push((&cols[i][z0..z0 + n_rows], &cols[j][z0..z0 + n_rows], cv)),
+                Source::Index => index_coeff = Some(cv),
+            }
+        }
+        let constant = E::splat(self.const_part);
+        let onto = self.onto;
+        if let Some(ic) = index_coeff {
+            let mut index = K::new(std::array::from_fn(|i| g_pow(z0 + i)));
+            let step = K::splat(g_pow(N));
+            for (k, slot) in chunks.iter_mut().enumerate() {
+                let off = N * k;
+                let mut acc = Mixed::ZERO;
+                for &(col, c) in &col_terms {
+                    acc.add(c, load(col, off));
+                }
+                for &(ca, cb, c) in &prod_terms {
+                    acc.add(c, load(ca, off) * load(cb, off));
+                }
+                acc.add(ic, index);
+                index = index * step;
+                let leaves = acc.reduce() + constant;
+                if onto {
+                    let prev = E::load(unsafe { slot.assume_init_ref() }.try_into().unwrap());
+                    (leaves + prev).write(slot);
+                } else {
+                    leaves.write(slot);
                 }
             }
-            index = index * step;
-            let leaves = acc.reduce() + constant;
-            let previous = || E::load(unsafe { slot.assume_init_ref() }.try_into().unwrap());
-            if self.onto { leaves + previous() } else { leaves }.write(slot);
+        } else if onto {
+            for (k, slot) in chunks.iter_mut().enumerate() {
+                let off = N * k;
+                let mut acc = Mixed::ZERO;
+                for &(col, c) in &col_terms {
+                    acc.add(c, load(col, off));
+                }
+                for &(ca, cb, c) in &prod_terms {
+                    acc.add(c, load(ca, off) * load(cb, off));
+                }
+                let prev = E::load(unsafe { slot.assume_init_ref() }.try_into().unwrap());
+                (acc.reduce() + constant + prev).write(slot);
+            }
+        } else {
+            for (k, slot) in chunks.iter_mut().enumerate() {
+                let off = N * k;
+                let mut acc = Mixed::ZERO;
+                for &(col, c) in &col_terms {
+                    acc.add(c, load(col, off));
+                }
+                for &(ca, cb, c) in &prod_terms {
+                    acc.add(c, load(ca, off) * load(cb, off));
+                }
+                (acc.reduce() + constant).write(slot);
+            }
         }
-        N * chunks.len()
+        n_rows
     }
 }
 

@@ -9,7 +9,7 @@
 
 use crate::leaf::BusForm;
 use crate::transcript::ProverState;
-use primitives::field::{F64, F64x8, F128, F128x8, Prod8, dot_base};
+use primitives::field::{F64, F64x8, F128, F128Unreduced, F128x8, Prod8, dot_base};
 use primitives::multilinear::{eq_table, interp, mle_eval, packed_eq, poly_eval};
 use std::mem::MaybeUninit;
 
@@ -37,7 +37,7 @@ pub fn xi_offsets(n_constraints: impl Iterator<Item = usize>) -> Vec<usize> {
 
 type Lin = Vec<(usize, F128)>;
 
-const TASK_BLOCKS: usize = 16;
+const TASK_BLOCKS: usize = 8;
 const FOLD_BLOCKS: usize = 32;
 
 struct Form {
@@ -409,12 +409,12 @@ pub fn prove(airs: &[Air<'_>], zeta: &[F128], ps: &mut ProverState) -> Vec<Claim
             }
             let low = low_10.as_ref().unwrap();
             let high = &eq_his[ti];
-            let mut acc = F128::ZERO;
+            let mut acc = F128Unreduced::ZERO;
             for r in r0..r1 {
                 let d = dot_base(low, &col[r << LOW_VARS..(r + 1) << LOW_VARS]).reduce();
-                acc += high[r] * d;
+                acc ^= high[r].mul_unreduced(d);
             }
-            acc
+            acc.reduce()
         });
 
         let mut results: Vec<Vec<F128>> = tables.iter().map(|t| vec![F128::ZERO; t.cols.len()]).collect();
