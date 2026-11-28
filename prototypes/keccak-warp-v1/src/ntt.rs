@@ -267,6 +267,9 @@ impl AdditiveNtt {
 
     /// Finish levels `start_log - 1 .. 0` on a single contiguous sub-block of length `1 << start_log`
     /// whose global block index at level `start_log` is `block_idx`!
+    ///
+    /// Fuses up to 4 levels above `L2_LOG` (`16` slices of `64` elements = `8 KiB` in L1d!) into ONE
+    /// single pass over DRAM, cutting DRAM traffic by up to `4×` at `mu = 27` (`start_log = 20`)!
     fn forward_k_coset_sub(&self, data: &mut [K], start_log: usize, block_idx: usize) {
         if start_log == 0 {
             return;
@@ -274,7 +277,10 @@ impl AdditiveNtt {
         const L2_LOG: usize = 16; // 65536 * 8B = 512 KiB (< 1 MiB Zen-5 L2!)
         const L1_LOG: usize = 12; // 4096 * 8B = 32 KiB (< 48 KiB Zen-5 L1d!)
         let len = data.len();
-        for level in (L2_LOG.min(start_log)..start_log).rev() {
+
+        // Any rare levels strictly above `L2_LOG + 4` (e.g., `start_log > 20`) run directly first
+        let fuse_top = start_log.min(L2_LOG + 4);
+        for level in (fuse_top..start_log).rev() {
             let half = 1 << level;
             let step = half << 1;
             let sub_blocks = len >> (level + 1);
@@ -285,6 +291,57 @@ impl AdditiveNtt {
                 let base = sb * step;
                 let (lo, hi) = data[base..base + step].split_at_mut(half);
                 butterfly_k_slice(lo, hi, tw);
+            }
+        }
+
+        // L1d-fused pass for the `d = fuse_top - L2_LOG` levels (`1..=4` levels, `2^d <= 16` slices!)
+        if fuse_top > L2_LOG {
+            let d = fuse_top - L2_LOG;
+            let n_slices = 1usize << d; // <= 16
+            let slice_len = 1usize << L2_LOG; // 65,536
+            let outer_blocks = len >> fuse_top;
+            let outer_base_idx = block_idx << (start_log - fuse_top);
+            const TILE: usize = 64; // `16 * 64 * 8B = 8 KiB` (100% L1d-resident!)
+            let mut tile_buf = [[K::ZERO; TILE]; 16];
+            let mut tw_levels = [[K::ZERO; 8]; 4];
+
+            for ob in 0..outer_blocks {
+                let ob_idx = outer_base_idx + ob;
+                let ob_data = &mut data[ob * (n_slices * slice_len)..(ob + 1) * (n_slices * slice_len)];
+                for lv_i in 0..d {
+                    let level = fuse_top - 1 - lv_i;
+                    let n_sb = 1usize << lv_i;
+                    let tw_off = ob_idx << lv_i;
+                    let tws = &self.coset_evals[level];
+                    for sb in 0..n_sb {
+                        tw_levels[lv_i][sb] = tws[tw_off + sb];
+                    }
+                }
+                let mut off = 0usize;
+                while off < slice_len {
+                    for s in 0..n_slices {
+                        tile_buf[s].copy_from_slice(&ob_data[s * slice_len + off..s * slice_len + off + TILE]);
+                    }
+                    for lv_i in 0..d {
+                        let half_s = n_slices >> (lv_i + 1);
+                        let step_s = half_s << 1;
+                        let n_sb = 1usize << lv_i;
+                        for sb in 0..n_sb {
+                            let tw = tw_levels[lv_i][sb];
+                            let base_s = sb * step_s;
+                            let (lo_part, hi_part) =
+                                tile_buf[base_s..base_s + step_s].split_at_mut(half_s);
+                            for k in 0..half_s {
+                                butterfly_k_slice(&mut lo_part[k], &mut hi_part[k], tw);
+                            }
+                        }
+                    }
+                    for s in 0..n_slices {
+                        ob_data[s * slice_len + off..s * slice_len + off + TILE]
+                            .copy_from_slice(&tile_buf[s]);
+                    }
+                    off += TILE;
+                }
             }
         }
         let l2_log = start_log.min(L2_LOG);

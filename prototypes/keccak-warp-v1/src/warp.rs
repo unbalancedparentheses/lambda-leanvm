@@ -575,12 +575,251 @@ pub fn commit_witness_only(
     witness: Vec<K>,
 ) -> CommittedInput {
     let sc_len = if params.log_inv_rate >= 1 && params.lane_msg_len() >= 16 {
-        params.lanes() * (params.lane_msg_len() >> 1)
+        if params.lanes() < 32 {
+            params.lanes() * params.lane_msg_len()
+        } else {
+            params.lanes() * (params.lane_msg_len() >> 1)
+        }
     } else {
         params.lanes() * params.block_len()
     };
     let mut scratch: Vec<K> = unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(sc_len) };
     commit_witness_only_with_scratch(params, ntt, witness, &mut scratch)
+}
+
+/// Zero-Store Streaming RS Commit for Single-Commit Direct mode:
+/// Encodes half-cosets / cosets into a reusable L3/DRAM scratch buffer and hashes 8 columns at a time
+/// in a tiny `8 * lanes * 8 B` L1d stack buffer straight into `leaf_digests` — NEVER allocating
+/// `2.00–4.00 GiB` `codeword_cols`! Queried L0 leaves are recomputed on demand in `open_rs_k_leaves_streaming`.
+pub fn commit_witness_rs_no_store(
+    params: &WarpParams,
+    ntt: &AdditiveNtt,
+    witness: Vec<K>,
+) -> CommittedInput {
+    assert_eq!(witness.len(), 1 << params.mu);
+    let lanes = params.lanes();
+    let msg_len = params.lane_msg_len();
+    let block_len = params.block_len();
+    let leaf_stride = params.input_leaf_bytes();
+
+    if params.log_inv_rate < 1 || msg_len < 16 {
+        return commit_witness_only(params, ntt, witness);
+    }
+
+    let mut leaf_digests: Vec<Digest384> =
+        unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(block_len) };
+    let mut dt_ntt_ns = 0u128;
+    let mut dt_hash_ns = 0u128;
+    let mut total_perms = 0u64;
+
+    if lanes < 32 {
+        let num_cosets = 1usize << params.log_inv_rate;
+        let mut enc_coset: Vec<K> =
+            unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(lanes * msg_len) };
+        for c in 0..num_cosets {
+            let t0 = std::time::Instant::now();
+            ntt.encode_rs_k_coset_par(&witness, lanes, msg_len, params.log_inv_rate, c, &mut enc_coset);
+            dt_ntt_ns += t0.elapsed().as_nanos();
+
+            let t1 = std::time::Instant::now();
+            let col_offset = c * msg_len;
+            let dig_sub = &mut leaf_digests[col_offset..col_offset + msg_len];
+            let enc: &[K] = &enc_coset;
+            let p_c: u64 = dig_sub
+                .par_chunks_mut(8)
+                .enumerate()
+                .map_init(
+                    || vec![K::ZERO; 8 * lanes],
+                    |cw_grp, (bid, dig_grp)| {
+                        let col_base = bid * 8;
+                        for lane in 0..lanes {
+                            let off = lane * msg_len + col_base;
+                            let src = &enc[off..off + 8];
+                            cw_grp[lane] = src[0];
+                            cw_grp[lanes + lane] = src[1];
+                            cw_grp[2 * lanes + lane] = src[2];
+                            cw_grp[3 * lanes + lane] = src[3];
+                            cw_grp[4 * lanes + lane] = src[4];
+                            cw_grp[5 * lanes + lane] = src[5];
+                            cw_grp[6 * lanes + lane] = src[6];
+                            cw_grp[7 * lanes + lane] = src[7];
+                        }
+                        let raw = k_slice_as_le_bytes(cw_grp);
+                        let refs: [&[u8]; 8] =
+                            core::array::from_fn(|k| &raw[k * leaf_stride..(k + 1) * leaf_stride]);
+                        let (digs, perms) = hash_leaf_384_x8_raw(&refs);
+                        dig_grp.copy_from_slice(&digs);
+                        perms
+                    },
+                )
+                .sum();
+            total_perms += p_c;
+            dt_hash_ns += t1.elapsed().as_nanos();
+        }
+    } else {
+        let sub_len = msg_len >> 1;
+        let num_hc = 2usize << params.log_inv_rate;
+        let mut enc_half: Vec<K> =
+            unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(lanes * sub_len) };
+        for hc in 0..num_hc {
+            let t0 = std::time::Instant::now();
+            enc_half
+                .par_chunks_mut(sub_len)
+                .enumerate()
+                .for_each(|(lane, dst_row)| {
+                    let row = &witness[lane * msg_len..(lane + 1) * msg_len];
+                    ntt.encode_rs_k_half_coset(row, params.log_inv_rate, hc, dst_row);
+                });
+            dt_ntt_ns += t0.elapsed().as_nanos();
+
+            let t1 = std::time::Instant::now();
+            let col_offset = hc * sub_len;
+            let dig_sub = &mut leaf_digests[col_offset..col_offset + sub_len];
+            let enc: &[K] = &enc_half;
+            let p_hc: u64 = dig_sub
+                .par_chunks_mut(8)
+                .enumerate()
+                .map_init(
+                    || vec![K::ZERO; 8 * lanes],
+                    |cw_grp, (bid, dig_grp)| {
+                        let col_base = bid * 8;
+                        for lane in 0..lanes {
+                            let off = lane * sub_len + col_base;
+                            let src = &enc[off..off + 8];
+                            cw_grp[lane] = src[0];
+                            cw_grp[lanes + lane] = src[1];
+                            cw_grp[2 * lanes + lane] = src[2];
+                            cw_grp[3 * lanes + lane] = src[3];
+                            cw_grp[4 * lanes + lane] = src[4];
+                            cw_grp[5 * lanes + lane] = src[5];
+                            cw_grp[6 * lanes + lane] = src[6];
+                            cw_grp[7 * lanes + lane] = src[7];
+                        }
+                        let raw = k_slice_as_le_bytes(cw_grp);
+                        let refs: [&[u8]; 8] =
+                            core::array::from_fn(|k| &raw[k * leaf_stride..(k + 1) * leaf_stride]);
+                        let (digs, perms) = hash_leaf_384_x8_raw(&refs);
+                        dig_grp.copy_from_slice(&digs);
+                        perms
+                    },
+                )
+                .sum();
+            total_perms += p_hc;
+            dt_hash_ns += t1.elapsed().as_nanos();
+        }
+    }
+
+    add_keccak_count(total_perms);
+    let t_tree = std::time::Instant::now();
+    let tree = MerkleTree::build_from_leaf_digests(&leaf_digests);
+    if std::env::var_os("KWARP_PROF").is_some() && block_len >= 65536 {
+        eprintln!(
+            "      [PROF COMMIT-NOSTORE] ntt={:.1}ms hash={:.1}ms tree={:.1}ms",
+            dt_ntt_ns as f64 * 1e-6,
+            dt_hash_ns as f64 * 1e-6,
+            t_tree.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    CommittedInput {
+        claim: InputClaim {
+            root: tree.root(),
+            point: Vec::new(),
+            value: E256::ZERO,
+        },
+        witness,
+        codeword_cols: Vec::new(),
+        leaf_bytes: Vec::new(),
+        tree,
+    }
+}
+
+/// On-demand streaming RS L0 leaf evaluation for `commit_witness_rs_no_store`:
+/// Re-encodes ONLY the cosets/half-cosets touched by `queries` using a single reusable scratch buffer
+/// and extracts ONLY the queried column byte payloads (`lanes * 8 B` each) — ZERO `2–4 GiB` `codeword_cols`!
+pub fn open_rs_k_leaves_streaming(
+    ntt: &AdditiveNtt,
+    witness: &[K],
+    lanes: usize,
+    msg_len: usize,
+    log_inv_rate: usize,
+    queries: &[usize],
+) -> std::collections::HashMap<usize, Vec<u8>> {
+    let mut unique: Vec<usize> = queries.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+
+    let mut out = std::collections::HashMap::with_capacity(unique.len());
+    if log_inv_rate >= 1 && msg_len >= 16 {
+        if lanes < 32 {
+            let num_cosets = 1usize << log_inv_rate;
+            let mut by_c: Vec<Vec<usize>> = vec![Vec::new(); num_cosets];
+            for &col in &unique {
+                by_c[col / msg_len].push(col);
+            }
+            let mut enc_coset: Vec<K> =
+                unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(lanes * msg_len) };
+            for (c, cols) in by_c.iter().enumerate() {
+                if cols.is_empty() {
+                    continue;
+                }
+                ntt.encode_rs_k_coset_par(witness, lanes, msg_len, log_inv_rate, c, &mut enc_coset);
+                let col_offset = c * msg_len;
+                for &col in cols {
+                    let local = col - col_offset;
+                    let mut buf = Vec::with_capacity(lanes * 8);
+                    for lane in 0..lanes {
+                        buf.extend_from_slice(&enc_coset[lane * msg_len + local].to_le_bytes());
+                    }
+                    out.insert(col, buf);
+                }
+            }
+        } else {
+            let sub_len = msg_len >> 1;
+            let num_hc = 2usize << log_inv_rate;
+            let mut by_hc: Vec<Vec<usize>> = vec![Vec::new(); num_hc];
+            for &col in &unique {
+                by_hc[col / sub_len].push(col);
+            }
+            let mut enc_half: Vec<K> =
+                unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(lanes * sub_len) };
+            for (hc, cols) in by_hc.iter().enumerate() {
+                if cols.is_empty() {
+                    continue;
+                }
+                enc_half
+                    .par_chunks_mut(sub_len)
+                    .enumerate()
+                    .for_each(|(lane, dst_row)| {
+                        let row = &witness[lane * msg_len..(lane + 1) * msg_len];
+                        ntt.encode_rs_k_half_coset(row, log_inv_rate, hc, dst_row);
+                    });
+                let col_offset = hc * sub_len;
+                for &col in cols {
+                    let local = col - col_offset;
+                    let mut buf = Vec::with_capacity(lanes * 8);
+                    for lane in 0..lanes {
+                        buf.extend_from_slice(&enc_half[lane * sub_len + local].to_le_bytes());
+                    }
+                    out.insert(col, buf);
+                }
+            }
+        }
+    } else {
+        let block_len = msg_len << log_inv_rate;
+        let enc_rows: Vec<Vec<K>> = (0..lanes)
+            .into_par_iter()
+            .map(|lane| ntt.encode_rs_k(&witness[lane * msg_len..(lane + 1) * msg_len], log_inv_rate))
+            .collect();
+        for &col in &unique {
+            let mut buf = Vec::with_capacity(lanes * 8);
+            for lane in 0..lanes {
+                buf.extend_from_slice(&enc_rows[lane][col].to_le_bytes());
+            }
+            debug_assert!(col < block_len);
+            out.insert(col, buf);
+        }
+    }
+    out
 }
 
 /// Interleaved 2-lane Factor-641 Binary-FRS commit (`params.lanes() == 2`, `mu = 24` flagship case!):
@@ -2193,18 +2432,41 @@ pub fn warp_accumulate_verify_weighted_ex(
     })
 }
 
+/// Multi-threaded AVX-512 `E256x4` tensor-split equality table (`25×` faster at `b = 21`!).
 pub fn eq_table_e256(point: &[E256]) -> Vec<E256> {
-    let mut table = vec![E256::ONE];
-    for &r in point {
-        let one_plus_r = E256::ONE + r;
-        let mut next = Vec::with_capacity(table.len() * 2);
-        for &v in &table {
-            next.push(v * one_plus_r);
-            next.push(v * r);
+    let n = point.len();
+    if n <= 12 {
+        let mut table = vec![E256::ONE];
+        for &r in point {
+            let one_plus_r = E256::ONE + r;
+            let mut next = Vec::with_capacity(table.len() * 2);
+            for &v in &table {
+                next.push(v * one_plus_r);
+                next.push(v * r);
+            }
+            table = next;
         }
-        table = next;
+        return table;
     }
-    table
+    const LO_BITS: usize = 12; // 4,096 elements = 128 KiB (L2-hot!)
+    let lo_len = 1usize << LO_BITS;
+    let hi_bits = n - LO_BITS;
+    let left = eq_table_e256(&point[..hi_bits]);
+    let right = eq_table_e256(&point[hi_bits..]);
+    let mut out: Vec<E256> = unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(1usize << n) };
+    out.par_chunks_mut(lo_len)
+        .enumerate()
+        .for_each(|(hi, chunk)| {
+            let s4 = E256x4::splat(left[hi]);
+            let mut i = 0;
+            while i + 4 <= lo_len {
+                E256x4::from_slice(&right[i..])
+                    .mul(s4)
+                    .write_slice(&mut chunk[i..]);
+                i += 4;
+            }
+        });
+    out
 }
 
 pub fn eq_eval_e256(a: &[E256], b: &[E256]) -> E256 {

@@ -4220,6 +4220,527 @@ impl BatchedWeightSpec {
         }
         out
     }
+
+    /// Streaming 2-Round Quad Fusion combine sumcheck for Single-Commit Direct mode (`m_batches == 1`):
+    /// Reduces `sum_{u in {0,1}^{b+6}} W(u) * Q(u) == self.target` to ONE point claim `(r_claim, v_claim)`
+    /// WITHOUT ever allocating a `2^{b+6}` (`4.00 GiB` at `b = 21`) `E256` weight table!
+    ///
+    /// - Pass 0 (L1 streaming): builds 4 quadrant rows in L1 cache & accumulates the 9 biquadratic sums
+    ///   `P(a, b)` for `(a, b) in {0, 1, X}^2` using `E256x4::mul_k4` -> derives BOTH `chal0` & `chal1`!
+    /// - Pass 1 (folded materialization): allocates ONLY `2^{b+4}` (`1.00 GiB` at `b = 21`) for `w_cur`
+    ///   & `q_cur`, folding 4 rows by `eq(chal0, chal1)` directly into `quarter`-length tables, then
+    ///   finishes Rounds `2..mu` in-place!
+    pub fn prove_single_combine_sc(
+        &self,
+        witness_k: &[K],
+        tr: &mut Transcript,
+    ) -> (Vec<Deg2Msg>, Vec<E256>, E256) {
+        assert_eq!(self.m_batches, 1);
+        assert_eq!(self.m_log, 0);
+        let mu = self.b + SLOTS_LOG;
+        let n_perms = 1usize << self.b;
+        let total_len = n_perms * SLOTS_PER_PERM;
+        assert_eq!(witness_k.len(), total_len);
+        assert!(self.b >= 3);
+
+        let t_all = std::time::Instant::now();
+        let sh = self.build_shared_tables();
+        let cm = sh.eq_mid_b[0];
+        let co = self.eta * sh.eq_out_b[0];
+        let ce = self.eta.square() * sh.eq_end_b[0];
+        let w_shift = self.w_shift * sh.eq_sh_b[0];
+        let w_shift_g = w_shift * self.gamma_shift;
+        let w_wire = self.w_wire * sh.eq_wire_b[0];
+        let wp = self.w_pub * sh.eq_pub_b[0];
+
+        let mid_s4: [E256x4; 16] =
+            core::array::from_fn(|c| E256x4::from_slice(&sh.eq_mid_s[c * 4..]));
+        let out_s4: [E256x4; 16] =
+            core::array::from_fn(|c| E256x4::from_slice(&sh.eq_out_s[c * 4..]));
+        let end_s4: [E256x4; 16] =
+            core::array::from_fn(|c| E256x4::from_slice(&sh.eq_end_s[c * 4..]));
+        let mid_nz: [bool; 16] =
+            core::array::from_fn(|c| (0..4).any(|k| sh.eq_mid_s[c * 4 + k] != E256::ZERO));
+        let out_nz: [bool; 16] =
+            core::array::from_fn(|c| (0..4).any(|k| sh.eq_out_s[c * 4 + k] != E256::ZERO));
+
+        let build_row = |t: usize, row: &mut [E256; SLOTS_PER_PERM]| {
+            let mp4 = E256x4::splat(cm * sh.eq_mid_p[t]);
+            let op4 = E256x4::splat(co * sh.eq_out_p[t]);
+            let ep4 = E256x4::splat(ce * sh.eq_end_p[t]);
+            for c in 0..16 {
+                let mut v = ep4.mul(end_s4[c]);
+                if mid_nz[c] {
+                    v = v.mul_acc(mp4, mid_s4[c]);
+                }
+                if out_nz[c] {
+                    v = v.mul_acc(op4, out_s4[c]);
+                }
+                v.write_slice(&mut row[c * 4..]);
+            }
+            sh.rs_lut.apply_row64_in_place(row);
+            let es = sh.eq_sh_p[t];
+            row[SLOT_PREV0] += w_shift * es;
+            row[SLOT_PREV1] += w_shift_g * es;
+            if t + 1 < n_perms {
+                let es_next = sh.eq_sh_p[t + 1];
+                row[SLOT_OUT0] += w_shift * es_next;
+                row[SLOT_OUT1] += w_shift_g * es_next;
+            }
+            let ew = sh.eq_wp_p[t] * w_wire;
+            for k in 0..8 {
+                row[WIRE_SLOTS[k]] += ew * sh.g_we[k];
+            }
+        };
+
+        let q_perms = n_perms >> 2;
+        let quarter = total_len >> 2;
+        let f_q0 = &witness_k[0..quarter];
+        let f_q1 = &witness_k[quarter..2 * quarter];
+        let f_q2 = &witness_k[2 * quarter..3 * quarter];
+        let f_q3 = &witness_k[3 * quarter..4 * quarter];
+
+        // Pass 0: Streaming L1 2-round biquadratic sums `p[a][b]` for `a, b in {0, 1, X}` (`0 B` allocated!)
+        let t_p0 = std::time::Instant::now();
+        let chunk_rows = 64usize.min(q_perms);
+        let n_chunks = q_perms / chunk_rows;
+        let mut p_quad = (0..n_chunks)
+            .into_par_iter()
+            .fold(
+                || [[E256x4::ZERO; 3]; 3],
+                |mut acc, cid| {
+                    let t0 = cid * chunk_rows;
+                    let mut r0 = [E256::ZERO; SLOTS_PER_PERM];
+                    let mut r1 = [E256::ZERO; SLOTS_PER_PERM];
+                    let mut r2 = [E256::ZERO; SLOTS_PER_PERM];
+                    let mut r3 = [E256::ZERO; SLOTS_PER_PERM];
+                    for r in 0..chunk_rows {
+                        let tr_idx = t0 + r;
+                        build_row(tr_idx, &mut r0);
+                        build_row(q_perms + tr_idx, &mut r1);
+                        build_row(2 * q_perms + tr_idx, &mut r2);
+                        build_row(3 * q_perms + tr_idx, &mut r3);
+                        let off = tr_idx * SLOTS_PER_PERM;
+                        let fk0 = &f_q0[off..off + SLOTS_PER_PERM];
+                        let fk1 = &f_q1[off..off + SLOTS_PER_PERM];
+                        let fk2 = &f_q2[off..off + SLOTS_PER_PERM];
+                        let fk3 = &f_q3[off..off + SLOTS_PER_PERM];
+                        for c in 0..16 {
+                            let i = c * 4;
+                            let w00 = E256x4::from_slice(&r0[i..]);
+                            let w01 = E256x4::from_slice(&r1[i..]);
+                            let w10 = E256x4::from_slice(&r2[i..]);
+                            let w11 = E256x4::from_slice(&r3[i..]);
+                            let w0x = w00.add(w00.add(w01).times_x());
+                            let w1x = w10.add(w10.add(w11).times_x());
+                            let wx0 = w00.add(w00.add(w10).times_x());
+                            let wx1 = w01.add(w01.add(w11).times_x());
+                            let wxx = w0x.add(w0x.add(w1x).times_x());
+
+                            let f00: [K; 4] = [fk0[i], fk0[i + 1], fk0[i + 2], fk0[i + 3]];
+                            let f01: [K; 4] = [fk1[i], fk1[i + 1], fk1[i + 2], fk1[i + 3]];
+                            let f10: [K; 4] = [fk2[i], fk2[i + 1], fk2[i + 2], fk2[i + 3]];
+                            let f11: [K; 4] = [fk3[i], fk3[i + 1], fk3[i + 2], fk3[i + 3]];
+                            let f0x: [K; 4] = core::array::from_fn(|u| f00[u] + (f00[u] + f01[u]) * K::X);
+                            let f1x: [K; 4] = core::array::from_fn(|u| f10[u] + (f10[u] + f11[u]) * K::X);
+                            let fx0: [K; 4] = core::array::from_fn(|u| f00[u] + (f00[u] + f10[u]) * K::X);
+                            let fx1: [K; 4] = core::array::from_fn(|u| f01[u] + (f01[u] + f11[u]) * K::X);
+                            let fxx: [K; 4] = core::array::from_fn(|u| f0x[u] + (f0x[u] + f1x[u]) * K::X);
+
+                            acc[0][0] = acc[0][0].add(w00.mul_k4(f00));
+                            acc[0][1] = acc[0][1].add(w01.mul_k4(f01));
+                            acc[0][2] = acc[0][2].add(w0x.mul_k4(f0x));
+                            acc[1][0] = acc[1][0].add(w10.mul_k4(f10));
+                            acc[1][2] = acc[1][2].add(w1x.mul_k4(f1x));
+                            acc[2][0] = acc[2][0].add(wx0.mul_k4(fx0));
+                            acc[2][1] = acc[2][1].add(wx1.mul_k4(fx1));
+                            acc[2][2] = acc[2][2].add(wxx.mul_k4(fxx));
+                        }
+                    }
+                    acc
+                },
+            )
+            .map(|a| {
+                let mut out = [[E256::ZERO; 3]; 3];
+                for x in 0..3 {
+                    for y in 0..3 {
+                        out[x][y] = a[x][y].hsum();
+                    }
+                }
+                out
+            })
+            .reduce(
+                || [[E256::ZERO; 3]; 3],
+                |mut a, b| {
+                    for x in 0..3 {
+                        for y in 0..3 {
+                            a[x][y] += b[x][y];
+                        }
+                    }
+                    a
+                },
+            );
+
+        // Apply sparse public-input deltas directly onto `p_quad` (`< 1 ms`)!
+        let mut add_delta_quad = |idx: usize, delta: E256| {
+            let q = idx / quarter;
+            let rem = idx - q * quarter;
+            let x0 = q >> 1;
+            let x1 = q & 1;
+            let f0 = f_q0[rem];
+            let f1 = f_q1[rem];
+            let f2 = f_q2[rem];
+            let f3 = f_q3[rem];
+            let fv02 = f0 + (f0 + f1) * K::X;
+            let fv12 = f2 + (f2 + f3) * K::X;
+            let fv = [
+                [f0, f1, fv02],
+                [f2, f3, fv12],
+                [
+                    f0 + (f0 + f2) * K::X,
+                    f1 + (f1 + f3) * K::X,
+                    fv02 + (fv02 + fv12) * K::X,
+                ],
+            ];
+            let dx = if x0 == 0 {
+                [delta, E256::ZERO, delta + delta.times_x()]
+            } else {
+                [E256::ZERO, delta, delta.times_x()]
+            };
+            for a in 0..3 {
+                let da = dx[a];
+                if da != E256::ZERO {
+                    if x1 == 0 {
+                        p_quad[a][0] += da * fv[a][0];
+                        p_quad[a][2] += (da + da.times_x()) * fv[a][2];
+                    } else {
+                        if a != 1 {
+                            p_quad[a][1] += da * fv[a][1];
+                        }
+                        p_quad[a][2] += da.times_x() * fv[a][2];
+                    }
+                }
+            }
+        };
+
+        let gp = &sh.gp;
+        for s in 0..self.sigs_per_batch {
+            let base_t = s * VERIFY_PERMS_PER_SIG;
+            let t_end = base_t + (VERIFY_PERMS_PER_SIG - 1);
+            let e_end = wp * sh.eq_pub_p.at(t_end);
+            add_delta_quad(t_end * SLOTS_PER_PERM + SLOT_OUT0, e_end * gp[0]);
+            add_delta_quad(t_end * SLOTS_PER_PERM + SLOT_OUT1, e_end * gp[1]);
+
+            let t_m0 = base_t;
+            let e_m0 = wp * sh.eq_pub_p.at(t_m0);
+            add_delta_quad(t_m0 * SLOTS_PER_PERM + 0, e_m0 * gp[2]);
+            add_delta_quad(t_m0 * SLOTS_PER_PERM + 1, e_m0 * gp[3]);
+            add_delta_quad(t_m0 * SLOTS_PER_PERM + 6, e_m0 * gp[4]);
+            add_delta_quad(t_m0 * SLOTS_PER_PERM + 7, e_m0 * gp[5]);
+            add_delta_quad(t_m0 * SLOTS_PER_PERM + 8, e_m0 * gp[6]);
+            add_delta_quad(t_m0 * SLOTS_PER_PERM + 9, e_m0 * gp[7]);
+
+            let t_m1 = base_t + 93;
+            let e_m1 = wp * sh.eq_pub_p.at(t_m1);
+            add_delta_quad(t_m1 * SLOTS_PER_PERM + 0, e_m1 * gp[8]);
+            add_delta_quad(t_m1 * SLOTS_PER_PERM + 1, e_m1 * gp[9]);
+            add_delta_quad(t_m1 * SLOTS_PER_PERM + 6, e_m1 * gp[10]);
+            add_delta_quad(t_m1 * SLOTS_PER_PERM + SLOT_PREV0, e_m1 * gp[10]);
+            add_delta_quad(t_m1 * SLOTS_PER_PERM + 7, e_m1 * gp[11]);
+            add_delta_quad(t_m1 * SLOTS_PER_PERM + SLOT_PREV1, e_m1 * gp[11]);
+
+            for off in (77..77 + LAYER_HEIGHT).chain(170..170 + LAYER_HEIGHT) {
+                let tm = base_t + off;
+                let em = wp * sh.eq_pub_p.at(tm) * gp[11];
+                add_delta_quad(tm * SLOTS_PER_PERM + SLOT_SEL45, em);
+                add_delta_quad(tm * SLOTS_PER_PERM + SLOT_SEL67, em);
+            }
+        }
+        let dt_p0 = t_p0.elapsed();
+
+        let mut combine_sc = Vec::with_capacity(mu);
+        let mut r_claim = Vec::with_capacity(mu);
+        let mut running_claim = self.target;
+
+        // Round 0 (`x0`)
+        let msg0 = Deg2Msg {
+            g0: p_quad[0][0] + p_quad[0][1],
+            gx: p_quad[2][0] + p_quad[2][1],
+        };
+        tr.absorb_e256(msg0.g0);
+        tr.absorb_e256(msg0.gx);
+        combine_sc.push(msg0);
+        let chal0 = tr.challenge_e256();
+        running_claim = msg0.eval(running_claim, chal0);
+        r_claim.push(chal0);
+
+        // Round 1 (`x1`, derived directly from `p_quad` at `x0 = chal0` with ZERO DRAM pass!)
+        let g0_r1 = Deg2Msg {
+            g0: p_quad[0][0],
+            gx: p_quad[2][0],
+        }
+        .eval(p_quad[0][0] + p_quad[1][0], chal0);
+        let gx_r1 = Deg2Msg {
+            g0: p_quad[0][2],
+            gx: p_quad[2][2],
+        }
+        .eval(p_quad[0][2] + p_quad[1][2], chal0);
+        let msg1 = Deg2Msg {
+            g0: g0_r1,
+            gx: gx_r1,
+        };
+        tr.absorb_e256(msg1.g0);
+        tr.absorb_e256(msg1.gx);
+        combine_sc.push(msg1);
+        let chal1 = tr.challenge_e256();
+        running_claim = msg1.eval(running_claim, chal1);
+        r_claim.push(chal1);
+
+        // Pass 1: Materialize `w_cur` (`quarter`, `1.00 GiB` at `mu = 27`!) and `q_cur` (`quarter`)
+        // folded by `eq01 = [(1+c0)(1+c1), (1+c0)c1, c0(1+c1), c0*c1]`!
+        let t_p1 = std::time::Instant::now();
+        let c0_0 = E256::ONE + chal0;
+        let c1_0 = E256::ONE + chal1;
+        let eq01 = [c0_0 * c1_0, c0_0 * chal1, chal0 * c1_0, chal0 * chal1];
+        let e0_4 = E256x4::splat(eq01[0]);
+        let e1_4 = E256x4::splat(eq01[1]);
+        let e2_4 = E256x4::splat(eq01[2]);
+        let e3_4 = E256x4::splat(eq01[3]);
+
+        let mut w_cur: Vec<E256> = unsafe { crate::keccak_gkr_hc2::alloc_thp_uninit(quarter) };
+        let mut q_cur: Vec<E256> = unsafe { crate::keccak_gkr_hc2::alloc_thp_uninit(quarter) };
+        w_cur
+            .par_chunks_mut(chunk_rows * SLOTS_PER_PERM)
+            .zip(q_cur.par_chunks_mut(chunk_rows * SLOTS_PER_PERM))
+            .enumerate()
+            .for_each(|(cid, (wc, qc))| {
+                let t0 = cid * chunk_rows;
+                let mut r0 = [E256::ZERO; SLOTS_PER_PERM];
+                let mut r1 = [E256::ZERO; SLOTS_PER_PERM];
+                let mut r2 = [E256::ZERO; SLOTS_PER_PERM];
+                let mut r3 = [E256::ZERO; SLOTS_PER_PERM];
+                for r in 0..chunk_rows {
+                    let tr_idx = t0 + r;
+                    build_row(tr_idx, &mut r0);
+                    build_row(q_perms + tr_idx, &mut r1);
+                    build_row(2 * q_perms + tr_idx, &mut r2);
+                    build_row(3 * q_perms + tr_idx, &mut r3);
+                    let off = tr_idx * SLOTS_PER_PERM;
+                    let fk0 = &f_q0[off..off + SLOTS_PER_PERM];
+                    let fk1 = &f_q1[off..off + SLOTS_PER_PERM];
+                    let fk2 = &f_q2[off..off + SLOTS_PER_PERM];
+                    let fk3 = &f_q3[off..off + SLOTS_PER_PERM];
+                    let dst_off = r * SLOTS_PER_PERM;
+                    let w_dst = &mut wc[dst_off..dst_off + SLOTS_PER_PERM];
+                    let q_dst = &mut qc[dst_off..dst_off + SLOTS_PER_PERM];
+                    for c in 0..16 {
+                        let i = c * 4;
+                        let wf = e0_4
+                            .mul(E256x4::from_slice(&r0[i..]))
+                            .mul_acc(e1_4, E256x4::from_slice(&r1[i..]))
+                            .mul_acc(e2_4, E256x4::from_slice(&r2[i..]))
+                            .mul_acc(e3_4, E256x4::from_slice(&r3[i..]));
+                        wf.write_slice(&mut w_dst[i..]);
+
+                        let qf = e0_4
+                            .mul_k4([fk0[i], fk0[i + 1], fk0[i + 2], fk0[i + 3]])
+                            .add(e1_4.mul_k4([fk1[i], fk1[i + 1], fk1[i + 2], fk1[i + 3]]))
+                            .add(e2_4.mul_k4([fk2[i], fk2[i + 1], fk2[i + 2], fk2[i + 3]]))
+                            .add(e3_4.mul_k4([fk3[i], fk3[i + 1], fk3[i + 2], fk3[i + 3]]));
+                        qf.write_slice(&mut q_dst[i..]);
+                    }
+                }
+            });
+
+        // Apply sparse public-input deltas onto folded `w_cur` (`< 0.5 ms`)!
+        let mut add_delta_folded = |idx: usize, delta: E256| {
+            let q = idx / quarter;
+            let rem = idx - q * quarter;
+            w_cur[rem] += eq01[q] * delta;
+        };
+        for s in 0..self.sigs_per_batch {
+            let base_t = s * VERIFY_PERMS_PER_SIG;
+            let t_end = base_t + (VERIFY_PERMS_PER_SIG - 1);
+            let e_end = wp * sh.eq_pub_p.at(t_end);
+            add_delta_folded(t_end * SLOTS_PER_PERM + SLOT_OUT0, e_end * gp[0]);
+            add_delta_folded(t_end * SLOTS_PER_PERM + SLOT_OUT1, e_end * gp[1]);
+
+            let t_m0 = base_t;
+            let e_m0 = wp * sh.eq_pub_p.at(t_m0);
+            add_delta_folded(t_m0 * SLOTS_PER_PERM + 0, e_m0 * gp[2]);
+            add_delta_folded(t_m0 * SLOTS_PER_PERM + 1, e_m0 * gp[3]);
+            add_delta_folded(t_m0 * SLOTS_PER_PERM + 6, e_m0 * gp[4]);
+            add_delta_folded(t_m0 * SLOTS_PER_PERM + 7, e_m0 * gp[5]);
+            add_delta_folded(t_m0 * SLOTS_PER_PERM + 8, e_m0 * gp[6]);
+            add_delta_folded(t_m0 * SLOTS_PER_PERM + 9, e_m0 * gp[7]);
+
+            let t_m1 = base_t + 93;
+            let e_m1 = wp * sh.eq_pub_p.at(t_m1);
+            add_delta_folded(t_m1 * SLOTS_PER_PERM + 0, e_m1 * gp[8]);
+            add_delta_folded(t_m1 * SLOTS_PER_PERM + 1, e_m1 * gp[9]);
+            add_delta_folded(t_m1 * SLOTS_PER_PERM + 6, e_m1 * gp[10]);
+            add_delta_folded(t_m1 * SLOTS_PER_PERM + SLOT_PREV0, e_m1 * gp[10]);
+            add_delta_folded(t_m1 * SLOTS_PER_PERM + 7, e_m1 * gp[11]);
+            add_delta_folded(t_m1 * SLOTS_PER_PERM + SLOT_PREV1, e_m1 * gp[11]);
+
+            for off in (77..77 + LAYER_HEIGHT).chain(170..170 + LAYER_HEIGHT) {
+                let tm = base_t + off;
+                let em = wp * sh.eq_pub_p.at(tm) * gp[11];
+                add_delta_folded(tm * SLOTS_PER_PERM + SLOT_SEL45, em);
+                add_delta_folded(tm * SLOTS_PER_PERM + SLOT_SEL67, em);
+            }
+        }
+        let dt_p1 = t_p1.elapsed();
+
+        // Rounds `2..mu`: fused AVX-512 `E256x4` in-place fold + next-round `(g0, gx)` (halves DRAM passes!)
+        let t_rem = std::time::Instant::now();
+        let mut half = quarter >> 1;
+        // Pre-evaluate Round 2 `(g0, gx)` once, then fuse every fold with the NEXT round's `(g0, gx)`!
+        let mut next_g0_gx: Option<(E256, E256)> = None;
+        for round_idx in 2..mu {
+            let (g0, gx) = if let Some(pair) = next_g0_gx.take() {
+                pair
+            } else if half >= 2048 {
+                let (wl, wh) = w_cur[..2 * half].split_at(half);
+                let (ql, qh) = q_cur[..2 * half].split_at(half);
+                wl.par_chunks(4096)
+                    .zip(wh.par_chunks(4096))
+                    .zip(ql.par_chunks(4096).zip(qh.par_chunks(4096)))
+                    .map(|((wlc, whc), (qlc, qhc))| {
+                        let mut a0 = E256x4::ZERO;
+                        let mut ax = E256x4::ZERO;
+                        let mut i = 0;
+                        while i + 4 <= wlc.len() {
+                            let w0 = E256x4::from_slice(&wlc[i..]);
+                            let w1 = E256x4::from_slice(&whc[i..]);
+                            let q0 = E256x4::from_slice(&qlc[i..]);
+                            let q1 = E256x4::from_slice(&qhc[i..]);
+                            let wx = w0.add(w0.add(w1).times_x());
+                            let qx = q0.add(q0.add(q1).times_x());
+                            a0 = a0.mul_acc(w0, q0);
+                            ax = ax.mul_acc(wx, qx);
+                            i += 4;
+                        }
+                        (a0.hsum(), ax.hsum())
+                    })
+                    .reduce(|| (E256::ZERO, E256::ZERO), |a, b| (a.0 + b.0, a.1 + b.1))
+            } else {
+                let (mut a0, mut ax) = (E256::ZERO, E256::ZERO);
+                for i in 0..half {
+                    let (w0, w1) = (w_cur[i], w_cur[i + half]);
+                    let (q0, q1) = (q_cur[i], q_cur[i + half]);
+                    a0 += w0 * q0;
+                    ax += (w0 + (w0 + w1).times_x()) * (q0 + (q0 + q1).times_x());
+                }
+                (a0, ax)
+            };
+            let msg = Deg2Msg { g0, gx };
+            tr.absorb_e256(msg.g0);
+            tr.absorb_e256(msg.gx);
+            combine_sc.push(msg);
+            let chal = tr.challenge_e256();
+            running_claim = msg.eval(running_claim, chal);
+            r_claim.push(chal);
+
+            let c4 = E256x4::splat(chal);
+            if half >= 8192 && round_idx + 1 < mu {
+                // Fused fold + next-round `(g0, gx)` in ONE pass over `w_cur[..2*half]` & `q_cur[..2*half]`!
+                let half2 = half >> 1;
+                let (w_lo, w_hi) = w_cur[..2 * half].split_at_mut(half);
+                let (w_ll, w_lh) = w_lo.split_at_mut(half2);
+                let (w_hl, w_hh) = w_hi.split_at(half2);
+                let (q_lo, q_hi) = q_cur[..2 * half].split_at_mut(half);
+                let (q_ll, q_lh) = q_lo.split_at_mut(half2);
+                let (q_hl, q_hh) = q_hi.split_at(half2);
+
+                let pair = w_ll
+                    .par_chunks_mut(4096)
+                    .zip(w_lh.par_chunks_mut(4096))
+                    .zip(w_hl.par_chunks(4096).zip(w_hh.par_chunks(4096)))
+                    .zip(
+                        q_ll.par_chunks_mut(4096)
+                            .zip(q_lh.par_chunks_mut(4096))
+                            .zip(q_hl.par_chunks(4096).zip(q_hh.par_chunks(4096))),
+                    )
+                    .map(|(((w0c, w1c), (w2c, w3c)), ((q0c, q1c), (q2c, q3c)))| {
+                        let mut a0 = E256x4::ZERO;
+                        let mut ax = E256x4::ZERO;
+                        let mut i = 0;
+                        while i + 4 <= w0c.len() {
+                            let w0 = E256x4::from_slice(&w0c[i..]);
+                            let w2 = E256x4::from_slice(&w2c[i..]);
+                            let nw0 = w0.mul_acc(w0.add(w2), c4);
+                            nw0.write_slice(&mut w0c[i..]);
+
+                            let w1 = E256x4::from_slice(&w1c[i..]);
+                            let w3 = E256x4::from_slice(&w3c[i..]);
+                            let nw1 = w1.mul_acc(w1.add(w3), c4);
+                            nw1.write_slice(&mut w1c[i..]);
+
+                            let q0 = E256x4::from_slice(&q0c[i..]);
+                            let q2 = E256x4::from_slice(&q2c[i..]);
+                            let nq0 = q0.mul_acc(q0.add(q2), c4);
+                            nq0.write_slice(&mut q0c[i..]);
+
+                            let q1 = E256x4::from_slice(&q1c[i..]);
+                            let q3 = E256x4::from_slice(&q3c[i..]);
+                            let nq1 = q1.mul_acc(q1.add(q3), c4);
+                            nq1.write_slice(&mut q1c[i..]);
+
+                            let nwx = nw0.add(nw0.add(nw1).times_x());
+                            let nqx = nq0.add(nq0.add(nq1).times_x());
+                            a0 = a0.mul_acc(nw0, nq0);
+                            ax = ax.mul_acc(nwx, nqx);
+                            i += 4;
+                        }
+                        (a0.hsum(), ax.hsum())
+                    })
+                    .reduce(|| (E256::ZERO, E256::ZERO), |a, b| (a.0 + b.0, a.1 + b.1));
+                next_g0_gx = Some(pair);
+            } else if half >= 4096 {
+                let (wl, wh) = w_cur[..2 * half].split_at_mut(half);
+                let (ql, qh) = q_cur[..2 * half].split_at_mut(half);
+                wl.par_chunks_mut(4096)
+                    .zip(wh.par_chunks(4096))
+                    .zip(ql.par_chunks_mut(4096).zip(qh.par_chunks(4096)))
+                    .for_each(|((wlc, whc), (qlc, qhc))| {
+                        let mut i = 0;
+                        while i + 4 <= wlc.len() {
+                            let w0 = E256x4::from_slice(&wlc[i..]);
+                            let w1 = E256x4::from_slice(&whc[i..]);
+                            w0.mul_acc(w0.add(w1), c4).write_slice(&mut wlc[i..]);
+                            let q0 = E256x4::from_slice(&qlc[i..]);
+                            let q1 = E256x4::from_slice(&qhc[i..]);
+                            q0.mul_acc(q0.add(q1), c4).write_slice(&mut qlc[i..]);
+                            i += 4;
+                        }
+                    });
+            } else {
+                for i in 0..half {
+                    w_cur[i] = w_cur[i] + (w_cur[i] + w_cur[i + half]) * chal;
+                    q_cur[i] = q_cur[i] + (q_cur[i] + q_cur[i + half]) * chal;
+                }
+            }
+            half >>= 1;
+        }
+
+        let v_claim = q_cur[0];
+        debug_assert_eq!(
+            w_cur[0] * v_claim,
+            running_claim,
+            "direct single combine_sc terminal mismatch!"
+        );
+        if std::env::var_os("KWARP_PROF").is_some() && mu >= 22 {
+            eprintln!(
+                "    [PROF COMBINE-SC] p0_quad={:.1}ms p1_mat={:.1}ms rem={:.1}ms total={:.1}ms",
+                dt_p0.as_secs_f64() * 1e3,
+                dt_p1.as_secs_f64() * 1e3,
+                t_rem.elapsed().as_secs_f64() * 1e3,
+                t_all.elapsed().as_secs_f64() * 1e3,
+            );
+        }
+        (combine_sc, r_claim, v_claim)
+    }
 }
 
 /// Prove ALL `M = 2^{m_log}` batches (`M = 8`) in ONE single `(b + m_log)`-height Depth-12 Standard

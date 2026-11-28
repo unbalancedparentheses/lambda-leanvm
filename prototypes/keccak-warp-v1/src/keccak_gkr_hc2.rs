@@ -1438,6 +1438,70 @@ pub fn pack_products_segment(
     }
 }
 
+/// Fast AVX-512 GFNI `pack_products` for BOTH segments (`seg in 0..2`) sharing ONE `ProductSums256`
+/// kernel & ONE Rayon pass when `lam0 == lam1` (`d >= 1`, 11 of 12 GKR layers!).
+pub fn pack_products_both_segments(
+    bw: &BlockWitness,
+    layer: usize,
+    lam: &[E256],
+    eq_b0: &[E256],
+    eq_b1: &[E256],
+) -> [[E256; PRODUCT_BITS]; PACKS] {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "gfni"
+    ))]
+    {
+        let kernel = ProductSums256::new(lam);
+        let nb = bw.n_blocks;
+        let sums: Vec<E256> = (0..(2 * nb))
+            .into_par_iter()
+            .fold(
+                || (kernel.scratch(), AdvanceScratch::new(), vec![E256::ZERO; P1_PAYLOAD_BITS]),
+                |(mut scratch, mut adv, mut acc), task| {
+                    let seg = task / nb;
+                    let g = task % nb;
+                    kernel.block_sums(&mut scratch, bw.block_into(layer, seg, g, &mut adv));
+                    let eq_val = if seg == 0 { eq_b0[g] } else { eq_b1[g] };
+                    let eq4 = E256x4::splat(eq_val);
+                    let mut i = 0;
+                    while i + 4 <= P1_PAYLOAD_BITS {
+                        let cur = E256x4::from_slice(&acc[i..]);
+                        let v = E256x4::from_slice(&scratch.out[i..]);
+                        cur.mul_acc(eq4, v).write_slice(&mut acc[i..]);
+                        i += 4;
+                    }
+                    (scratch, adv, acc)
+                },
+            )
+            .map(|(_, _, acc)| acc)
+            .reduce(
+                || vec![E256::ZERO; P1_PAYLOAD_BITS],
+                |mut a, b| {
+                    for i in 0..P1_PAYLOAD_BITS {
+                        a[i] += b[i];
+                    }
+                    a
+                },
+            );
+        let arr: &[E256; P1_PAYLOAD_BITS] = sums.as_slice().try_into().unwrap();
+        p1_coefficients(arr)
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "gfni"
+    )))]
+    {
+        let p0 = pack_products_segment_portable(bw, layer, 0, lam, eq_b0);
+        let p1 = pack_products_segment_portable(bw, layer, 1, lam, eq_b1);
+        core::array::from_fn(|q| core::array::from_fn(|deg| p0[q][deg] + p1[q][deg]))
+    }
+}
+
 // =============================================================================
 // 4. Phase 2: 24-Point GF(2^8) CRT + AVX-512 GFNI `SkipBlock256` (`SKIP = 4`)
 // =============================================================================
@@ -2067,6 +2131,86 @@ pub fn skip_mixed_segment(
     skip_mixed_segment_portable(bw, layer, seg, pos_weights, eq_groups, mu_at_tau)
 }
 
+/// Fast AVX-512 `GFNI` `skip_mixed` (`SKIP = 4`) for BOTH segments sharing ONE `SkipWeights256`
+/// & ONE Rayon pass when `lam0 == lam1` (`d >= 1`, 11 of 12 GKR layers!).
+pub fn skip_mixed_both_segments(
+    bw: &BlockWitness,
+    layer: usize,
+    lam: &[E256],
+    eq_g0: &[E256],
+    eq_g1: &[E256],
+    pb_opt: Option<&PowerBasis256>,
+    eval_s: &PolyEval256,
+    eval_s_hi: &PolyEval256,
+    mu_at_tau: &[E256; 16],
+) -> [E256; MIXED] {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "gfni"
+    ))]
+    if let Some(pb) = pb_opt {
+        let weights_poly: Vec<[u64; 4]> = lam[..BITS].iter().map(|&w| pb.to_poly(w)).collect();
+        let sw = skip_gfni_256::SkipWeights256::new(&weights_poly);
+        let nb = bw.n_blocks;
+        let v = (0..(2 * nb))
+            .into_par_iter()
+            .fold(
+                || {
+                    (
+                        skip_gfni_256::SkipScratch256::new(),
+                        AdvanceScratch::new(),
+                        vec![E256::ZERO; MIXED],
+                    )
+                },
+                |(mut sc, mut adv, mut acc), task| {
+                    let seg = task / nb;
+                    let g = task % nb;
+                    sc.run(&sw, bw.block_into(layer, seg, g, &mut adv));
+                    let eq_groups = if seg == 0 { eq_g0 } else { eq_g1 };
+                    for half in 0..2 {
+                        let eq_h = eq_groups[2 * g + half];
+                        let eq4 = E256x4::splat(eq_h);
+                        let mut i = 0;
+                        while i + 4 <= MIXED {
+                            let vals = core::array::from_fn(|k| {
+                                let sl = skip_slot(half, i + k);
+                                eval_s.eval3(&sc.sums_lo[sl]) + eval_s_hi.eval3(&sc.sums_hi[sl])
+                            });
+                            let cur = E256x4::from_slice(&acc[i..]);
+                            cur.mul_acc(eq4, E256x4::from_array(vals))
+                                .write_slice(&mut acc[i..]);
+                            i += 4;
+                        }
+                        while i < MIXED {
+                            let sl = skip_slot(half, i);
+                            let v =
+                                eval_s.eval3(&sc.sums_lo[sl]) + eval_s_hi.eval3(&sc.sums_hi[sl]);
+                            acc[i] += eq_h * v;
+                            i += 1;
+                        }
+                    }
+                    (sc, adv, acc)
+                },
+            )
+            .map(|(_, _, acc)| acc)
+            .reduce(
+                || vec![E256::ZERO; MIXED],
+                |mut a, b| {
+                    for i in 0..MIXED {
+                        a[i] += b[i];
+                    }
+                    a
+                },
+            );
+        return v.try_into().unwrap();
+    }
+    let m0 = skip_mixed_segment(bw, layer, 0, lam, eq_g0, pb_opt, eval_s, eval_s_hi, mu_at_tau);
+    let m1 = skip_mixed_segment(bw, layer, 1, lam, eq_g1, pb_opt, eval_s, eval_s_hi, mu_at_tau);
+    core::array::from_fn(|i| m0[i] + m1[i])
+}
+
 /// Apply an arbitrary `F_2`-linear `E256 -> E256` map given by `32 x 32` GFNI 8×8 bit matrices
 /// to 64 `E256` values in-place using AVX-512 `GFNI` (`1.8 ns/E256`, 20× faster than `256 KiB` LUT!).
 #[cfg(all(
@@ -2619,7 +2763,9 @@ pub struct ScratchE256 {
 impl ScratchE256 {
     pub fn new(n_blocks: usize) -> Self {
         let rows_a = 2 * 2 * n_blocks; // 2 segments * 2 groups/block
-        let rows_b = (rows_a / 2).max(4);
+        // Pass 0 always fuses 2 rounds (`factor = 4`) whenever `rows_per_seg >= 4`, so `buf_b`
+        // only ever needs `rows_a / 4` rows (`-200 MiB` Peak RSS at `b = 21`!).
+        let rows_b = (rows_a / 4).max(4);
         let buf_a = unsafe { alloc_thp_uninit::<E256x4>(rows_a * ROW_CHUNKS) };
         let buf_b = unsafe { alloc_thp_uninit::<E256x4>(rows_b * ROW_CHUNKS) };
         Self { buf_a, buf_b }
@@ -2699,11 +2845,15 @@ pub fn prove_layer_hc2(
     let eq_b0: Vec<E256> = eq_blocks_base.iter().map(|&e| seg0_w * e).collect();
     let eq_b1: Vec<E256> = eq_blocks_base.iter().map(|&e| seg1_w * e).collect();
 
-    let per_pack_0 = pack_products_segment(bw, d, 0, lam0, &eq_b0);
-    let per_pack_1 = pack_products_segment(bw, d, 1, lam1, &eq_b1);
-    let per_pack: [[E256; PRODUCT_BITS]; PACKS] = core::array::from_fn(|q| {
-        core::array::from_fn(|deg| per_pack_0[q][deg] + per_pack_1[q][deg])
-    });
+    let per_pack: [[E256; PRODUCT_BITS]; PACKS] = if d == 0 {
+        let per_pack_0 = pack_products_segment(bw, d, 0, lam0, &eq_b0);
+        let per_pack_1 = pack_products_segment(bw, d, 1, lam1, &eq_b1);
+        core::array::from_fn(|q| {
+            core::array::from_fn(|deg| per_pack_0[q][deg] + per_pack_1[q][deg])
+        })
+    } else {
+        pack_products_both_segments(bw, d, lam0, &eq_b0, &eq_b1)
+    };
 
     let eq_in_block = eq_table_lsb(&r_cur_lsb[..SKIP + 1]); // len 32
     let g_poly: [E256; PRODUCT_BITS] = core::array::from_fn(|deg| {
@@ -2757,12 +2907,29 @@ pub fn prove_layer_hc2(
         tau128 = tau128.square();
     } // tau^{128}
     let eval_s_hi = PolyEval256::new_scaled(tau, 22, tau128);
-    let mixed_0 = skip_mixed_segment(bw, d, 0, lam0, &eq_g0, pb.as_ref(), &eval_s, &eval_s_hi, &w_next);
-    let mixed_1 = skip_mixed_segment(bw, d, 1, lam1, &eq_g1, pb.as_ref(), &eval_s, &eval_s_hi, &w_next);
+    let mixed_tot = if d == 0 {
+        let mixed_0 =
+            skip_mixed_segment(bw, d, 0, lam0, &eq_g0, pb.as_ref(), &eval_s, &eval_s_hi, &w_next);
+        let mixed_1 =
+            skip_mixed_segment(bw, d, 1, lam1, &eq_g1, pb.as_ref(), &eval_s, &eval_s_hi, &w_next);
+        core::array::from_fn(|i| mixed_0[i] + mixed_1[i])
+    } else {
+        skip_mixed_both_segments(
+            bw,
+            d,
+            lam0,
+            &eq_g0,
+            &eq_g1,
+            pb.as_ref(),
+            &eval_s,
+            &eval_s_hi,
+            &w_next,
+        )
+    };
 
     let mut sums = vec![E256::ZERO; TERNARY];
     for (slot_i, p_idx) in mixed_points().into_iter().enumerate() {
-        sums[p_idx] = mixed_0[slot_i] + mixed_1[slot_i];
+        sums[p_idx] = mixed_tot[slot_i];
     }
     for q in 0..GROUP {
         sums[ternary_idx(q)] = binary[q];

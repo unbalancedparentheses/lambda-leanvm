@@ -32,6 +32,9 @@ pub enum L0CodeMode {
     /// HyperWARP-inspired Dual-Rate Compact Rate-`1/2` (`log_inv_rate = 1`, `k0 = 4`, `16` lanes = `128 B`
     /// input leaf!) at L0 switching to Rate-`1/4` in WHIR L1+ — optimized for fast PQ Merkle-Wrap!
     BinaryRsDualRateCompact,
+    /// Compact Rate-`1/4` (`log_inv_rate = 2`, `k0 = 5`, `32` lanes = `256 B` K-leaf!) at L0
+    /// jumping straight to Rate-`1/32` at WHIR L1 — minimizes Single-Commit PQ-Wrapped proof size!
+    BinaryRsQuarterCompact,
 }
 
 impl L0CodeMode {
@@ -41,6 +44,7 @@ impl L0CodeMode {
             L0CodeMode::Factor641BinaryFrsCapacity => 1,
             L0CodeMode::BinaryRsHalfJohnson => 2,
             L0CodeMode::BinaryRsDualRateCompact => 3,
+            L0CodeMode::BinaryRsQuarterCompact => 4,
         }
     }
 
@@ -50,6 +54,7 @@ impl L0CodeMode {
             1 => Ok(L0CodeMode::Factor641BinaryFrsCapacity),
             2 => Ok(L0CodeMode::BinaryRsHalfJohnson),
             3 => Ok(L0CodeMode::BinaryRsDualRateCompact),
+            4 => Ok(L0CodeMode::BinaryRsQuarterCompact),
             _ => Err(CodecError::InvalidLength),
         }
     }
@@ -60,6 +65,7 @@ impl L0CodeMode {
             L0CodeMode::Factor641BinaryFrsCapacity => "Factor-641 Binary-FRS (Capacity)",
             L0CodeMode::BinaryRsHalfJohnson => "Dual-Rate Binary-RS Rate-1/2 (k0=6)",
             L0CodeMode::BinaryRsDualRateCompact => "Dual-Rate Compact Rate-1/2 (k0=4)",
+            L0CodeMode::BinaryRsQuarterCompact => "Compact Binary-RS Rate-1/4 (k0=5)",
         }
     }
 }
@@ -203,6 +209,9 @@ impl WhirConfig {
             if level == 0 && cur_rate == 1 {
                 // Dual-Rate transition: bulk L0 Rate `1/2` -> WHIR L1 Rate `1/4` (`rem_mu >= 20`) or `1/8`!
                 cur_rate = if rem_mu >= 20 { 2 } else { 3 };
+            } else if level == 0 && cur_rate == 2 && rem_mu >= 20 {
+                // Prevent 2–4 GiB L1 `E256` Rate-1/32 explosion at `mu = 27`: step `1/4 -> 1/8` at L1, then `+3`!
+                cur_rate = 3;
             } else {
                 cur_rate += 3;
             }
@@ -252,6 +261,12 @@ impl WhirConfig {
                 let k0 = 4.min(mu.saturating_sub(2)).max(1);
                 let mut cfg = Self::derive_rs_ex(mu, k0, 1, security, l0_base_field, extra_queries);
                 cfg.l0_mode = L0CodeMode::BinaryRsDualRateCompact;
+                cfg
+            }
+            L0CodeMode::BinaryRsQuarterCompact => {
+                let k0 = 5.min(mu.saturating_sub(2)).max(1);
+                let mut cfg = Self::derive_rs_ex(mu, k0, 2, security, l0_base_field, extra_queries);
+                cfg.l0_mode = L0CodeMode::BinaryRsQuarterCompact;
                 cfg
             }
             L0CodeMode::Factor641BinaryFrsCapacity => {
@@ -446,14 +461,96 @@ fn novel_eval_k(coeffs: &[E256], what: &[K]) -> E256 {
         .fold(E256::ZERO, |acc, (&p, &b)| acc + p * b)
 }
 
-/// `X * H` in the novel basis (`whir.rs#L366-L381`):
+/// Block-parallel `X * H` in the novel basis (`whir.rs#L366-L381`):
 /// `X * X_c = sum_{j < t} A_j X_{c & !((1<<j)-1)} + A_t X_{c+1}` where `t = c.trailing_ones()`.
+///
+/// Exploits exact power-of-2 block locality (`B = 4096`): 4095/4096 elements stay strictly inside
+/// their own L2-hot `4096`-element block, parallelizing across all 32 threads with a `t=0` / `t=1`
+/// fast path (`50%` zero-mul, `25%` 1-mul!) + tiny `<= 512`-entry boundary fixup!
 fn times_x_novel(coeffs: &[E256], roots: &[K]) -> Vec<E256> {
     let a: Vec<K> = (0..roots.len() - 1)
         .map(|i| roots[i + 1] * roots[i].square().inv())
         .collect();
-    let mut out = vec![E256::ZERO; coeffs.len() + 1];
-    for (c, &h) in coeffs.iter().enumerate() {
+    let n = coeffs.len();
+    const B: usize = 4096;
+    if n < 2 * B {
+        let mut out = vec![E256::ZERO; n + 1];
+        let a0 = a[0];
+        for (c, &h) in coeffs.iter().enumerate() {
+            if (c & 1) == 0 {
+                out[c + 1] += h;
+            } else if (c & 3) == 1 {
+                out[c] += h;
+                out[c + 1] += h * a0;
+            } else {
+                let t = c.trailing_ones() as usize;
+                let mut prod = K::ONE;
+                for (j, &aj) in a.iter().enumerate().take(t) {
+                    out[c & !((1 << j) - 1)] += h * prod;
+                    prod *= aj;
+                }
+                out[c + 1] += h * prod;
+            }
+        }
+        return out;
+    }
+
+    let a0 = a[0];
+    let mut out: Vec<E256> = unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(n + 1) };
+    out[n] = E256::ZERO;
+    let n_full = n / B;
+    // Process all `n_full` complete `4096`-element blocks in parallel (`local in 0..B-1` strictly local!)
+    out[..n_full * B]
+        .par_chunks_mut(B)
+        .enumerate()
+        .for_each(|(blk, dst)| {
+            dst.fill(E256::ZERO);
+            let src = &coeffs[blk * B..(blk + 1) * B];
+            for local in 0..(B - 1) {
+                let h = src[local];
+                if (local & 1) == 0 {
+                    dst[local + 1] += h;
+                } else if (local & 3) == 1 {
+                    dst[local] += h;
+                    dst[local + 1] += h * a0;
+                } else {
+                    let t = local.trailing_ones() as usize;
+                    let mut prod = K::ONE;
+                    for (j, &aj) in a.iter().enumerate().take(t) {
+                        dst[local & !((1 << j) - 1)] += h * prod;
+                        prod *= aj;
+                    }
+                    dst[local + 1] += h * prod;
+                }
+            }
+        });
+    // Tail partial block `[n_full * B .. n)` (len `< B`, so every `t < 12`, strictly local into `out[n_full * B ..= n]`!)
+    let tail_start = n_full * B;
+    if tail_start < n {
+        let dst = &mut out[tail_start..=n];
+        dst.fill(E256::ZERO);
+        let src = &coeffs[tail_start..n];
+        for (local, &h) in src.iter().enumerate() {
+            if (local & 1) == 0 {
+                dst[local + 1] += h;
+            } else if (local & 3) == 1 {
+                dst[local] += h;
+                dst[local + 1] += h * a0;
+            } else {
+                let t = local.trailing_ones() as usize;
+                let mut prod = K::ONE;
+                for (j, &aj) in a.iter().enumerate().take(t) {
+                    dst[local & !((1 << j) - 1)] += h * prod;
+                    prod *= aj;
+                }
+                dst[local + 1] += h * prod;
+            }
+        }
+    }
+    // Tiny sequential boundary fixup (`<= 512` elements `c = (blk + 1) * B - 1`)!
+    for blk in 0..n_full {
+        let c = (blk + 1) * B - 1;
+        let h = coeffs[c];
         let t = c.trailing_ones() as usize;
         let mut prod = K::ONE;
         for (j, &aj) in a.iter().enumerate().take(t) {
@@ -463,6 +560,93 @@ fn times_x_novel(coeffs: &[E256], roots: &[K]) -> Vec<E256> {
         out[c + 1] += h * prod;
     }
     out
+}
+
+/// Exact adjoint `M_X^T * e` of `times_x_novel` restricted to `[0..e.len())`:
+/// `<e, (M_X * h)[..L]> == <M_X^T * e, h>` for every `h` of length `L`!
+/// Embarrassingly parallel across all 32 threads (every output index `c` is completely independent!).
+fn times_x_novel_transpose(e: &[E256], roots: &[K]) -> Vec<E256> {
+    let a: Vec<K> = (0..roots.len() - 1)
+        .map(|i| roots[i + 1] * roots[i].square().inv())
+        .collect();
+    let n = e.len();
+    let a0 = a[0];
+    if n < 8192 {
+        let mut out = vec![E256::ZERO; n];
+        for c in 0..n {
+            if (c & 1) == 0 {
+                out[c] = if c + 1 < n { e[c + 1] } else { E256::ZERO };
+            } else if (c & 3) == 1 {
+                let mut acc = e[c];
+                if c + 1 < n {
+                    acc += e[c + 1] * a0;
+                }
+                out[c] = acc;
+            } else {
+                let t = c.trailing_ones() as usize;
+                let mut acc = E256::ZERO;
+                let mut prod = K::ONE;
+                for (j, &aj) in a.iter().enumerate().take(t) {
+                    acc += e[c & !((1 << j) - 1)] * prod;
+                    prod *= aj;
+                }
+                if c + 1 < n {
+                    acc += e[c + 1] * prod;
+                }
+                out[c] = acc;
+            }
+        }
+        return out;
+    }
+    let mut out: Vec<E256> = unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(n) };
+    out.par_chunks_mut(4096)
+        .enumerate()
+        .for_each(|(cid, dst)| {
+            let base = cid * 4096;
+            for (local, slot) in dst.iter_mut().enumerate() {
+                let c = base + local;
+                if (c & 1) == 0 {
+                    *slot = if c + 1 < n { e[c + 1] } else { E256::ZERO };
+                } else if (c & 3) == 1 {
+                    let mut acc = e[c];
+                    if c + 1 < n {
+                        acc += e[c + 1] * a0;
+                    }
+                    *slot = acc;
+                } else {
+                    let t = c.trailing_ones() as usize;
+                    let mut acc = E256::ZERO;
+                    let mut prod = K::ONE;
+                    for (j, &aj) in a.iter().enumerate().take(t) {
+                        acc += e[c & !((1 << j) - 1)] * prod;
+                        prod *= aj;
+                    }
+                    if c + 1 < n {
+                        acc += e[c + 1] * prod;
+                    }
+                    *slot = acc;
+                }
+            }
+        });
+    out
+}
+
+/// Serial AVX-512 `E256x4::mul_k4` dot product (used inside chunk-parallel loops).
+#[inline(always)]
+fn dot_e256_k_seq(e: &[E256], f: &[K]) -> E256 {
+    debug_assert_eq!(e.len(), f.len());
+    let mut acc = E256x4::ZERO;
+    let mut i = 0;
+    while i + 4 <= e.len() {
+        acc = acc.add(E256x4::from_slice(&e[i..]).mul_k4([f[i], f[i + 1], f[i + 2], f[i + 3]]));
+        i += 4;
+    }
+    let mut s = acc.hsum();
+    while i < e.len() {
+        s += e[i] * f[i];
+        i += 1;
+    }
+    s
 }
 
 /// `X * H` in the monomial basis (`sum_c h_c X^c`): exact 1-slot right shift (ZERO field muls!).
@@ -813,6 +997,7 @@ pub fn prove_whir_decider_with_inputs(
         &acc.claim.point,
         acc.claim.value,
         cur_lanes,
+        None,
         &acc.tree,
         &acc.leaf_bytes,
         streaming_src,
@@ -821,7 +1006,13 @@ pub fn prove_whir_decider_with_inputs(
 }
 
 /// Run the terminal multi-level Affine-Combiner WHIR prover directly on a `K`-valued committed
-/// witness (`cfg.l0_base_field == true`, 4× smaller L0 leaves — used by `merkle_wrap`!).
+/// witness (`cfg.l0_base_field == true`, 4× smaller L0 leaves — used by BOTH `merkle_wrap` AND
+/// Single-Commit Direct `leanXMSS`!).
+///
+/// Key Milestone 12 upgrades:
+/// - Runs Level 0 Round 0 **directly on base-field `K` (`committed_k.witness`)** using `times_x_novel_k`
+///   and `E256x4::mul_k4` — ZERO `4.00 GiB` `E256` `cur_lanes` copy (`4×` faster L0 Round 0 & `-3 GiB` RAM!).
+/// - Supports **Zero-Store Streaming L0 Open** when `committed_k.codeword_cols` is empty (`commit_witness_rs_no_store`)!
 pub fn prove_whir_decider_k(
     cfg: &WhirConfig,
     ntt: &AdditiveNtt,
@@ -831,26 +1022,15 @@ pub fn prove_whir_decider_k(
     tr: &mut Transcript,
 ) -> WhirProof {
     assert!(cfg.l0_base_field);
-    let k0 = cfg.folds[0];
-    let lanes0 = 1usize << k0;
-    let msg_len0 = 1usize << (cfg.mu - k0);
     assert_eq!(committed_k.witness.len(), 1 << cfg.mu);
-    let cur_lanes: Vec<Vec<E256>> = (0..lanes0)
-        .into_par_iter()
-        .map(|m| {
-            committed_k.witness[m * msg_len0..(m + 1) * msg_len0]
-                .iter()
-                .map(|&v| E256::from(v))
-                .collect()
-        })
-        .collect();
     prove_whir_decider_core(
         cfg,
         ntt,
         &committed_k.claim.root,
         point,
         value,
-        cur_lanes,
+        Vec::new(),
+        Some(committed_k.witness.as_slice()),
         &committed_k.tree,
         committed_k.leaf_bytes_slice(),
         None,
@@ -865,6 +1045,7 @@ fn prove_whir_decider_core(
     point0: &[E256],
     value0: E256,
     mut cur_lanes: Vec<Vec<E256>>,
+    l0_witness_k: Option<&[K]>,
     l0_tree: &MerkleTree,
     l0_leaf_bytes: &[u8],
     l0_streaming: Option<(&[CommittedInput], &[E256], usize)>,
@@ -915,12 +1096,236 @@ fn prove_whir_decider_core(
         let mut fold_msgs = Vec::with_capacity(k);
         let mut rounds = Vec::with_capacity(k);
 
+        // **Milestone 12 Adjoint-Power L0 Collapse** (for base-field `K` L0, BOTH Additive-RS & FRS!):
+        // Instead of `2^k - 1 = 63` `times_x_novel` calls and `6.5 GiB` of `cur_lanes` allocations:
+        //   1. Compute `D[m][d] = <(M_X^T)^d * eq_m, P_m>` ONCE (`d = 0..=zeros(m)`), reading `K` lanes!
+        //   2. Run ALL `k` affine fold rounds in `10 us` purely on `D[m][d]` (`448` scalars)!
+        //   3. Reconstruct `folded = sum_m C_m(X) * P_m(X)` via Horner in `X` (`k = 6` `times_x` calls
+        //      on ONE single `64 MiB` buffer, ZERO `2.00 GiB` `cur_lanes` allocation -> `10×` faster!!).
+        let folded = if level == 0 && cur_lanes.is_empty() {
+            let wk = l0_witness_k.expect("l0_witness_k required when cur_lanes is empty");
+            let lanes0 = 1usize << k;
+            let eq_m = l0_eq_msg.as_ref().unwrap();
+            let t_l0 = std::time::Instant::now();
+
+            // Step 1: Compute `D[m][d]` for `d = 0..=k` (chunked over `4096` so `e_sl[chunk]` stays
+            // L2-hot and is read ONCE across all active lanes instead of `36×` from DRAM!)
+            let mut d_table = vec![vec![E256::ZERO; k + 1]; lanes0];
+            let mut e_owned: Vec<E256> = Vec::new();
+            for d in 0..=k {
+                let active: Vec<usize> = (0..lanes0)
+                    .filter(|&m| k - (m.count_ones() as usize) >= d)
+                    .collect();
+                if active.is_empty() {
+                    break;
+                }
+                let eff_len = if is_l0_frs {
+                    msg_len.saturating_sub(d)
+                } else {
+                    msg_len
+                };
+                if eff_len == 0 {
+                    continue;
+                }
+                let e_sl: &[E256] = if is_l0_frs {
+                    &eq_m[d..d + eff_len]
+                } else {
+                    if d == 1 {
+                        e_owned = times_x_novel_transpose(eq_m, &subspace.roots);
+                    } else if d > 1 {
+                        e_owned = times_x_novel_transpose(&e_owned, &subspace.roots);
+                    }
+                    if d == 0 { eq_m } else { &e_owned }
+                };
+                if eff_len >= 8192 {
+                    let n_act = active.len();
+                    let vals = e_sl
+                        .par_chunks(4096)
+                        .enumerate()
+                        .fold(
+                            || vec![E256::ZERO; n_act],
+                            |mut acc, (cid, ec)| {
+                                let base = cid * 4096;
+                                let clen = ec.len();
+                                for (ai, &m) in active.iter().enumerate() {
+                                    let row = &wk[m * msg_len + base..m * msg_len + base + clen];
+                                    acc[ai] += dot_e256_k_seq(ec, row);
+                                }
+                                acc
+                            },
+                        )
+                        .reduce(
+                            || vec![E256::ZERO; n_act],
+                            |mut a, b| {
+                                for i in 0..n_act {
+                                    a[i] += b[i];
+                                }
+                                a
+                            },
+                        );
+                    for (&m, v) in active.iter().zip(vals) {
+                        d_table[m][d] = v;
+                    }
+                } else {
+                    for &m in &active {
+                        let row = &wk[m * msg_len..m * msg_len + eff_len];
+                        d_table[m][d] = dot_e256_k_seq(e_sl, row);
+                    }
+                }
+            }
+            drop(e_owned);
+            let dt_dots = t_l0.elapsed().as_secs_f64() * 1e3;
+
+            // Step 2: Run all `k` affine fold rounds on `d_table` in `< 20 us`!
+            let mut cur_d = d_table;
+            for r_idx in 0..k {
+                let half = cur_d.len() / 2;
+                let max_d = k - r_idx;
+                let wl = l0_w_lane.as_ref().unwrap();
+                let mut u0 = E256::ZERO;
+                let mut w = E256::ZERO;
+                let mut c0 = E256::ZERO;
+                let mut c1 = E256::ZERO;
+                for m in 0..half {
+                    let w0s = wl[2 * m];
+                    let w1s = wl[2 * m + 1];
+                    u0 += w0s * cur_d[2 * m + 1][0];
+                    w += (w0s + w1s) * cur_d[2 * m][0];
+                    c0 += w0s * cur_d[2 * m][1];
+                    c1 += w1s * cur_d[2 * m][1];
+                }
+                tr.absorb_e256(u0);
+                tr.absorb_e256(w);
+                tr.absorb_e256(c0);
+                tr.absorb_e256(c1);
+                let grind_nonce = tr.grind(cfg.fold_grind_bits);
+                let alpha = tr.challenge_e256();
+                let beta = tr.challenge_e256();
+                cur_claim = u0 + beta * c0 + alpha * (u0 + cur_claim + alpha * w + beta * (c0 + c1));
+                fold_msgs.push(FoldRoundMsg {
+                    u0,
+                    w,
+                    c0,
+                    c1,
+                    grind_nonce,
+                });
+                rounds.push((alpha, beta));
+
+                let mut next_d = vec![vec![E256::ZERO; max_d]; half];
+                for m in 0..half {
+                    for d in 0..max_d {
+                        next_d[m][d] = cur_d[2 * m + 1][d]
+                            + alpha * cur_d[2 * m][d]
+                            + beta * cur_d[2 * m][d + 1];
+                    }
+                }
+                cur_d = next_d;
+
+                if let Some(ref mut wl_mut) = l0_w_lane {
+                    let mut next_wl = Vec::with_capacity(half);
+                    for m in 0..half {
+                        next_wl.push(wl_mut[2 * m] + (wl_mut[2 * m] + wl_mut[2 * m + 1]) * alpha);
+                    }
+                    *wl_mut = next_wl;
+                }
+            }
+
+            // Step 3: Expand exact degree-`<= k` polynomials `C_m(X)` for `m = 0..lanes0`
+            let t_rec = std::time::Instant::now();
+            let mut lane_polys: Vec<Vec<E256>> = vec![vec![E256::ONE]];
+            for &(alpha, beta) in rounds.iter().rev() {
+                let mut next = Vec::with_capacity(lane_polys.len() * 2);
+                for p in &lane_polys {
+                    let mut p_even = vec![E256::ZERO; p.len() + 1];
+                    for (deg, &c) in p.iter().enumerate() {
+                        p_even[deg] += alpha * c;
+                        p_even[deg + 1] += beta * c;
+                    }
+                    let mut p_odd = p.clone();
+                    p_odd.push(E256::ZERO);
+                    next.push(p_even);
+                    next.push(p_odd);
+                }
+                lane_polys = next;
+            }
+            debug_assert_eq!(lane_polys.len(), lanes0);
+
+            // Step 4: Horner reconstruction `folded = S_0 + X*(S_1 + ... + X*S_k)` (`k` `times_x` calls on 1 buffer!)
+            let mut folded: Vec<E256> =
+                unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(msg_len) };
+            for d in (0..=k).rev() {
+                if d < k {
+                    folded = if is_l0_frs {
+                        times_x_mono(&folded)
+                    } else {
+                        times_x_novel(&folded, &subspace.roots)
+                    };
+                }
+                let active: Vec<(usize, E256)> = (0..lanes0)
+                    .filter_map(|m| {
+                        let c = lane_polys[m][d];
+                        (c != E256::ZERO).then_some((m, c))
+                    })
+                    .collect();
+                let active4: Vec<(usize, E256x4)> = active
+                    .iter()
+                    .map(|&(m, c)| (m, E256x4::splat(c)))
+                    .collect();
+                let is_init = d == k;
+                if msg_len >= 4096 {
+                    // Stream ONE lane `m` at a time into L2-hot `dst[0..4096]` (`128 KiB`):
+                    // eliminates 64-way dTLB thrashing & maximizes hardware prefetcher throughput!
+                    folded[..msg_len]
+                        .par_chunks_mut(4096)
+                        .enumerate()
+                        .for_each(|(cid, dst)| {
+                            let base = cid * 4096;
+                            let clen = dst.len();
+                            if is_init {
+                                dst.fill(E256::ZERO);
+                            }
+                            for &(m, c4) in &active4 {
+                                let r = &wk[m * msg_len + base..m * msg_len + base + clen];
+                                let mut i = 0;
+                                while i + 4 <= clen {
+                                    E256x4::from_slice(&dst[i..])
+                                        .add(c4.mul_k4([r[i], r[i + 1], r[i + 2], r[i + 3]]))
+                                        .write_slice(&mut dst[i..]);
+                                    i += 4;
+                                }
+                            }
+                        });
+                } else {
+                    for j in 0..msg_len {
+                        let mut acc = if is_init { E256::ZERO } else { folded[j] };
+                        for &(m, c) in &active {
+                            acc += c * wk[m * msg_len + j];
+                        }
+                        folded[j] = acc;
+                    }
+                }
+            }
+            if cur_mu >= 24 && std::env::var_os("KWARP_PROF").is_some() {
+                eprintln!(
+                    "    [whir L0-K-ADJOINT] dots={:.1}ms horner_rec={:.1}ms (k0={} msg={})",
+                    dt_dots,
+                    t_rec.elapsed().as_secs_f64() * 1e3,
+                    k,
+                    msg_len
+                );
+            }
+            folded
+        } else {
         for _ in 0..k {
             let half = cur_lanes.len() / 2;
             // Precompute `times_x_novel` ONCE per round (in parallel across `half`!) — and for
             // monomial FRS (`is_l0_frs`), `xf[0] = 0, xf[j] = f[j - 1]` needs ZERO allocation!
             let xf_novel: Vec<Vec<E256>> = if is_l0_frs {
                 Vec::new()
+            } else if half < 16 && msg_len >= 16384 {
+                (0..half)
+                    .map(|m| times_x_novel(&cur_lanes[2 * m], &subspace.roots))
+                    .collect()
             } else {
                 (0..half)
                     .into_par_iter()
@@ -1373,8 +1778,8 @@ fn prove_whir_decider_core(
             }
             cur_lanes = next_lanes;
         }
-
-        let folded = cur_lanes.pop().unwrap();
+        cur_lanes.pop().unwrap()
+        };
         let mut w_low = if let (Some(wl), Some(mut eq_m)) = (l0_w_lane.take(), l0_eq_msg.take()) {
             let scale = wl[0];
             if eq_m.len() >= 4096 {
@@ -1421,6 +1826,17 @@ fn prove_whir_decider_core(
                     tree_ref.open_pruned_with_leaf_fn(&queries, |col| {
                         crate::warp::fold_acc_leaf_bytes(inps, betas, le, col)
                     })
+                } else if bytes_ref.is_empty() {
+                    let wk = l0_witness_k.expect("l0_witness_k required for streaming RS L0 open");
+                    let map = crate::warp::open_rs_k_leaves_streaming(
+                        ntt,
+                        wk,
+                        1 << k,
+                        msg_len,
+                        rate,
+                        &queries,
+                    );
+                    tree_ref.open_pruned_with_leaf_fn(&queries, |col| map[&col].clone())
                 } else {
                     tree_ref.open_pruned(bytes_ref, leaf_stride, &queries)
                 }
@@ -1610,6 +2026,17 @@ fn prove_whir_decider_core(
                 tree_ref.open_pruned_with_leaf_fn(&queries, |col| {
                     crate::warp::fold_acc_leaf_bytes(inps, betas, le, col)
                 })
+            } else if bytes_ref.is_empty() {
+                let wk = l0_witness_k.expect("l0_witness_k required for streaming RS L0 open");
+                let map = crate::warp::open_rs_k_leaves_streaming(
+                    ntt,
+                    wk,
+                    1 << k,
+                    msg_len,
+                    rate,
+                    &queries,
+                );
+                tree_ref.open_pruned_with_leaf_fn(&queries, |col| map[&col].clone())
             } else {
                 tree_ref.open_pruned(bytes_ref, leaf_stride, &queries)
             }

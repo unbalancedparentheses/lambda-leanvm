@@ -14,8 +14,9 @@ use std::time::Instant;
 use rayon::prelude::*;
 
 use keccak_warp_v1::e2e::{
-    WARP_M, XmssWarpPublicInputs, prove_xmss_warp_with_pfa, prove_xmss_warp_wrapped,
-    verify_xmss_warp, verify_xmss_warp_wrapped,
+    WARP_M, XmssDirectPublicInputs, XmssWarpPublicInputs, prove_xmss_direct,
+    prove_xmss_direct_wrapped, prove_xmss_warp_with_pfa, prove_xmss_warp_wrapped,
+    verify_xmss_direct, verify_xmss_direct_wrapped, verify_xmss_warp, verify_xmss_warp_wrapped,
 };
 use keccak_warp_v1::field::{E256, E256x4};
 use keccak_warp_v1::frs::{BinaryFrsPfa, FrsL0Spec};
@@ -342,6 +343,251 @@ fn run_wrapped_case(
     );
 }
 
+fn build_direct_fixture(
+    num_sigs: usize,
+    security: SecurityLevel,
+    l0_mode: L0CodeMode,
+    pool: &[(DirectXmssPublicKey, [u64; 4], DirectXmssSignature)],
+) -> (XmssDirectPublicInputs, Vec<DirectXmssSignature>) {
+    let mut pks = Vec::with_capacity(num_sigs);
+    let mut msgs = Vec::with_capacity(num_sigs);
+    let mut sigs = Vec::with_capacity(num_sigs);
+    for s in 0..num_sigs {
+        let (pk, msg, sig) = &pool[(s * 37 + (s >> 6)) % pool.len()];
+        pks.push(pk.clone());
+        msgs.push(*msg);
+        sigs.push(sig.clone());
+    }
+    let pub_in = XmssDirectPublicInputs {
+        security,
+        l0_mode,
+        pks,
+        msgs,
+    };
+    (pub_in, sigs)
+}
+
+fn run_direct_unwrapped_case(
+    num_sigs: usize,
+    security: SecurityLevel,
+    l0_mode: L0CodeMode,
+    ntt: &AdditiveNtt,
+    pfa: Option<&BinaryFrsPfa>,
+    pool: &[(DirectXmssPublicKey, [u64; 4], DirectXmssSignature)],
+) {
+    let (pub_in, sigs) = build_direct_fixture(num_sigs, security, l0_mode, pool);
+    let active_perms = num_sigs * VERIFY_PERMS_PER_SIG;
+    let b = pub_in.perm_log_b();
+    let mu = pub_in.mu();
+
+    println!("================================================================================");
+    println!(
+        "DIRECT UNWRAPPED: {} leanXMSS sigs | {} | {} | b={}, mu={} ({} perms)",
+        num_sigs,
+        l0_mode.name(),
+        security.name(),
+        b,
+        mu,
+        active_perms
+    );
+
+    let (proof, proof_bytes, timings) =
+        prove_xmss_direct(&pub_in, &sigs, ntt, pfa).expect("direct prove failed");
+    let sz = proof.component_bytes();
+    assert_eq!(proof_bytes.len(), sz.total);
+
+    let t_ver = Instant::now();
+    let ver_res = verify_xmss_direct(&pub_in, &proof_bytes);
+    let ver_dur = t_ver.elapsed();
+    let ver_perms = keccak_count() - timings.total_keccak_perms;
+    assert_eq!(ver_res, Ok(()), "STANDALONE DIRECT VERIFICATION FAILED!");
+
+    let prove_s = timings.total.as_secs_f64();
+    let sigs_per_sec = (num_sigs as f64) / prove_s;
+
+    println!("  [PROVE]   total = {:8.2} ms  ({:8.1} sigs/s)", prove_s * 1e3, sigs_per_sec);
+    println!(
+        "    - 1. Direct XMSS Witness : {:8.2} ms ({:5.1}%)",
+        timings.witness_build.as_secs_f64() * 1e3,
+        100.0 * timings.witness_build.as_secs_f64() / prove_s
+    );
+    println!(
+        "    - 2. Single Leaf Commit  : {:8.2} ms ({:5.1}%)",
+        timings.leaf_commit.as_secs_f64() * 1e3,
+        100.0 * timings.leaf_commit.as_secs_f64() / prove_s
+    );
+    println!(
+        "    - 3. Keccak GKR + Wiring : {:8.2} ms ({:5.1}%)",
+        timings.keccak_gkr_and_wiring.as_secs_f64() * 1e3,
+        100.0 * timings.keccak_gkr_and_wiring.as_secs_f64() / prove_s
+    );
+    println!(
+        "    - 4. Combine Sumcheck    : {:8.2} ms ({:5.1}%)",
+        timings.combine_sc.as_secs_f64() * 1e3,
+        100.0 * timings.combine_sc.as_secs_f64() / prove_s
+    );
+    println!(
+        "    - 5. K-L0 BEEP WHIR      : {:8.2} ms ({:5.1}%)",
+        timings.whir_decider.as_secs_f64() * 1e3,
+        100.0 * timings.whir_decider.as_secs_f64() / prove_s
+    );
+    println!(
+        "    - 6. Proof Serialize     : {:8.2} ms ({:5.1}%)",
+        timings.serialize.as_secs_f64() * 1e3,
+        100.0 * timings.serialize.as_secs_f64() / prove_s
+    );
+    println!(
+        "  [VERIFY]  total = {:8.2} ms  (standalone from raw proof_bytes, {} Keccak perms)",
+        ver_dur.as_secs_f64() * 1e3,
+        ver_perms
+    );
+    println!(
+        "  [PROOF]   exact = {:8.2} KiB ({} bytes)",
+        (sz.total as f64) / 1024.0,
+        sz.total
+    );
+    println!(
+        "    - Header + 1 Root        : {:7.2} KiB ({} B)",
+        (sz.header as f64) / 1024.0,
+        sz.header
+    );
+    println!(
+        "    - Single GKR + Wiring    : {:7.2} KiB ({} B)",
+        (sz.circuit as f64) / 1024.0,
+        sz.circuit
+    );
+    println!(
+        "    - Combine Sumcheck       : {:7.2} KiB ({} B)",
+        (sz.combine_sc as f64) / 1024.0,
+        sz.combine_sc
+    );
+    println!(
+        "    - K-L0 BEEP WHIR Decider : {:7.2} KiB ({} B)",
+        (sz.whir as f64) / 1024.0,
+        sz.whir
+    );
+}
+
+fn run_direct_wrapped_case(
+    num_sigs: usize,
+    security: SecurityLevel,
+    l0_mode: L0CodeMode,
+    ntt: &AdditiveNtt,
+    outer_pfa: Option<&BinaryFrsPfa>,
+    wrap_pfa: Option<&BinaryFrsPfa>,
+    pool: &[(DirectXmssPublicKey, [u64; 4], DirectXmssSignature)],
+) {
+    let (pub_in, sigs) = build_direct_fixture(num_sigs, security, l0_mode, pool);
+    let active_perms = num_sigs * VERIFY_PERMS_PER_SIG;
+    let b = pub_in.perm_log_b();
+    let mu = pub_in.mu();
+
+    println!("================================================================================");
+    println!(
+        "DIRECT WRAPPED (+1 Q margin): {} leanXMSS sigs | {} | {} | b={}, mu={} ({} perms)",
+        num_sigs,
+        l0_mode.name(),
+        security.name(),
+        b,
+        mu,
+        active_perms
+    );
+
+    let (proof, proof_bytes, timings) =
+        prove_xmss_direct_wrapped(&pub_in, &sigs, ntt, outer_pfa, wrap_pfa)
+            .expect("direct wrapped prove failed");
+    let sz = proof.component_bytes();
+    assert_eq!(proof_bytes.len(), sz.total);
+
+    let t_ver = Instant::now();
+    let ver_res = verify_xmss_direct_wrapped(&pub_in, &proof_bytes);
+    let ver_dur = t_ver.elapsed();
+    let ver_perms = keccak_count() - timings.total_keccak_perms;
+    assert_eq!(ver_res, Ok(()), "STANDALONE DIRECT WRAPPED VERIFICATION FAILED!");
+
+    let prove_s = timings.total.as_secs_f64();
+    let sigs_per_sec = (num_sigs as f64) / prove_s;
+
+    println!(
+        "  [WRAP]    replaced {} outer Keccak-384 siblings ({:.2} KiB!) via b_wrap={} (mu_wrap={}, K-L0 FRS +1 Q)",
+        timings.outer_siblings_replaced,
+        (timings.outer_siblings_replaced * 48) as f64 / 1024.0,
+        timings.wrap_b,
+        timings.wrap_b + 6
+    );
+    println!("  [PROVE]   total = {:8.2} ms  ({:8.1} sigs/s)", prove_s * 1e3, sigs_per_sec);
+    println!(
+        "    - 1. Direct XMSS Witness : {:8.2} ms ({:5.1}%)",
+        timings.witness_build.as_secs_f64() * 1e3,
+        100.0 * timings.witness_build.as_secs_f64() / prove_s
+    );
+    println!(
+        "    - 2. Single Leaf Commit  : {:8.2} ms ({:5.1}%)",
+        timings.leaf_commit.as_secs_f64() * 1e3,
+        100.0 * timings.leaf_commit.as_secs_f64() / prove_s
+    );
+    println!(
+        "    - 3. Keccak GKR + Wiring : {:8.2} ms ({:5.1}%)",
+        timings.keccak_gkr_and_wiring.as_secs_f64() * 1e3,
+        100.0 * timings.keccak_gkr_and_wiring.as_secs_f64() / prove_s
+    );
+    println!(
+        "    - 4. Combine Sumcheck    : {:8.2} ms ({:5.1}%)",
+        timings.combine_sc.as_secs_f64() * 1e3,
+        100.0 * timings.combine_sc.as_secs_f64() / prove_s
+    );
+    println!(
+        "    - 5. Outer K-L0 WHIR     : {:8.2} ms ({:5.1}%)",
+        timings.whir_decider.as_secs_f64() * 1e3,
+        100.0 * timings.whir_decider.as_secs_f64() / prove_s
+    );
+    println!(
+        "    - 6. PQ Merkle-Wrap      : {:8.2} ms ({:5.1}%)",
+        timings.merkle_wrap.as_secs_f64() * 1e3,
+        100.0 * timings.merkle_wrap.as_secs_f64() / prove_s
+    );
+    println!(
+        "    - 7. Proof Serialize     : {:8.2} ms ({:5.1}%)",
+        timings.serialize.as_secs_f64() * 1e3,
+        100.0 * timings.serialize.as_secs_f64() / prove_s
+    );
+    println!(
+        "  [VERIFY]  total = {:8.2} ms  (standalone from raw proof_bytes, {} Keccak perms)",
+        ver_dur.as_secs_f64() * 1e3,
+        ver_perms
+    );
+    println!(
+        "  [PROOF]   exact = {:8.2} KiB ({} bytes)",
+        (sz.total as f64) / 1024.0,
+        sz.total
+    );
+    println!(
+        "    - Header + 1 Root        : {:7.2} KiB ({} B)",
+        (sz.header as f64) / 1024.0,
+        sz.header
+    );
+    println!(
+        "    - Single GKR + Wiring    : {:7.2} KiB ({} B)",
+        (sz.circuit as f64) / 1024.0,
+        sz.circuit
+    );
+    println!(
+        "    - Combine Sumcheck       : {:7.2} KiB ({} B)",
+        (sz.combine_sc as f64) / 1024.0,
+        sz.combine_sc
+    );
+    println!(
+        "    - Outer WHIR (no sibs)   : {:7.2} KiB ({} B)",
+        (sz.whir_no_sibs as f64) / 1024.0,
+        sz.whir_no_sibs
+    );
+    println!(
+        "    - Terminal PQ MerkleWrap : {:7.2} KiB ({} B)",
+        (sz.merkle_wrap as f64) / 1024.0,
+        sz.merkle_wrap
+    );
+}
+
 fn peak_rss_gib() -> f64 {
     #[cfg(target_os = "linux")]
     if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
@@ -361,11 +607,11 @@ fn main() {
         .stack_size(8 * 1024 * 1024)
         .build_global();
     println!(
-        "Keccak-WARP-v1 Milestone 11 End-to-End CPU Benchmark (Ryzen 9 9950X, Rayon threads = {})",
+        "Keccak-WARP-v1 Milestone 12 End-to-End CPU Benchmark (Ryzen 9 9950X, Rayon threads = {})",
         rayon::current_num_threads()
     );
     println!(
-        "Dual-Rate 1/2 + BEEP m=2 E256 + Checkpointed K=4 THP BW + Zero-Redundant WARP Acc Leaves (ZERO projections!)"
+        "Single-Commit Direct K-L0 + Dual-Rate 1/2 + BEEP m=2 E256 + Checkpointed K=4 THP BW (ZERO projections!)"
     );
     bench_e256_simd();
 
@@ -380,33 +626,65 @@ fn main() {
         t_gen.elapsed().as_secs_f64() * 1e3
     );
 
-    let t_ntt = Instant::now();
-    let ntt = AdditiveNtt::new(22);
-    let pfa_2m = FrsL0Spec::for_mu(20).build_pfa(); // N = 2,471,055 (used for mu=17..=21 & wrap!)
-    let pfa_42m = FrsL0Spec::for_mu(24).build_pfa(); // N = 42,007,935 (full Factor-641 for mu=24!)
-    println!(
-        "Initialized AdditiveNtt(22) + Factor-641 PFA plans (2.47M & 42.0M) in {:.1} ms\n",
-        t_ntt.elapsed().as_secs_f64() * 1e3
-    );
-
     if let Ok(mode) = std::env::var("KWARP_MODE") {
+        let t_ntt = Instant::now();
+        let ntt = AdditiveNtt::new(24);
+        let need_2m = mode.contains("wrap");
+        let need_42m = mode.contains("frs") || mode.starts_with("dual_wrap");
+        let pfa_2m = need_2m.then(|| FrsL0Spec::for_mu(20).build_pfa());
+        let pfa_42m = need_42m.then(|| FrsL0Spec::for_mu(24).build_pfa());
+        println!(
+            "Initialized AdditiveNtt(24) (pfa_2m={}, pfa_42m={}) in {:.1} ms\n",
+            need_2m,
+            need_42m,
+            t_ntt.elapsed().as_secs_f64() * 1e3
+        );
         // Isolated single-case runner for exact per-mode Peak RSS (`VmHWM`) & clean Pareto timings!
         match mode.as_str() {
+            // Milestone 12 Single-Commit Direct `leanXMSS` modes (`1,400` & `11,200` sigs!)
+            "direct_1400_r2_100" => run_direct_unwrapped_case(1400, SecurityLevel::Qrom100, L0CodeMode::BinaryRsHalfJohnson, &ntt, None, &pool),
+            "direct_1400_r2_128" => run_direct_unwrapped_case(1400, SecurityLevel::Qrom128, L0CodeMode::BinaryRsHalfJohnson, &ntt, None, &pool),
+            "direct_1400_r4_wrap_100" => run_direct_wrapped_case(1400, SecurityLevel::Qrom100, L0CodeMode::BinaryRsJohnson, &ntt, None, pfa_2m.as_ref(), &pool),
+            "direct_1400_r4_wrap_128" => run_direct_wrapped_case(1400, SecurityLevel::Qrom128, L0CodeMode::BinaryRsJohnson, &ntt, None, pfa_2m.as_ref(), &pool),
+            "direct_1400_frs_wrap_100" => run_direct_wrapped_case(1400, SecurityLevel::Qrom100, L0CodeMode::Factor641BinaryFrsCapacity, &ntt, pfa_42m.as_ref(), pfa_2m.as_ref(), &pool),
+            "direct_1400_frs_wrap_128" => run_direct_wrapped_case(1400, SecurityLevel::Qrom128, L0CodeMode::Factor641BinaryFrsCapacity, &ntt, pfa_42m.as_ref(), pfa_2m.as_ref(), &pool),
+            "direct_11200_r2_100" => run_direct_unwrapped_case(11200, SecurityLevel::Qrom100, L0CodeMode::BinaryRsHalfJohnson, &ntt, None, &pool),
+            "direct_11200_r2_128" => run_direct_unwrapped_case(11200, SecurityLevel::Qrom128, L0CodeMode::BinaryRsHalfJohnson, &ntt, None, &pool),
+            "direct_11200_r4_100" => run_direct_unwrapped_case(11200, SecurityLevel::Qrom100, L0CodeMode::BinaryRsJohnson, &ntt, None, &pool),
+            "direct_11200_r4_128" => run_direct_unwrapped_case(11200, SecurityLevel::Qrom128, L0CodeMode::BinaryRsJohnson, &ntt, None, &pool),
+            "direct_11200_r4_wrap_100" => run_direct_wrapped_case(11200, SecurityLevel::Qrom100, L0CodeMode::BinaryRsJohnson, &ntt, None, pfa_2m.as_ref(), &pool),
+            "direct_11200_r4_wrap_128" => run_direct_wrapped_case(11200, SecurityLevel::Qrom128, L0CodeMode::BinaryRsJohnson, &ntt, None, pfa_2m.as_ref(), &pool),
+            "direct_11200_r2_wrap_100" => run_direct_wrapped_case(11200, SecurityLevel::Qrom100, L0CodeMode::BinaryRsDualRateCompact, &ntt, None, pfa_2m.as_ref(), &pool),
+            "direct_11200_r2_wrap_128" => run_direct_wrapped_case(11200, SecurityLevel::Qrom128, L0CodeMode::BinaryRsDualRateCompact, &ntt, None, pfa_2m.as_ref(), &pool),
+            "direct_11200_r2k6_wrap_100" => run_direct_wrapped_case(11200, SecurityLevel::Qrom100, L0CodeMode::BinaryRsHalfJohnson, &ntt, None, pfa_2m.as_ref(), &pool),
+            "direct_11200_r2k6_wrap_128" => run_direct_wrapped_case(11200, SecurityLevel::Qrom128, L0CodeMode::BinaryRsHalfJohnson, &ntt, None, pfa_2m.as_ref(), &pool),
+            "direct_11200_r4c_wrap_100" => run_direct_wrapped_case(11200, SecurityLevel::Qrom100, L0CodeMode::BinaryRsQuarterCompact, &ntt, None, pfa_2m.as_ref(), &pool),
+            "direct_11200_r4c_wrap_128" => run_direct_wrapped_case(11200, SecurityLevel::Qrom128, L0CodeMode::BinaryRsQuarterCompact, &ntt, None, pfa_2m.as_ref(), &pool),
+            // Distributed WARP-8 modes (preserved 100% intact!)
             "rs_half_100" => run_unwrapped_case(1400, SecurityLevel::Qrom100, L0CodeMode::BinaryRsHalfJohnson, &ntt, None, &pool),
             "rs_half_128" => run_unwrapped_case(1400, SecurityLevel::Qrom128, L0CodeMode::BinaryRsHalfJohnson, &ntt, None, &pool),
             "rs_q_100" => run_unwrapped_case(1400, SecurityLevel::Qrom100, L0CodeMode::BinaryRsJohnson, &ntt, None, &pool),
             "rs_q_128" => run_unwrapped_case(1400, SecurityLevel::Qrom128, L0CodeMode::BinaryRsJohnson, &ntt, None, &pool),
-            "rs_q_wrap_100" => run_wrapped_case(1400, SecurityLevel::Qrom100, L0CodeMode::BinaryRsJohnson, &ntt, None, Some(&pfa_2m), &pool),
-            "rs_q_wrap_128" => run_wrapped_case(1400, SecurityLevel::Qrom128, L0CodeMode::BinaryRsJohnson, &ntt, None, Some(&pfa_2m), &pool),
-            "dual_wrap_100" => run_wrapped_case(1400, SecurityLevel::Qrom100, L0CodeMode::BinaryRsDualRateCompact, &ntt, None, Some(&pfa_42m), &pool),
-            "dual_wrap_128" => run_wrapped_case(1400, SecurityLevel::Qrom128, L0CodeMode::BinaryRsDualRateCompact, &ntt, None, Some(&pfa_42m), &pool),
-            "frs_wrap_100" => run_wrapped_case(1400, SecurityLevel::Qrom100, L0CodeMode::Factor641BinaryFrsCapacity, &ntt, Some(&pfa_42m), Some(&pfa_2m), &pool),
-            "frs_wrap_128" => run_wrapped_case(1400, SecurityLevel::Qrom128, L0CodeMode::Factor641BinaryFrsCapacity, &ntt, Some(&pfa_42m), Some(&pfa_2m), &pool),
+            "rs_q_wrap_100" => run_wrapped_case(1400, SecurityLevel::Qrom100, L0CodeMode::BinaryRsJohnson, &ntt, None, pfa_2m.as_ref(), &pool),
+            "rs_q_wrap_128" => run_wrapped_case(1400, SecurityLevel::Qrom128, L0CodeMode::BinaryRsJohnson, &ntt, None, pfa_2m.as_ref(), &pool),
+            "dual_wrap_100" => run_wrapped_case(1400, SecurityLevel::Qrom100, L0CodeMode::BinaryRsDualRateCompact, &ntt, None, pfa_42m.as_ref(), &pool),
+            "dual_wrap_128" => run_wrapped_case(1400, SecurityLevel::Qrom128, L0CodeMode::BinaryRsDualRateCompact, &ntt, None, pfa_42m.as_ref(), &pool),
+            "frs_wrap_100" => run_wrapped_case(1400, SecurityLevel::Qrom100, L0CodeMode::Factor641BinaryFrsCapacity, &ntt, pfa_42m.as_ref(), pfa_2m.as_ref(), &pool),
+            "frs_wrap_128" => run_wrapped_case(1400, SecurityLevel::Qrom128, L0CodeMode::Factor641BinaryFrsCapacity, &ntt, pfa_42m.as_ref(), pfa_2m.as_ref(), &pool),
             _ => panic!("unknown KWARP_MODE={mode}"),
         }
         println!("Peak RSS (VmHWM): {:.2} GiB", peak_rss_gib());
         return;
     }
+
+    let t_ntt = Instant::now();
+    let ntt = AdditiveNtt::new(24);
+    let pfa_2m = FrsL0Spec::for_mu(20).build_pfa(); // N = 2,471,055 (used for mu=17..=21 & wrap!)
+    let pfa_42m = FrsL0Spec::for_mu(24).build_pfa(); // N = 42,007,935 (full Factor-641 for mu=24!)
+    println!(
+        "Initialized AdditiveNtt(24) + Factor-641 PFA plans (2.47M & 42.0M) in {:.1} ms\n",
+        t_ntt.elapsed().as_secs_f64() * 1e3
+    );
 
     if std::env::var_os("KWARP_QUICK").is_some() {
         run_unwrapped_case(

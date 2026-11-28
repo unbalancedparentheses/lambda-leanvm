@@ -6,6 +6,16 @@ Chronological log of all verified research, engineering, hardware, and formal ve
 
 ## [Committed & Verified] — 2026-11-27
 
+### Track 2 M12: Single-Commit Direct `leanXMSS` — Beats Live EF `leanVM` on `1,400` Sigs (`658 ms`, `1.06 GiB` RAM = `3.1×` Less RAM!) & Sub-1 MiB (`978 KiB`) 128b PQ-Wrapped `11,200` Sigs in `5.32 s` (`4.98 GiB` RAM!)
+- Upgraded [`prototypes/keccak-warp-v1/`](prototypes/keccak-warp-v1/) + [`notes/track2-milestone12-single-commit-direct-cpu.md`](notes/track2-milestone12-single-commit-direct-cpu.md) (**30/30 unit tests PASS**, `0` warnings, full 5-mode 100b/128b negative tamper suite, distributed `WARP-8` preserved 100% intact).
+- **Single-Batch `1,400` `leanXMSS` Sigs (`b=18, mu=24`, FULL 100b & 128b QROM, `BEEP m=2`):**
+  - **`Direct Rate-1/2` Unwrapped:** **`657.9 ms` (`2,127.8 sigs/s`, `612.0 KiB`, `8.56 ms` verify) @ 100b** / **`662.2 ms` (`2,114.1 sigs/s`, `772.7 KiB`, `9.79 ms` verify) @ 128b** in **`1.06 GiB` Peak RSS** — beating live 62-bit EF `leanVM` (`740 ms`, `3.31 GiB`) on BOTH speed AND **`3.12×` less RAM** at double the PQ security!
+- **Full `11,200` `leanXMSS` Sigs (`2,083,200` Standard 24-Rd Keccaks, FULL 100b & 128b QROM):**
+  - **`Direct Rate-1/2` Unwrapped:** **`4.81 s` (`2,330 sigs/s`, `793.2 KiB` = `70.8 B/sig`) @ 100b** / **`4.86 s` (`2,306 sigs/s`, `1,006.1 KiB`) @ 128b** (`4.98 GiB` Peak RSS in `NOSTORE`!).
+  - **`Direct Rate-1/2` + PQ Wrap (`+1` Q):** **`5.32 s` (`2,105.6 sigs/s`, `978.2 KiB` < 1 MiB!) @ FULL 128b QROM** (`4.98 GiB` RAM in `NOSTORE` at `5.67 s` / `1,975 sigs/s` — beating live 62-bit EF `6.36 s` tree even while PQ-wrapped under 1 MiB at 128b QROM!).
+  - **`Direct Rate-1/4` + PQ Wrap (`+1` Q):** **`6.04 s` (`1,855 sigs/s`)**, **`597.2 KiB` (`53.3 B/sig`) @ 100b** / **`742.8 KiB` (`66.3 B/sig`) @ 128b** (`5.36 GiB` RAM in `NOSTORE`); **`Direct Compact k0=5`:** **`551.7 KiB` (`49.3 B/sig`!) @ 100b**.
+- Powered by **Adjoint-Power L0 WHIR Collapse** (`< 20 µs` on 448 scalars, `2.15×` faster WHIR, `-2.00 GiB` RAM), **Streaming 2-Round Quad `combine_sc`** (`-3.00 GiB`), **Zero-Store Streaming RS + 4-Level L1d-Fused NTT** (`-300 ms`), and **Merged-Segment HC2 GKR**.
+
 ### Track 1 CPU Turbo M3: Complete Drop-In Byte-Identical `TurboLeanVmProver` (`542.4 ms` / `2,581 sigs/s` `leanXMSS` Leaf, `4.94 s` `11,200`-Sig Tree, `828.2 ms` `N_LOG=20`, `0` Byte Diffs!)
 - Added full `isa::Prover` crate [`prototypes/leanvm-cpu-turbo/crates/lean_vm_turbo/`](prototypes/leanvm-cpu-turbo/crates/lean_vm_turbo/) (`leanvm_xmss_turbo` running EF's unmodified `aggregation::aggregate`/`verify`) + persistent THP `TurboWorkspace` + [`notes/track1-cpu-turbo-m3-full-xmss.md`](notes/track1-cpu-turbo-m3-full-xmss.md) (`0` compiler warnings, `repos/leanVM` untouched).
 - **100% BYTE-FOR-BYTE IDENTICAL (`0` byte diffs)** on BOTH standalone Keccak GKR AND full `leanVM` `leanXMSS` aggregation & `8→1` recursion:
