@@ -211,7 +211,7 @@ impl TurboWitness {
             let mut pad_lanes = vec![0u64; active_slots * BLOCK];
             let slot = pad_ext.slot(written);
             unsafe {
-                run_block_avx512(shape.depth(), ckpt_k, &[], Some(slot), &mut scratch, |s, w, words| {
+                run_block_avx512::<true>(shape.depth(), ckpt_k, &[], Some(slot), &mut scratch, |s, w, words| {
                     pad_lanes[s * BLOCK + 64 * w..][..64].copy_from_slice(words);
                 });
             }
@@ -230,7 +230,7 @@ impl TurboWitness {
                 with_advance_scratch(|scratch| unsafe {
                     if g < written {
                         let slice = &inputs[g * BLOCK..((g + 1) * BLOCK).min(inputs.len())];
-                        run_block_avx512(
+                        run_block_avx512::<true>(
                             shape.depth(),
                             ckpt_k,
                             slice,
@@ -304,7 +304,7 @@ impl TurboWitness {
                     }
                 }
                 with_advance_scratch(|scratch| unsafe {
-                    run_block_avx512(shape.depth(), ckpt_k, inputs, Some(slots[g]), scratch, |_, _, _| {});
+                    run_block_avx512::<false>(shape.depth(), ckpt_k, inputs, Some(slots[g]), scratch, |_, _, _| {});
                 });
             },
             |(), ()| (),
@@ -314,7 +314,7 @@ impl TurboWitness {
             let mut pad_ext = TurboExtent::new(written, 1, n_ckpts);
             let slot = pad_ext.slot(written);
             with_advance_scratch(|scratch| unsafe {
-                run_block_avx512(shape.depth(), ckpt_k, &[], Some(slot), scratch, |_, _, _| {});
+                run_block_avx512::<false>(shape.depth(), ckpt_k, &[], Some(slot), scratch, |_, _, _| {});
             });
             pad_ext
         });
@@ -424,8 +424,9 @@ pub unsafe fn transpose64_avx512(a: &mut [u64; 64]) {
 }
 
 /// Fused `chi + iota` on `u` -> `state`, computing Theta column parities `c` in the SAME pass!
-/// Eliminates an entire `102.4 KiB` L2 read pass over `state` on every Keccak round, with raw
-/// pointer indexing and hoisted `x == 0` Iota (ZERO bounds checks or inner-loop branches!).
+/// Processes ONE `y` lane at a time (`for x { y=0 init c; for y in 1..5 { chi + c ^= s } }`) so at
+/// most 5 streams at 4 KiB multiples are active simultaneously — ZERO 4K-aliasing L1d conflicts on
+/// Zen 5's 12-way L1d (vs 21 simultaneous streams when processing all 5 `y` lanes together)!
 #[inline(always)]
 unsafe fn chi_iota_and_theta_c_avx512(
     u: &[__m512i],
@@ -440,54 +441,38 @@ unsafe fn chi_iota_and_theta_c_avx512(
         let all_ones = _mm512_set1_epi64(-1i64);
         let rc = RC[round - 1];
         for x in 0..5 {
-            let b0 = 64 * x;
-            let b1 = 64 * (x + 5);
-            let b2 = 64 * (x + 10);
-            let b3 = 64 * (x + 15);
-            let b4 = 64 * (x + 20);
-            let a0_1 = along(b0, 1);
-            let a0_2 = along(b0, 2);
-            let a1_1 = along(b1, 1);
-            let a1_2 = along(b1, 2);
-            let a2_1 = along(b2, 1);
-            let a2_2 = along(b2, 2);
-            let a3_1 = along(b3, 1);
-            let a3_2 = along(b3, 2);
-            let a4_1 = along(b4, 1);
-            let a4_2 = along(b4, 2);
             let cb = 64 * x;
-            if x == 0 {
-                for z in 0..64 {
-                    let mut s0 = _mm512_ternarylogic_epi64::<0xd2>(*up.add(b0 + z), *up.add(a0_1 + z), *up.add(a0_2 + z));
-                    if (rc >> z) & 1 == 1 {
-                        s0 = _mm512_xor_si512(s0, all_ones);
+            // y = 0: initializes `c[cb..cb+64]` (and applies Iota on `x == 0`)
+            {
+                let b0 = 64 * x;
+                let a1 = along(b0, 1);
+                let a2 = along(b0, 2);
+                if x == 0 {
+                    for z in 0..64 {
+                        let mut s = _mm512_ternarylogic_epi64::<0xd2>(*up.add(b0 + z), *up.add(a1 + z), *up.add(a2 + z));
+                        if (rc >> z) & 1 == 1 {
+                            s = _mm512_xor_si512(s, all_ones);
+                        }
+                        *sp.add(b0 + z) = s;
+                        *cp.add(cb + z) = s;
                     }
-                    let s1 = _mm512_ternarylogic_epi64::<0xd2>(*up.add(b1 + z), *up.add(a1_1 + z), *up.add(a1_2 + z));
-                    let s2 = _mm512_ternarylogic_epi64::<0xd2>(*up.add(b2 + z), *up.add(a2_1 + z), *up.add(a2_2 + z));
-                    let s3 = _mm512_ternarylogic_epi64::<0xd2>(*up.add(b3 + z), *up.add(a3_1 + z), *up.add(a3_2 + z));
-                    let s4 = _mm512_ternarylogic_epi64::<0xd2>(*up.add(b4 + z), *up.add(a4_1 + z), *up.add(a4_2 + z));
-                    *sp.add(b0 + z) = s0;
-                    *sp.add(b1 + z) = s1;
-                    *sp.add(b2 + z) = s2;
-                    *sp.add(b3 + z) = s3;
-                    *sp.add(b4 + z) = s4;
-                    let t = _mm512_ternarylogic_epi64::<0x96>(s0, s1, s2);
-                    *cp.add(cb + z) = _mm512_ternarylogic_epi64::<0x96>(t, s3, s4);
+                } else {
+                    for z in 0..64 {
+                        let s = _mm512_ternarylogic_epi64::<0xd2>(*up.add(b0 + z), *up.add(a1 + z), *up.add(a2 + z));
+                        *sp.add(b0 + z) = s;
+                        *cp.add(cb + z) = s;
+                    }
                 }
-            } else {
+            }
+            // y = 1..5: accumulates into L1d-hot `4 KiB` `c[cb..cb+64]` (only 5 active streams -> 0 L1d conflicts!)
+            for y in 1..5 {
+                let by = 64 * (x + 5 * y);
+                let a1 = along(by, 1);
+                let a2 = along(by, 2);
                 for z in 0..64 {
-                    let s0 = _mm512_ternarylogic_epi64::<0xd2>(*up.add(b0 + z), *up.add(a0_1 + z), *up.add(a0_2 + z));
-                    let s1 = _mm512_ternarylogic_epi64::<0xd2>(*up.add(b1 + z), *up.add(a1_1 + z), *up.add(a1_2 + z));
-                    let s2 = _mm512_ternarylogic_epi64::<0xd2>(*up.add(b2 + z), *up.add(a2_1 + z), *up.add(a2_2 + z));
-                    let s3 = _mm512_ternarylogic_epi64::<0xd2>(*up.add(b3 + z), *up.add(a3_1 + z), *up.add(a3_2 + z));
-                    let s4 = _mm512_ternarylogic_epi64::<0xd2>(*up.add(b4 + z), *up.add(a4_1 + z), *up.add(a4_2 + z));
-                    *sp.add(b0 + z) = s0;
-                    *sp.add(b1 + z) = s1;
-                    *sp.add(b2 + z) = s2;
-                    *sp.add(b3 + z) = s3;
-                    *sp.add(b4 + z) = s4;
-                    let t = _mm512_ternarylogic_epi64::<0x96>(s0, s1, s2);
-                    *cp.add(cb + z) = _mm512_ternarylogic_epi64::<0x96>(t, s3, s4);
+                    let s = _mm512_ternarylogic_epi64::<0xd2>(*up.add(by + z), *up.add(a1 + z), *up.add(a2 + z));
+                    *sp.add(by + z) = s;
+                    *cp.add(cb + z) = _mm512_xor_si512(*cp.add(cb + z), s);
                 }
             }
         }
@@ -568,14 +553,14 @@ pub fn block_lanes_avx512(depth: usize, inputs: &[[u64; STATE_LANES]]) -> Vec<u6
     let slots = STATE_LANES * (ROUNDS / depth);
     let mut out = vec![0u64; slots * BLOCK];
     with_advance_scratch(|scratch| unsafe {
-        run_block_avx512(depth, 1, inputs, None, scratch, |s, w, words| {
+        run_block_avx512::<true>(depth, 1, inputs, None, scratch, |s, w, words| {
             out[s * BLOCK + 64 * w..][..64].copy_from_slice(words);
         });
     });
     out
 }
 
-unsafe fn run_block_avx512(
+unsafe fn run_block_avx512<const EMIT: bool>(
     depth: usize,
     ckpt_k: usize,
     inputs: &[[u64; STATE_LANES]],
@@ -596,6 +581,10 @@ unsafe fn run_block_avx512(
                 let base_i = 64 * w;
                 for i in 0..64 {
                     rows[i] = inputs.get(base_i + i).map_or(0, |x| x[lane]);
+                }
+                if EMIT {
+                    // Emit round-0 lanes directly BEFORE transposing (saves 200 transpose64/block!).
+                    commit(lane, w, &rows);
                 }
                 transpose64_avx512(&mut rows);
                 for z in 0..64 {
@@ -626,7 +615,6 @@ unsafe fn run_block_avx512(
         };
 
         let last = if slot.is_some() { ROUNDS } else { ROUNDS - depth };
-        emit_lanes(0, state.as_ptr().cast());
 
         for round in 1..=last {
             if round == 1 {
@@ -639,7 +627,7 @@ unsafe fn run_block_avx512(
                 store_ckpt((round - 1) / ckpt_k, u);
             }
             chi_iota_and_theta_c_avx512(u, state, c, round);
-            if round.is_multiple_of(depth) && round < ROUNDS {
+            if EMIT && round.is_multiple_of(depth) && round < ROUNDS {
                 emit_lanes(round / depth, state.as_ptr().cast());
             }
         }

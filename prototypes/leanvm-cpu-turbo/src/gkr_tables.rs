@@ -235,7 +235,7 @@ unsafe fn transpose_position_bytes(p: *const u64) -> [__m512i; 64] {
 }
 
 #[inline(always)]
-fn byte_planes_to_words(a: &[__m512i; 8]) -> [__m512i; 8] {
+pub(crate) fn byte_planes_to_words(a: &[__m512i; 8]) -> [__m512i; 8] {
     unsafe {
         let u: [__m512i; 8] = std::array::from_fn(|i| {
             let (x, y) = (a[2 * (i / 2)], a[2 * (i / 2) + 1]);
@@ -476,6 +476,49 @@ impl RoundF128 {
         }
     }
 
+    #[inline(always)]
+    pub fn is_scaled(&self) -> bool {
+        self.scaled
+    }
+
+    /// Accumulate one L1d-hot `ky` slice (`320` elements per row across 4 rows) into `(acc_lo, acc_hi)`.
+    #[inline(always)]
+    pub unsafe fn quad_sums_ky_scaled(
+        &self,
+        ky: usize,
+        r_c0: [*const u64; 4],
+        r_c1: [*const u64; 4],
+        acc_lo: &mut [[__m512i; 3]; 4],
+        acc_hi: &mut [[__m512i; 3]; 4],
+    ) {
+        let base = 5 * 64 * ky;
+        unsafe {
+            self.acc_scaled_0123(base, r_c0, r_c1, acc_lo);
+            self.acc_scaled_4567(base, r_c0, r_c1, acc_hi);
+        }
+    }
+
+    /// Finalize accumulated `(acc_lo, acc_hi)` from 5 `quad_sums_ky_scaled` calls into `[F128; 8]`.
+    #[inline(always)]
+    pub unsafe fn finish_quad_sums_scaled(
+        &self,
+        acc_lo: [[__m512i; 3]; 4],
+        acc_hi: [[__m512i; 3]; 4],
+    ) -> [F128; 8] {
+        unsafe {
+            [
+                finish_acc(acc_lo[0]) + self.c_row,
+                finish_acc(acc_lo[1]),
+                finish_acc(acc_lo[2]) + self.c_row,
+                finish_acc(acc_lo[3]),
+                finish_acc(acc_hi[0]) + self.c_row,
+                finish_acc(acc_hi[1]),
+                finish_acc(acc_hi[2]),
+                finish_acc(acc_hi[3]),
+            ]
+        }
+    }
+
     /// Unscale factor `alpha[j]^{-1}` applied ONCE to the single final row after `Tail` (`2 us`).
     #[inline(always)]
     pub fn unscale_factor(&self, j: usize) -> F128 {
@@ -578,15 +621,12 @@ impl RoundF128 {
                     ]
                 };
 
-                // Load packed linear terms ONCE per z (shared between F(r0) and F(r2)!):
-                // l0 = tl[0], l13 = tl[1] = l1^l3, l2 = tl[2], l3 = tl[3], l4 = tl[4]
                 let l0 = ld_l(0);
                 let l13 = ld_l(1);
                 let l2 = ld_l(2);
                 let l3 = ld_l(3);
                 let l4 = ld_l(4);
 
-                // Rows (0, 1) -> a0 = F(r0) - c_row (3 muls!), a1 = Q(r0 + r1) (3 muls!)
                 let t0_0 = ld_t(0, 0);
                 let t1_0 = ld_t(0, 1);
                 let t2_0 = ld_t(0, 2);
@@ -605,7 +645,6 @@ impl RoundF128 {
                 mul_acc_pair(&mut a1, xor2(d3, d0), d4);
                 mul_acc_pair(&mut a1, d1, d0);
 
-                // Rows (2, 3) -> a2 = F(r2) - c_row (3 muls!), a3 = Q(r2 + r3) (3 muls!)
                 let t0_2 = ld_t(2, 0);
                 let t1_2 = ld_t(2, 1);
                 let t2_2 = ld_t(2, 2);
@@ -661,7 +700,6 @@ impl RoundF128 {
                     ]
                 };
 
-                // a4 = F(r1) - c_row (3 muls!)
                 let t0_1 = ld_t(1, 0);
                 let t1_1 = ld_t(1, 1);
                 let t2_1 = ld_t(1, 2);
@@ -671,7 +709,6 @@ impl RoundF128 {
                 mul_acc_pair(&mut a4, xor2(t2_1, ld_l(3)), xor3(t1_1, t3_1, ld_l(2)));
                 mul_acc_pair(&mut a4, xor3(t3_1, t0_1, ld_l(4)), t4_1);
 
-                // a6 = Q(r1 + r3)
                 let v0 = xor2(t0_1, ld_t(3, 0));
                 let v1 = xor2(t1_1, ld_t(3, 1));
                 let v2 = xor2(t2_1, ld_t(3, 2));
@@ -681,7 +718,6 @@ impl RoundF128 {
                 mul_acc_pair(&mut a6, xor2(v3, v0), v4);
                 mul_acc_pair(&mut a6, v1, v0);
 
-                // a5 = Q(r0 + r2)
                 let u0 = xor2(ld_t(0, 0), ld_t(2, 0));
                 let u1 = xor2(ld_t(0, 1), ld_t(2, 1));
                 let u2 = xor2(ld_t(0, 2), ld_t(2, 2));
@@ -691,7 +727,6 @@ impl RoundF128 {
                 mul_acc_pair(&mut a5, xor2(u3, u0), u4);
                 mul_acc_pair(&mut a5, u1, u0);
 
-                // a7 = Q(r0 + r1 + r2 + r3)
                 let w0 = xor2(u0, v0);
                 let w1 = xor2(u1, v1);
                 let w2 = xor2(u2, v2);
@@ -1056,6 +1091,122 @@ unsafe fn finish_acc(acc: [__m512i; 3]) -> F128 {
         let d0 = p0 ^ p1;
         let d1 = pm ^ d0 ^ (p1 << 1);
         F128::new(reduce_f64(d0), reduce_f64(d1))
+    }
+}
+
+/// Standard-basis `F128` row fold for a single L1d-hot `ky` slice (`320` elements):
+/// `dst[j] = lo[base+j] + sum_k weight_k * (lo[base+j] + row_k[base+j])`.
+#[inline]
+pub fn fold_row_f128_ky<const N: usize>(
+    ky: usize,
+    dst_c0: &mut [u64; 320],
+    dst_c1: &mut [u64; 320],
+    lo: &[u64],
+    others: [(&[u64], F128); N],
+) {
+    debug_assert!(ky < 5 && lo.len() >= ROW);
+    let base = 320 * ky;
+    unsafe {
+        let weights: [(__m512i, __m512i, __m512i); N] = others.map(|(_, w)| {
+            let [c0, c1] = w.to_limbs();
+            (
+                _mm512_set1_epi64(c0 as i64),
+                _mm512_set1_epi64(c1 as i64),
+                _mm512_set1_epi64((c0 ^ c1) as i64),
+            )
+        });
+        let lo_c0 = lo.as_ptr().add(base);
+        let lo_c1 = lo.as_ptr().add(BITS + base);
+        let dc0 = dst_c0.as_mut_ptr();
+        let dc1 = dst_c1.as_mut_ptr();
+        let other_c0 = others.map(|(r, _)| r.as_ptr().add(base));
+        let other_c1 = others.map(|(r, _)| r.as_ptr().add(BITS + base));
+
+        if N == 3 {
+            let (w0_0, w1_0, ws_0) = weights[0];
+            let (w0_1, w1_1, ws_1) = weights[1];
+            let (w0_2, w1_2, ws_2) = weights[2];
+            for j in (0..320).step_by(8) {
+                let l0 = _mm512_loadu_si512(lo_c0.add(j).cast());
+                let l1 = _mm512_loadu_si512(lo_c1.add(j).cast());
+
+                let d0_0 = _mm512_xor_si512(l0, _mm512_loadu_si512(other_c0[0].add(j).cast()));
+                let d1_0 = _mm512_xor_si512(l1, _mm512_loadu_si512(other_c1[0].add(j).cast()));
+                let ds_0 = _mm512_xor_si512(d0_0, d1_0);
+
+                let d0_1 = _mm512_xor_si512(l0, _mm512_loadu_si512(other_c0[1].add(j).cast()));
+                let d1_1 = _mm512_xor_si512(l1, _mm512_loadu_si512(other_c1[1].add(j).cast()));
+                let ds_1 = _mm512_xor_si512(d0_1, d1_1);
+
+                let d0_2 = _mm512_xor_si512(l0, _mm512_loadu_si512(other_c0[2].add(j).cast()));
+                let d1_2 = _mm512_xor_si512(l1, _mm512_loadu_si512(other_c1[2].add(j).cast()));
+                let ds_2 = _mm512_xor_si512(d0_2, d1_2);
+
+                let p0_e = _mm512_ternarylogic_epi64::<0x96>(
+                    _mm512_clmulepi64_epi128::<0x00>(d0_0, w0_0),
+                    _mm512_clmulepi64_epi128::<0x00>(d0_1, w0_1),
+                    _mm512_clmulepi64_epi128::<0x00>(d0_2, w0_2),
+                );
+                let p0_o = _mm512_ternarylogic_epi64::<0x96>(
+                    _mm512_clmulepi64_epi128::<0x11>(d0_0, w0_0),
+                    _mm512_clmulepi64_epi128::<0x11>(d0_1, w0_1),
+                    _mm512_clmulepi64_epi128::<0x11>(d0_2, w0_2),
+                );
+                let p1_e = _mm512_ternarylogic_epi64::<0x96>(
+                    _mm512_clmulepi64_epi128::<0x00>(d1_0, w1_0),
+                    _mm512_clmulepi64_epi128::<0x00>(d1_1, w1_1),
+                    _mm512_clmulepi64_epi128::<0x00>(d1_2, w1_2),
+                );
+                let p1_o = _mm512_ternarylogic_epi64::<0x96>(
+                    _mm512_clmulepi64_epi128::<0x11>(d1_0, w1_0),
+                    _mm512_clmulepi64_epi128::<0x11>(d1_1, w1_1),
+                    _mm512_clmulepi64_epi128::<0x11>(d1_2, w1_2),
+                );
+                let pm_e = _mm512_ternarylogic_epi64::<0x96>(
+                    _mm512_clmulepi64_epi128::<0x00>(ds_0, ws_0),
+                    _mm512_clmulepi64_epi128::<0x00>(ds_1, ws_1),
+                    _mm512_clmulepi64_epi128::<0x00>(ds_2, ws_2),
+                );
+                let pm_o = _mm512_ternarylogic_epi64::<0x96>(
+                    _mm512_clmulepi64_epi128::<0x11>(ds_0, ws_0),
+                    _mm512_clmulepi64_epi128::<0x11>(ds_1, ws_1),
+                    _mm512_clmulepi64_epi128::<0x11>(ds_2, ws_2),
+                );
+
+                let [r0, r1] = reduce_karatsuba_lanes(p0_e, p0_o, p1_e, p1_o, pm_e, pm_o);
+                _mm512_storeu_si512(dc0.add(j).cast(), _mm512_xor_si512(l0, r0));
+                _mm512_storeu_si512(dc1.add(j).cast(), _mm512_xor_si512(l1, r1));
+            }
+            return;
+        }
+
+        for j in (0..320).step_by(8) {
+            let l0 = _mm512_loadu_si512(lo_c0.add(j).cast());
+            let l1 = _mm512_loadu_si512(lo_c1.add(j).cast());
+            let mut p0_e = _mm512_setzero_si512();
+            let mut p0_o = _mm512_setzero_si512();
+            let mut p1_e = _mm512_setzero_si512();
+            let mut p1_o = _mm512_setzero_si512();
+            let mut pm_e = _mm512_setzero_si512();
+            let mut pm_o = _mm512_setzero_si512();
+
+            for k in 0..N {
+                let d0 = _mm512_xor_si512(l0, _mm512_loadu_si512(other_c0[k].add(j).cast()));
+                let d1 = _mm512_xor_si512(l1, _mm512_loadu_si512(other_c1[k].add(j).cast()));
+                let ds = _mm512_xor_si512(d0, d1);
+                let (w0, w1, ws) = weights[k];
+                p0_e = _mm512_xor_si512(p0_e, _mm512_clmulepi64_epi128::<0x00>(d0, w0));
+                p0_o = _mm512_xor_si512(p0_o, _mm512_clmulepi64_epi128::<0x11>(d0, w0));
+                p1_e = _mm512_xor_si512(p1_e, _mm512_clmulepi64_epi128::<0x00>(d1, w1));
+                p1_o = _mm512_xor_si512(p1_o, _mm512_clmulepi64_epi128::<0x11>(d1, w1));
+                pm_e = _mm512_xor_si512(pm_e, _mm512_clmulepi64_epi128::<0x00>(ds, ws));
+                pm_o = _mm512_xor_si512(pm_o, _mm512_clmulepi64_epi128::<0x11>(ds, ws));
+            }
+
+            let [r0, r1] = reduce_karatsuba_lanes(p0_e, p0_o, p1_e, p1_o, pm_e, pm_o);
+            _mm512_storeu_si512(dc0.add(j).cast(), _mm512_xor_si512(l0, r0));
+            _mm512_storeu_si512(dc1.add(j).cast(), _mm512_xor_si512(l1, r1));
+        }
     }
 }
 

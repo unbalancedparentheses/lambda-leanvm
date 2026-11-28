@@ -44,11 +44,42 @@ fn sum_tasks(tasks: usize, parallel: bool, f: impl Fn(usize) -> [F128; 4] + Sync
     }
 }
 
-/// A product-tree level: extension-field `F128` for push/pull trees, or pure base-field `F64` for the count tree!
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+))]
+pub use vertical::{BaseGroup, Group};
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+))]
+pub(crate) use vertical::{pack_and_products_f64_into, pack_and_products_into};
+
+/// A product-tree level: extension-field `F128` for push/pull trees, pure base-field `F64` for
+/// the count tree, or pre-transposed AVX-512 `Group`/`BaseGroup` layout for `layer=2` (eliminating
+/// `2×` `V128::load_runs` / `transpose8` across 568 MiB in `msg0` + `fold Round 0`!).
 #[derive(Clone)]
 pub enum LevelData {
     Ext(Vec<F128>),
     Base(Vec<F64>),
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
+    ExtGroups(Vec<Group>, usize),
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
+    BaseGroups(Vec<BaseGroup>, usize),
 }
 
 impl Default for LevelData {
@@ -62,6 +93,13 @@ impl LevelData {
         match self {
             Self::Ext(v) => v.len(),
             Self::Base(v) => v.len(),
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "vpclmulqdq"
+            ))]
+            Self::ExtGroups(_, n) | Self::BaseGroups(_, n) => *n,
         }
     }
 
@@ -73,6 +111,20 @@ impl LevelData {
         match self {
             Self::Ext(v) => v[0],
             Self::Base(v) => F128::from(v[0]),
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "vpclmulqdq"
+            ))]
+            Self::ExtGroups(g, _) => g[0][0].lane0(),
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "vpclmulqdq"
+            ))]
+            Self::BaseGroups(g, _) => F128::from(g[0][0].lane0()),
         }
     }
 
@@ -88,6 +140,15 @@ impl LevelData {
                 [l] => [F128::from(*l), F128::ONE],
                 _ => unreachable!("the root's children have at most two explicit nodes"),
             },
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "vpclmulqdq"
+            ))]
+            Self::ExtGroups(..) | Self::BaseGroups(..) => {
+                unreachable!("root-most layer is never stored in pre-packed Group layout")
+            }
         }
     }
 }
@@ -217,6 +278,15 @@ fn next_level(current: &LevelData) -> LevelData {
     match current {
         LevelData::Ext(v) => LevelData::Ext(next_level_ext(v)),
         LevelData::Base(v) => LevelData::Base(next_level_base(v)),
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "vpclmulqdq"
+        ))]
+        LevelData::ExtGroups(..) | LevelData::BaseGroups(..) => {
+            unreachable!("next_level is only called on levels >= 4 (fours/sixteens)")
+        }
     }
 }
 
@@ -256,6 +326,15 @@ fn build_layers(leaves: Leaves, mu: usize) -> Vec<LevelData> {
                 [left, right] => LevelData::Base(vec![*left * *right]),
                 _ => unreachable!("the final binary layer has at most two explicit nodes"),
             },
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "vpclmulqdq"
+            ))]
+            LevelData::ExtGroups(..) | LevelData::BaseGroups(..) => {
+                unreachable!("final binary layer is never in pre-packed Group layout")
+            }
         };
     }
     layers
@@ -310,6 +389,37 @@ impl SplitEq {
             });
             total = add4(total, mul4([self.hi[block]; 4], block_sum.map(F128Unreduced::reduce)));
             start = end;
+        }
+        total
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
+    fn sum_groups(&self, range: Range<usize>) -> F128 {
+        let shift = self.lo_bits - 3;
+        let mask = (1usize << shift) - 1;
+        let mut total = F128::ZERO;
+        let mut g = range.start;
+        while g < range.end {
+            let blk = g >> shift;
+            let blk_start = blk << shift;
+            let blk_end = (blk + 1) << shift;
+            if g == blk_start && blk_end <= range.end {
+                total += self.hi[blk];
+                g = blk_end;
+            } else {
+                let end = range.end.min(blk_end);
+                let mut acc = vertical::V128::zero();
+                for i in g..end {
+                    acc = acc + self.lo8[i & mask];
+                }
+                total += self.hi[blk] * acc.xor_sum();
+                g = end;
+            }
         }
         total
     }
@@ -380,6 +490,20 @@ struct QuaternaryLayerState {
         target_feature = "avx512bw",
         target_feature = "vpclmulqdq"
     ))]
+    init_groups: Option<Vec<vertical::Group>>,
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
+    init_base_groups: Option<Vec<vertical::BaseGroup>>,
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
     groups: Vec<MaybeUninit<vertical::Group>>,
     #[cfg(all(
         target_arch = "x86_64",
@@ -420,6 +544,13 @@ impl QuaternaryLayerState {
             groups.clear();
             spare.clear();
         }
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "vpclmulqdq"
+        ))]
+        let (mut init_groups, mut init_base_groups) = (None, None);
         let (values, base_values) = match data {
             LevelData::Ext(mut v) => {
                 v.resize(4 * v.len().max(1).div_ceil(4), F128::ONE);
@@ -450,11 +581,57 @@ impl QuaternaryLayerState {
                 )))]
                 (v.into_iter().map(F128::from).collect(), None)
             }
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "vpclmulqdq"
+            ))]
+            LevelData::ExtGroups(g, n) => {
+                if width >= VERTICAL_ROWS {
+                    init_groups = Some(g);
+                    (Vec::new(), None)
+                } else {
+                    let mut v = vertical::unpack_ext_groups(&g, n);
+                    v.resize(4 * v.len().max(1).div_ceil(4), F128::ONE);
+                    (v, None)
+                }
+            }
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "vpclmulqdq"
+            ))]
+            LevelData::BaseGroups(g, n) => {
+                if width >= VERTICAL_ROWS {
+                    init_base_groups = Some(g);
+                    (Vec::new(), None)
+                } else {
+                    let mut v = vertical::unpack_base_groups(&g, n);
+                    v.resize(4 * v.len().max(1).div_ceil(4), F128::ONE);
+                    (v, None)
+                }
+            }
         };
         Self {
             values,
             base_values,
             logical_rows: width,
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "vpclmulqdq"
+            ))]
+            init_groups,
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "vpclmulqdq"
+            ))]
+            init_base_groups,
             #[cfg(all(
                 target_arch = "x86_64",
                 target_feature = "avx512f",
@@ -500,6 +677,10 @@ impl QuaternaryLayerState {
     fn split(&mut self) -> (vertical::Input<'_>, &mut Vec<MaybeUninit<vertical::Group>>) {
         let data = if !self.groups.is_empty() {
             vertical::Data::Groups(&self.groups)
+        } else if let Some(ref g) = self.init_groups {
+            vertical::Data::InitGroups(g)
+        } else if let Some(ref g) = self.init_base_groups {
+            vertical::Data::InitBaseGroups(g)
         } else if let Some(ref base) = self.base_values {
             vertical::Data::BaseRows(base)
         } else {
@@ -517,6 +698,10 @@ impl QuaternaryLayerState {
     fn input_view(&self) -> vertical::Input<'_> {
         let data = if !self.groups.is_empty() {
             vertical::Data::Groups(&self.groups)
+        } else if let Some(ref g) = self.init_groups {
+            vertical::Data::InitGroups(g)
+        } else if let Some(ref g) = self.init_base_groups {
+            vertical::Data::InitBaseGroups(g)
         } else if let Some(ref base) = self.base_values {
             vertical::Data::BaseRows(base)
         } else {
@@ -683,25 +868,32 @@ impl QuaternaryLayerState {
     }
 }
 
-fn round_messages_all(trees: &[QuaternaryLayerState; N_BUS_TREES], eq: &SplitEq) -> [[F128; 4]; N_BUS_TREES] {
+fn round_messages_all(
+    trees: &[QuaternaryLayerState; N_BUS_TREES],
+    eq: &SplitEq,
+    r_active: F128,
+    claims: &[F128; N_BUS_TREES],
+) -> ([[F128; 4]; N_BUS_TREES], [F128; N_BUS_TREES]) {
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
         target_feature = "avx512bw",
         target_feature = "vpclmulqdq"
     ))]
-    if trees[0].logical_rows >= VERTICAL_ROWS {
+    if trees[0].logical_rows >= VERTICAL_ROWS && !r_active.is_zero() {
         let inputs = trees.each_ref().map(QuaternaryLayerState::input_view);
-        return vertical::message_all(inputs, eq);
+        return vertical::message_all_4pt(inputs, eq, trees[0].logical_rows, r_active, claims);
     }
-    trees.each_ref().map(|tree| tree.round_message_scalar(eq))
+    (trees.each_ref().map(|tree| tree.round_message_scalar(eq)), [F128::ZERO; N_BUS_TREES])
 }
 
 fn fold_and_message(
     trees: &mut [QuaternaryLayerState; N_BUS_TREES],
     challenge: F128,
     eq: &SplitEq,
-) -> [[F128; 4]; N_BUS_TREES] {
+    r_next: F128,
+    next_claims: &[F128; N_BUS_TREES],
+) -> ([[F128; 4]; N_BUS_TREES], [F128; N_BUS_TREES]) {
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
@@ -709,23 +901,29 @@ fn fold_and_message(
         target_feature = "vpclmulqdq"
     ))]
     {
-        if trees[0].logical_rows >= VERTICAL_ROWS {
+        if trees[0].logical_rows >= VERTICAL_ROWS && !r_next.is_zero() {
+            let logical_rows = trees[0].logical_rows;
             let [a, b, c] = trees.each_mut().map(QuaternaryLayerState::split);
-            let messages = vertical::fold([a.0, b.0, c.0], challenge, eq, [a.1, b.1, c.1]);
+            let res = vertical::fold_4pt([a.0, b.0, c.0], challenge, eq, logical_rows, r_next, next_claims, [a.1, b.1, c.1]);
             for tree in trees.iter_mut() {
                 std::mem::swap(&mut tree.groups, &mut tree.spare);
                 tree.values = Vec::new();
                 tree.base_values = None;
+                tree.init_groups = None;
+                tree.init_base_groups = None;
                 tree.logical_rows /= 2;
                 tree.ones = coarsen(&tree.ones, 1);
             }
-            return messages;
+            return res;
         }
         for tree in trees.iter_mut() {
             tree.leave_groups();
         }
     }
-    trees.each_mut().map(|tree| tree.fold_and_message_scalar(challenge, eq))
+    (
+        trees.each_mut().map(|tree| tree.fold_and_message_scalar(challenge, eq)),
+        [F128::ZERO; N_BUS_TREES],
+    )
 }
 
 #[cfg(all(
@@ -835,9 +1033,24 @@ mod vertical {
 
     #[derive(Clone, Copy)]
     #[repr(transparent)]
-    pub(super) struct V64(pub __m512i);
+    pub struct V64(pub __m512i);
+
+    // SAFETY: transparent wrapper around `__m512i`, plain data with no padding.
+    unsafe impl primitives::Plain for V64 {}
 
     impl V64 {
+        #[inline(always)]
+        pub(super) fn lane0(self) -> F64 {
+            unsafe { F64(_mm_cvtsi128_si64(_mm512_castsi512_si128(self.0)) as u64) }
+        }
+
+        #[inline(always)]
+        fn to_array(self) -> [F64; 8] {
+            let mut out = [F64::ZERO; 8];
+            unsafe { _mm512_storeu_si512(out.as_mut_ptr().cast(), self.0) };
+            out
+        }
+
         #[inline(always)]
         fn splat(k: F64) -> Self {
             unsafe { Self(_mm512_set1_epi64(k.0 as i64)) }
@@ -898,10 +1111,20 @@ mod vertical {
 
     #[derive(Clone, Copy)]
     #[repr(C, align(64))]
-    pub(crate) struct V128(pub [__m512i; 2]);
+    pub struct V128(pub [__m512i; 2]);
 
     // SAFETY: two `__m512i`, plain data with no padding.
     unsafe impl primitives::Plain for V128 {}
+
+    #[inline(always)]
+    fn xor_lanes_u64(v: __m512i) -> u64 {
+        unsafe {
+            let x256 = _mm256_xor_si256(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64::<1>(v));
+            let x128 = _mm_xor_si128(_mm256_castsi256_si128(x256), _mm256_extracti128_si256::<1>(x256));
+            let hi64 = _mm_unpackhi_epi64(x128, x128);
+            _mm_cvtsi128_si64(_mm_xor_si128(x128, hi64)) as u64
+        }
+    }
 
     #[inline(always)]
     fn sum_lanes_u128(v: __m512i) -> u128 {
@@ -995,6 +1218,26 @@ mod vertical {
     }
 
     impl V128 {
+        #[inline(always)]
+        pub(super) fn zero() -> Self {
+            unsafe { Self([_mm512_setzero_si512(), _mm512_setzero_si512()]) }
+        }
+
+        #[inline(always)]
+        pub(super) fn lane0(self) -> F128 {
+            unsafe {
+                F128::new(
+                    _mm_cvtsi128_si64(_mm512_castsi512_si128(self.0[0])) as u64,
+                    _mm_cvtsi128_si64(_mm512_castsi512_si128(self.0[1])) as u64,
+                )
+            }
+        }
+
+        #[inline(always)]
+        pub(super) fn xor_sum(self) -> F128 {
+            F128::new(xor_lanes_u64(self.0[0]), xor_lanes_u64(self.0[1]))
+        }
+
         #[inline(always)]
         pub(super) fn splat(e: F128) -> Self {
             unsafe { Self([_mm512_set1_epi64(e.c0 as i64), _mm512_set1_epi64(e.c1 as i64)]) }
@@ -1149,7 +1392,8 @@ mod vertical {
         i > 0 && ones[i - 1].end >= rows.end
     }
 
-    pub(crate) type Group = [V128; 8];
+    pub type Group = [V128; 8];
+    pub type BaseGroup = [V64; 8];
     const TASK: usize = 32;
 
     #[inline(always)]
@@ -1166,7 +1410,7 @@ mod vertical {
     }
 
     #[inline(always)]
-    fn load_base(values: &[F64], g: usize) -> [V64; 8] {
+    fn load_base(values: &[F64], g: usize) -> BaseGroup {
         match values.get(64 * g..64 * g + 64) {
             Some(run) => V64::load_runs(run.try_into().unwrap()),
             None => {
@@ -1178,9 +1422,11 @@ mod vertical {
         }
     }
 
-    /// 5-Point Toom-3 at `{0, 1, ∞, x, x+1}` for extension-field `Group` with 3-ZMM unreduced `VSum`!
+    /// 4-Point Claim-Assisted Toom-3 at `{0, ∞, x, x+1}` for extension-field `Group`:
+    /// recovers `Q(1)` from `(1 + r) * Q(0) + r * Q(1) = claim`, eliminating 1 full `VSum::mul_acc`
+    /// (`-6` `VPCLMULQDQ`, `-3` `vpternlogq`, `-3` ZMM accumulators per group!).
     #[inline(always)]
-    fn add_message(g: Group, eq: V128, acc: &mut [VSum; 5]) {
+    fn add_message_4pt(g: Group, eq: V128, acc: &mut [VSum; 4]) {
         let eq01 = xor(eq.0[0], eq.0[1]);
         let a0 = g[0].mul_with_sum(eq, eq01);
         let d0 = (g[0] + g[4]).mul_with_sum(eq, eq01);
@@ -1200,15 +1446,14 @@ mod vertical {
         let rx1 = rx + r0 + r1_pt;
 
         acc[0].mul_acc(l0, r0);
-        acc[1].mul_acc(l1_pt, r1_pt);
-        acc[2].mul_acc(l2, r2);
-        acc[3].mul_acc(lx, rx);
-        acc[4].mul_acc(lx1, rx1);
+        acc[1].mul_acc(l2, r2);
+        acc[2].mul_acc(lx, rx);
+        acc[3].mul_acc(lx1, rx1);
     }
 
-    /// 5-Point Toom-3 for PURE BASE-FIELD `F64` count-tree Round 0 (`46` vs `84` `VPCLMULQDQ`!).
+    /// 4-Point Claim-Assisted Toom-3 for PURE BASE-FIELD `F64` count-tree (`42` vs `84` `VPCLMULQDQ`!).
     #[inline(always)]
-    fn add_message_base(g: [V64; 8], eq: V128, acc: &mut [VSumBase; 5]) {
+    fn add_message_base_4pt(g: BaseGroup, eq: V128, acc: &mut [VSumBase; 4]) {
         let a0 = eq.mul_base(g[0]);
         let d0 = eq.mul_base(g[0] + g[4]);
         let l0 = a0.mul_base(g[1]);
@@ -1227,10 +1472,9 @@ mod vertical {
         let rx1 = rx + r0 + r1_pt;
 
         acc[0].mul_acc(l0, r0);
-        acc[1].mul_acc(l1_pt, r1_pt);
-        acc[2].mul_acc(l2, r2);
-        acc[3].mul_acc(lx, rx);
-        acc[4].mul_acc(lx1, rx1);
+        acc[1].mul_acc(l2, r2);
+        acc[2].mul_acc(lx, rx);
+        acc[3].mul_acc(lx1, rx1);
     }
 
     #[inline(always)]
@@ -1239,28 +1483,55 @@ mod vertical {
         *INV.get_or_init(|| F64(6).inv())
     }
 
+    /// Reconstruct `([diff, c2, c3, c4], Q_0)` from the 4 live sums `[q0_live, c4, qx_live, qx1_live]`,
+    /// skipped `eq` mass `s_ones`, active coordinate `r`, and tree `claim`!
     #[inline(always)]
-    fn interpolate_toom5([q0, q1, c4, qx, qx1]: [F128; 5], eq_hi: F128) -> [F128; 4] {
+    fn finish_4pt(
+        [q0_live, c4, qx_live, qx1_live]: [F128; 4],
+        s_ones: F128,
+        r: F128,
+        claim: F128,
+    ) -> ([F128; 4], F128) {
         let inv = inv_x2_plus_x();
+        let q0 = q0_live + s_ones;
+        let q1 = (claim + (F128::ONE + r) * q0) * r.inv();
         let diff = q0 + q1;
-        let c3 = (qx + qx1 + diff).mul_base(inv);
-        let c2 = (qx + q0 + diff.mul_base(F64(2)) + c3.mul_base(F64(10)) + c4.mul_base(F64(18))).mul_base(inv);
-        primitives::field::mul4([eq_hi; 4], [diff, c2, c3, c4])
+        let c3 = (qx_live + qx1_live + diff).mul_base(inv);
+        let c2 = (qx_live + q0_live + diff.mul_base(F64(2)) + c3.mul_base(F64(10)) + c4.mul_base(F64(18)))
+            .mul_base(inv);
+        ([diff, c2, c3, c4], q0)
     }
 
-    struct Message<'a> {
+    fn skipped_eq_sum(eq: &SplitEq, ones: &[Range<usize>], len: usize, logical_groups: usize) -> F128 {
+        let mut sum = F128::ZERO;
+        let mut prev_end = 0usize;
+        for r in ones {
+            let g0 = r.start.div_ceil(16).max(prev_end).min(len);
+            let g1 = (r.end / 16).min(len);
+            if g0 < g1 {
+                sum += eq.sum_groups(g0..g1);
+                prev_end = g1;
+            }
+        }
+        if len < logical_groups {
+            sum += eq.sum_groups(len..logical_groups);
+        }
+        sum
+    }
+
+    struct Message4<'a> {
         eq: &'a SplitEq,
         block: usize,
-        sums: [VSum; 5],
+        sums: [VSum; 4],
         total: [F128; 4],
     }
 
-    impl<'a> Message<'a> {
+    impl<'a> Message4<'a> {
         fn new(eq: &'a SplitEq, first: usize) -> Self {
             Self {
                 eq,
                 block: first >> (eq.lo_bits - 3),
-                sums: [VSum::ZERO; 5],
+                sums: [VSum::ZERO; 4],
                 total: [F128::ZERO; 4],
             }
         }
@@ -1278,12 +1549,12 @@ mod vertical {
         #[inline(always)]
         fn add(&mut self, g: usize, group: &Group) {
             let eq = self.eq_at(g);
-            add_message(*group, eq, &mut self.sums);
+            add_message_4pt(*group, eq, &mut self.sums);
         }
 
         fn flush(&mut self) {
-            let pts = std::mem::replace(&mut self.sums, [VSum::ZERO; 5]).map(VSum::reduce);
-            self.total = add4(self.total, interpolate_toom5(pts, self.eq.hi[self.block]));
+            let pts = std::mem::replace(&mut self.sums, [VSum::ZERO; 4]).map(VSum::reduce);
+            self.total = add4(self.total, primitives::field::mul4([self.eq.hi[self.block]; 4], pts));
         }
 
         fn finish(mut self) -> [F128; 4] {
@@ -1292,19 +1563,19 @@ mod vertical {
         }
     }
 
-    struct MessageBase<'a> {
+    struct MessageBase4<'a> {
         eq: &'a SplitEq,
         block: usize,
-        sums: [VSumBase; 5],
+        sums: [VSumBase; 4],
         total: [F128; 4],
     }
 
-    impl<'a> MessageBase<'a> {
+    impl<'a> MessageBase4<'a> {
         fn new(eq: &'a SplitEq, first: usize) -> Self {
             Self {
                 eq,
                 block: first >> (eq.lo_bits - 3),
-                sums: [VSumBase::ZERO; 5],
+                sums: [VSumBase::ZERO; 4],
                 total: [F128::ZERO; 4],
             }
         }
@@ -1320,14 +1591,14 @@ mod vertical {
         }
 
         #[inline(always)]
-        fn add_base(&mut self, g: usize, group: &[V64; 8]) {
+        fn add_base(&mut self, g: usize, group: &BaseGroup) {
             let eq = self.eq_at(g);
-            add_message_base(*group, eq, &mut self.sums);
+            add_message_base_4pt(*group, eq, &mut self.sums);
         }
 
         fn flush(&mut self) {
-            let pts = std::mem::replace(&mut self.sums, [VSumBase::ZERO; 5]).map(VSumBase::reduce);
-            self.total = add4(self.total, interpolate_toom5(pts, self.eq.hi[self.block]));
+            let pts = std::mem::replace(&mut self.sums, [VSumBase::ZERO; 4]).map(VSumBase::reduce);
+            self.total = add4(self.total, primitives::field::mul4([self.eq.hi[self.block]; 4], pts));
         }
 
         fn finish(mut self) -> [F128; 4] {
@@ -1347,8 +1618,8 @@ mod vertical {
     }
 
     #[inline(always)]
-    fn fold_pairs_base(a: &[V64; 8], b: &[V64; 8], r: V128) -> Group {
-        let fold = |g: &[V64; 8], c: usize| g[c].to_v128() + r.mul_base(g[c] + g[4 + c]);
+    fn fold_pairs_base(a: &BaseGroup, b: &BaseGroup, r: V128) -> Group {
+        let fold = |g: &BaseGroup, c: usize| g[c].to_v128() + r.mul_base(g[c] + g[4 + c]);
         let mut out = [V128::splat(F128::ZERO); 8];
         for c in 0..4 {
             (out[c], out[4 + c]) = V128::even_odd(fold(a, c), fold(b, c));
@@ -1359,6 +1630,8 @@ mod vertical {
     pub(super) enum Data<'a> {
         Rows(&'a [F128]),
         BaseRows(&'a [F64]),
+        InitGroups(&'a [Group]),
+        InitBaseGroups(&'a [BaseGroup]),
         Groups(&'a [MaybeUninit<Group>]),
     }
 
@@ -1372,6 +1645,8 @@ mod vertical {
             match self.data {
                 Data::Rows(values) => values.len().div_ceil(64),
                 Data::BaseRows(values) => values.len().div_ceil(64),
+                Data::InitGroups(groups) => groups.len(),
+                Data::InitBaseGroups(groups) => groups.len(),
                 Data::Groups(groups) => groups.len(),
             }
         }
@@ -1386,8 +1661,14 @@ mod vertical {
         *cursor < ones.len() && ones[*cursor].start <= start && ones[*cursor].end >= end
     }
 
-    /// Single-dispatch batched Round-0 message across ALL 3 bus trees!
-    pub(super) fn message_all(inputs: [Input; N_BUS_TREES], eq: &SplitEq) -> [[F128; 4]; N_BUS_TREES] {
+    /// Single-dispatch batched Round-0 4-Point Claim-Assisted Toom-3 message across ALL 3 bus trees!
+    pub(super) fn message_all_4pt(
+        inputs: [Input; N_BUS_TREES],
+        eq: &SplitEq,
+        logical_rows: usize,
+        r_active: F128,
+        claims: &[F128; N_BUS_TREES],
+    ) -> ([[F128; 4]; N_BUS_TREES], [F128; N_BUS_TREES]) {
         let lens = inputs.each_ref().map(Input::len);
         let total_groups: usize = lens.iter().sum();
         let task_sz = if total_groups >= 8192 { 128 } else { TASK };
@@ -1399,10 +1680,28 @@ mod vertical {
             let end = (first + task_sz).min(lens[t]);
             let ones = inputs[t].ones;
             let mut cursor = ones.partition_point(|r| r.end <= 16 * first);
-            let mut messages = [[F128::ZERO; 4]; N_BUS_TREES];
-            messages[t] = match inputs[t].data {
+            let mut raw = [[F128::ZERO; 4]; N_BUS_TREES];
+            raw[t] = match inputs[t].data {
+                Data::InitGroups(groups) => {
+                    let mut message = Message4::new(eq, first);
+                    for g in first..end {
+                        if !advance_covered(ones, &mut cursor, 16 * g, 16 * g + 16) {
+                            message.add(g, unsafe { groups.get_unchecked(g) });
+                        }
+                    }
+                    message.finish()
+                }
+                Data::InitBaseGroups(groups) => {
+                    let mut message = MessageBase4::new(eq, first);
+                    for g in first..end {
+                        if !advance_covered(ones, &mut cursor, 16 * g, 16 * g + 16) {
+                            message.add_base(g, unsafe { groups.get_unchecked(g) });
+                        }
+                    }
+                    message.finish()
+                }
                 Data::BaseRows(values) => {
-                    let mut message = MessageBase::new(eq, first);
+                    let mut message = MessageBase4::new(eq, first);
                     for g in first..end {
                         if !advance_covered(ones, &mut cursor, 16 * g, 16 * g + 16) {
                             message.add_base(g, &load_base(values, g));
@@ -1411,7 +1710,7 @@ mod vertical {
                     message.finish()
                 }
                 Data::Rows(values) => {
-                    let mut message = Message::new(eq, first);
+                    let mut message = Message4::new(eq, first);
                     for g in first..end {
                         if !advance_covered(ones, &mut cursor, 16 * g, 16 * g + 16) {
                             message.add(g, &load(values, g));
@@ -1421,22 +1720,33 @@ mod vertical {
                 }
                 Data::Groups(_) => unreachable!("message_all is only called on round 0"),
             };
-            messages
+            raw
         };
         let add = |a: [[F128; 4]; N_BUS_TREES], b: [[F128; 4]; N_BUS_TREES]| std::array::from_fn(|t| add4(a[t], b[t]));
-        if total_groups > 4 * TASK {
+        let raw = if total_groups > 4 * TASK {
             parallel::map_reduce(tasks.len(), || [[F128::ZERO; 4]; N_BUS_TREES], task, add)
         } else {
             (0..tasks.len()).map(task).fold([[F128::ZERO; 4]; N_BUS_TREES], add)
+        };
+        let logical_groups = logical_rows / 16;
+        let mut msgs = [[F128::ZERO; 4]; N_BUS_TREES];
+        let mut q0s = [F128::ZERO; N_BUS_TREES];
+        for t in 0..N_BUS_TREES {
+            let s_ones = skipped_eq_sum(eq, inputs[t].ones, lens[t], logical_groups);
+            (msgs[t], q0s[t]) = finish_4pt(raw[t], s_ones, r_active, claims[t]);
         }
+        (msgs, q0s)
     }
 
-    pub(super) fn fold(
+    pub(super) fn fold_4pt(
         inputs: [Input; N_BUS_TREES],
         challenge: F128,
         eq: &SplitEq,
+        logical_rows: usize,
+        r_next: F128,
+        next_claims: &[F128; N_BUS_TREES],
         outs: [&mut Vec<MaybeUninit<Group>>; N_BUS_TREES],
-    ) -> [[F128; 4]; N_BUS_TREES] {
+    ) -> ([[F128; 4]; N_BUS_TREES], [F128; N_BUS_TREES]) {
         const PARALLEL: usize = 8 * TASK;
         let n_out = inputs.each_ref().map(|input| input.len().div_ceil(2));
         let total_out: usize = n_out.iter().sum();
@@ -1448,7 +1758,7 @@ mod vertical {
             let out = &mut *outs[t];
             if out.capacity() < n_out[t] {
                 *out = Vec::new();
-                *out = primitives::uninit_vec(n_out[t]);
+                *out = leanvm_cpu_turbo::huge::uninit_huge_vec(n_out[t]);
             } else {
                 unsafe { out.set_len(n_out[t]) };
             }
@@ -1464,7 +1774,7 @@ mod vertical {
             let (t, first) = tasks[i];
             let end = (first + task_sz).min(n_out[t]);
             let stream = use_stream.then(Stream::new);
-            let mut message = Message::new(eq, first);
+            let mut message = Message4::new(eq, first);
             let ones_out = &ones[t];
             let ones_in = inputs[t].ones;
             let mut cur_out = ones_out.partition_point(|r| r.end <= 16 * first);
@@ -1472,6 +1782,68 @@ mod vertical {
             let ones_group = [V128::splat(F128::ONE); 8];
             let ones_base = [V64::splat(F64::ONE); 8];
             match inputs[t].data {
+                Data::InitGroups(groups) => {
+                    let glen = groups.len();
+                    for g in first..end {
+                        if advance_covered(ones_out, &mut cur_out, 16 * g, 16 * g + 16) {
+                            continue;
+                        }
+                        let a: &Group = if 2 * g >= glen
+                            || advance_covered(ones_in, &mut cur_in, 32 * g, 32 * g + 16)
+                        {
+                            &ones_group
+                        } else {
+                            unsafe { groups.get_unchecked(2 * g) }
+                        };
+                        let b: &Group = if 2 * g + 1 >= glen
+                            || advance_covered(ones_in, &mut cur_in, 32 * g + 16, 32 * g + 32)
+                        {
+                            &ones_group
+                        } else {
+                            unsafe { groups.get_unchecked(2 * g + 1) }
+                        };
+                        let pairs = fold_pairs(a, b, r, r01);
+                        unsafe {
+                            if let Some(ref st) = stream {
+                                st.copy_lines(dst[t].0.add(g).cast::<Group>(), &pairs);
+                            } else {
+                                dst[t].0.add(g).write(MaybeUninit::new(pairs));
+                            }
+                        }
+                        message.add(g, &pairs);
+                    }
+                }
+                Data::InitBaseGroups(groups) => {
+                    let glen = groups.len();
+                    for g in first..end {
+                        if advance_covered(ones_out, &mut cur_out, 16 * g, 16 * g + 16) {
+                            continue;
+                        }
+                        let a: &BaseGroup = if 2 * g >= glen
+                            || advance_covered(ones_in, &mut cur_in, 32 * g, 32 * g + 16)
+                        {
+                            &ones_base
+                        } else {
+                            unsafe { groups.get_unchecked(2 * g) }
+                        };
+                        let b: &BaseGroup = if 2 * g + 1 >= glen
+                            || advance_covered(ones_in, &mut cur_in, 32 * g + 16, 32 * g + 32)
+                        {
+                            &ones_base
+                        } else {
+                            unsafe { groups.get_unchecked(2 * g + 1) }
+                        };
+                        let pairs = fold_pairs_base(a, b, r);
+                        unsafe {
+                            if let Some(ref st) = stream {
+                                st.copy_lines(dst[t].0.add(g).cast::<Group>(), &pairs);
+                            } else {
+                                dst[t].0.add(g).write(MaybeUninit::new(pairs));
+                            }
+                        }
+                        message.add(g, &pairs);
+                    }
+                }
                 Data::BaseRows(values) => {
                     for g in first..end {
                         if advance_covered(ones_out, &mut cur_out, 16 * g, 16 * g + 16) {
@@ -1556,16 +1928,50 @@ mod vertical {
                     }
                 }
             }
-            let mut messages = [[F128::ZERO; 4]; N_BUS_TREES];
-            messages[t] = message.finish();
-            messages
+            let mut raw = [[F128::ZERO; 4]; N_BUS_TREES];
+            raw[t] = message.finish();
+            raw
         };
         let add = |a: [[F128; 4]; N_BUS_TREES], b: [[F128; 4]; N_BUS_TREES]| std::array::from_fn(|t| add4(a[t], b[t]));
-        if total_out > PARALLEL {
+        let raw = if total_out > PARALLEL {
             parallel::map_reduce(tasks.len(), || [[F128::ZERO; 4]; N_BUS_TREES], task, add)
         } else {
             (0..tasks.len()).map(task).fold([[F128::ZERO; 4]; N_BUS_TREES], add)
+        };
+        let logical_groups_out = logical_rows / 32;
+        let mut msgs = [[F128::ZERO; 4]; N_BUS_TREES];
+        let mut q0s = [F128::ZERO; N_BUS_TREES];
+        for t in 0..N_BUS_TREES {
+            let s_ones = skipped_eq_sum(eq, &ones[t], n_out[t], logical_groups_out);
+            (msgs[t], q0s[t]) = finish_4pt(raw[t], s_ones, r_next, next_claims[t]);
         }
+        (msgs, q0s)
+    }
+
+    pub(super) fn unpack_ext_groups(groups: &[Group], n: usize) -> Vec<F128> {
+        let mut values = vec![F128::ZERO; 64 * groups.len()];
+        for (g, group) in groups.iter().enumerate() {
+            for (j, lanes) in group.iter().enumerate() {
+                for (p, e) in lanes.to_array().into_iter().enumerate() {
+                    values[64 * g + 8 * p + j] = e;
+                }
+            }
+        }
+        values.truncate(n);
+        values
+    }
+
+    pub(super) fn unpack_base_groups(groups: &[BaseGroup], n: usize) -> Vec<F128> {
+        let mut values = vec![F128::ZERO; 64 * groups.len()];
+        for (g, group) in groups.iter().enumerate() {
+            for (j, lanes) in group.iter().enumerate() {
+                for (p, e) in lanes.to_array().into_iter().enumerate() {
+                    values[64 * g + 8 * p + j] = F128::from(e);
+                }
+            }
+        }
+        values.truncate(n);
+        values
     }
 
     pub(super) fn to_rows(groups: &[MaybeUninit<Group>], ones: &[Range<usize>]) -> Vec<F128> {
@@ -1583,6 +1989,81 @@ mod vertical {
             }
         }
         values
+    }
+
+    /// Single-transpose fused Group-packing + 4-tuple products for `leaf.rs` (`F128`):
+    /// transposes `leaves` ONCE into `Group`s directly into `out_groups` (streaming via `vmovntdq`
+    /// when `stream.is_some()` to eliminate 16 KiB `stage_g` + 568 MiB double-copy!) and computes
+    /// `out_fours` in registers!
+    pub(crate) fn pack_and_products_into<'o>(
+        current: &[F128],
+        out_groups: &mut [MaybeUninit<Group>],
+        out_fours: &'o mut [MaybeUninit<F128>],
+        stream: Option<&Stream>,
+    ) -> &'o mut [F128] {
+        debug_assert_eq!(current.len() % 64, 0);
+        debug_assert_eq!(out_groups.len(), current.len() / 64);
+        debug_assert_eq!(out_fours.len(), current.len() / 4);
+        let product = |a: V128, b: V128, c: V128, d: V128| (a * b) * (c * d);
+        let (four_chunks, _) = out_fours.as_chunks_mut::<16>();
+        if let Some(st) = stream {
+            for ((grp_dst, four_dst), run) in out_groups
+                .iter_mut()
+                .zip(four_chunks.iter_mut())
+                .zip(current.as_chunks::<64>().0)
+            {
+                let g = V128::load_runs(run);
+                unsafe { st.copy_lines(grp_dst.as_mut_ptr(), &g) };
+                V128::store_interleaved(product(g[0], g[1], g[2], g[3]), product(g[4], g[5], g[6], g[7]), four_dst);
+            }
+        } else {
+            for ((grp_dst, four_dst), run) in out_groups
+                .iter_mut()
+                .zip(four_chunks.iter_mut())
+                .zip(current.as_chunks::<64>().0)
+            {
+                let g = V128::load_runs(run);
+                grp_dst.write(g);
+                V128::store_interleaved(product(g[0], g[1], g[2], g[3]), product(g[4], g[5], g[6], g[7]), four_dst);
+            }
+        }
+        unsafe { out_fours.assume_init_mut() }
+    }
+
+    /// Single-transpose fused BaseGroup-packing + 4-tuple products for `leaf.rs` (`F64` count tree)!
+    pub(crate) fn pack_and_products_f64_into<'o>(
+        current: &[F64],
+        out_groups: &mut [MaybeUninit<BaseGroup>],
+        out_fours: &'o mut [MaybeUninit<F64>],
+        stream: Option<&Stream>,
+    ) -> &'o mut [F64] {
+        debug_assert_eq!(current.len() % 64, 0);
+        debug_assert_eq!(out_groups.len(), current.len() / 64);
+        debug_assert_eq!(out_fours.len(), current.len() / 4);
+        let product = |a: V64, b: V64, c: V64, d: V64| (a * b) * (c * d);
+        let (four_chunks, _) = out_fours.as_chunks_mut::<16>();
+        if let Some(st) = stream {
+            for ((grp_dst, four_dst), run) in out_groups
+                .iter_mut()
+                .zip(four_chunks.iter_mut())
+                .zip(current.as_chunks::<64>().0)
+            {
+                let g = V64::load_runs(run);
+                unsafe { st.copy_lines(grp_dst.as_mut_ptr(), &g) };
+                V64::store_interleaved(product(g[0], g[1], g[2], g[3]), product(g[4], g[5], g[6], g[7]), four_dst);
+            }
+        } else {
+            for ((grp_dst, four_dst), run) in out_groups
+                .iter_mut()
+                .zip(four_chunks.iter_mut())
+                .zip(current.as_chunks::<64>().0)
+            {
+                let g = V64::load_runs(run);
+                grp_dst.write(g);
+                V64::store_interleaved(product(g[0], g[1], g[2], g[3]), product(g[4], g[5], g[6], g[7]), four_dst);
+            }
+        }
+        unsafe { out_fours.assume_init_mut() }
     }
 
     pub(super) fn products_into(current: &[F128], out: &mut [MaybeUninit<F128>]) -> usize {
@@ -1644,7 +2125,7 @@ pub(crate) fn prove_products(leaves: [Leaves; N_BUS_TREES], ps: &mut ProverState
     let mut point = Vec::new();
     let mut values = roots;
 
-    // Reusable intra-proof ping-pong buffers across GKR layers (eliminates 18× reallocs per proof, 0 RSS bloat!).
+    // Reusable intra-proof ping-pong buffers across GKR layers (zero cross-proof RSS bloat!).
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
@@ -1711,12 +2192,13 @@ pub(crate) fn prove_products(leaves: [Leaves; N_BUS_TREES], ps: &mut ProverState
             }
         }
         let mut round_point = Vec::with_capacity(round_count);
+        let mut round_claims = values;
         let t_msg0 = std::time::Instant::now();
-        let mut messages = if round_count > 0 {
+        let (mut messages, mut msg_q0s) = if round_count > 0 {
             let eq = SplitEq::new(&point[1..]);
-            round_messages_all(&trees, &eq)
+            round_messages_all(&trees, &eq, point[0], &round_claims)
         } else {
-            [[F128::ZERO; 4]; N_BUS_TREES]
+            ([[F128::ZERO; 4]; N_BUS_TREES], [F128::ZERO; N_BUS_TREES])
         };
         let msg0_ms = t_msg0.elapsed().as_secs_f64() * 1e3;
         let mut grind_ms = 0.0f64;
@@ -1735,10 +2217,16 @@ pub(crate) fn prove_products(leaves: [Leaves; N_BUS_TREES], ps: &mut ProverState
             grind_ms += tg.elapsed().as_secs_f64() * 1e3;
             let challenge = ps.sample();
             round_point.push(challenge);
+            // Update per-tree claim `P_t(challenge)` for the next round's 4-point Toom-3 recovery!
+            for t in 0..N_BUS_TREES {
+                let [diff, c2, c3, c4] = messages[t];
+                let c1 = diff + c2 + c3 + c4;
+                round_claims[t] = msg_q0s[t] + challenge * (c1 + challenge * (c2 + challenge * (c3 + challenge * c4)));
+            }
             let tf = std::time::Instant::now();
             if round + 1 < round_count {
                 let eq = SplitEq::new(&point[2 + round..]);
-                messages = fold_and_message(&mut trees, challenge, &eq);
+                (messages, msg_q0s) = fold_and_message(&mut trees, challenge, &eq, point[1 + round], &round_claims);
             } else {
                 for tree in &mut trees {
                     tree.fold(challenge);

@@ -16,8 +16,8 @@
 | **EF `leanVM` `leanvm-bench`** (`aggregate`, rate 1/2, cold/standalone) | 62-bit (`E128`, K256) | Baseline | `678.0 ms` | `2,063.4 /s` | `9.96 ms` | `282.3 KiB` | `4.07 GiB` |
 | **EF `leanVM`** (warm paired, rate 1/4) | 62-bit (`E128`, K256) | Baseline | `687.9 ms` (`647.2` iso) | `2,035.2 /s` | `~8 ms` | `203.6 KiB` (`208,436 B`) | `3.24 GiB` |
 | **EF `leanVM`** (warm paired, rate 1/2) | 62-bit (`E128`, K256) | Baseline | `587.5 ms` (`560.0` iso) | `2,383.1 /s` | `~10 ms` | `282.3 KiB` (`289,096 B`) | `4.10 GiB` |
-| **`TurboLeanVmProver` M5** (rate 1/4, warm paired / isolated) | 62-bit (`E128`, K256) | **YES (`0` diffs)** | **`622.6 ms`** (`636.1` iso; `618.2` VM) | **`2,248.8 /s`** | `~8 ms` | **`203.6 KiB`** (`208,436 B`) | `3.43 GiB` |
-| **`TurboLeanVmProver` M5** (rate 1/2, warm paired / isolated) | 62-bit (`E128`, K256) | **YES (`0` diffs)** | **`512.5 ms`** (`517.9` iso; **`499.8 ms` VM!**) | **`2,731.5 /s`** | `~10 ms` | **`282.3 KiB`** (`289,096 B`) | **`3.59 GiB`** (`-512 MiB`!) |
+| **`TurboLeanVmProver` M6** (rate 1/4, warm paired / steady VM) | 62-bit (`E128`, K256) | **YES (`0` diffs)** | **`609.7 ms`** (`605.9` VM) | **`2,296.2 /s`** | `~8 ms` | **`203.6 KiB`** (`208,436 B`) | `3.42 GiB` |
+| **`TurboLeanVmProver` M6** (rate 1/2, warm paired / steady VM) | 62-bit (`E128`, K256) | **YES (`0` diffs)** | **`511.3 ms`** (**`493.3 ms` VM!**) | **`2,737.9 /s`** | `~10 ms` | **`282.3 KiB`** (`289,096 B`) | **`3.60 GiB`** (`-512 MiB`!) |
 | **`Keccak-WARP-v1` M15 — Direct Rate-`1/2` (`BEEP m=2`, CPU)** | **128-bit** (`E256`, K384) | Next-Gen Protocol | **`479.8 ms`** (fresh proc) | **`2,917.9 /s`** | **`9.86 ms`** | `766.8 KiB` | **`0.92 GiB` (`3.6×`↓!)** |
 | **`Keccak-WARP-gpu` M3 — `HybridCoExec` (RX 9060 XT + 9950X)** | **128-bit** (`E256`, K384) | Next-Gen GPU+CPU | `516.5–523.8 ms` *(pre-M15)* | `2,673–2,711 /s` | `9.74 ms` | `764.3 KiB` | VRAM + host |
 | **`Keccak-WARP-v1` M13 — Direct Rate-`1/2` (`BEEP m=2`, CPU)** | **100-bit** (`E256`, K384) | Next-Gen Protocol | `591.8 ms` (fresh proc) | `2,365.8 /s` | **`8.55 ms`** | `606.8 KiB` | **`0.94 GiB` (`3.5×`↓!)** |
@@ -30,8 +30,8 @@
 | **EF `leanVM` `leanvm-bench` Tree** (`8 × 0.740 s + 0.439 s`, rate 1/4) | **62-bit** (`E128`, K256) | Baseline | `6.359 s` | `1,761.3 /s` | `14.70 ms` | `276.9 KiB` | `3.31 GiB` |
 | **EF `leanVM` Warm Tree** (`8 × 0.688 s + 0.486 s`, rate 1/4) | **62-bit** (`E128`, K256) | Baseline | `5.989 s` | `1,870.0 /s` | `~15 ms` | `199.2 KiB` (`203,980 B`) | `3.24 GiB` |
 | **EF `leanVM` Warm Tree** (`8 × 0.588 s + 0.589 s`, rate 1/2) | **62-bit** (`E128`, K256) | Baseline | `5.289 s` | `2,117.5 /s` | `~15 ms` | `312.7 KiB` (`320,184 B`) | `4.10 GiB` |
-| **`TurboLeanVmProver` M5 Full Tree** (rate 1/4, `8→1` rec `461.5 ms`) | **62-bit** (`E128`, K256) | **YES (`0` diffs)** | **`5.445 s`** (`1.17×` vs `leanvm-bench`) | **`2,056.8 /s`** | `~15 ms` | **`199.2 KiB`** (`203,980 B`) | `3.43 GiB` |
-| **`TurboLeanVmProver` M5 Full Tree** (rate 1/2, `8→1` rec `541.4 ms`) | **62-bit** (`E128`, K256) | **YES (`0` diffs)** | **`4.692 s`** (`1.36×` vs `leanvm-bench`) | **`2,387.3 /s`** | `~15 ms` | **`312.7 KiB`** (`320,184 B`) | **`3.59 GiB`** |
+| **`TurboLeanVmProver` M6 Full Tree** (rate 1/4, `8→1` rec `471.1 ms`) | **62-bit** (`E128`, K256) | **YES (`0` diffs)** | **`5.332 s`** (`1.19×` vs `leanvm-bench`) | **`2,100.6 /s`** | `~15 ms` | **`199.2 KiB`** (`203,980 B`) | `3.42 GiB` |
+| **`TurboLeanVmProver` M6 Full Tree** (rate 1/2, `8→1` rec `536.8 ms`) | **62-bit** (`E128`, K256) | **YES (`0` diffs)** | **`4.641 s`** (`1.37×` vs `leanvm-bench`) | **`2,413.4 /s`** | `~15 ms` | **`312.7 KiB`** (`320,184 B`) | **`3.60 GiB`** |
 | **`Keccak-WARP-gpu` M3 — `HybridCoExec` (RX 9060 XT + 9950X)** | **128-bit** (`E256`, K384) | Next-Gen GPU+CPU | **`2.922–2.959 s`** *(pre-M15)* | **`3,785–3,833 /s`** | `31.8–32.1 ms` | **`1,001.7 KiB`** | VRAM + host |
 | **`Keccak-WARP-v1` M15 — Direct Rate-`1/2` (`STORE_CW`, CPU)** | **128-bit** (`E256`, K384) | Next-Gen Protocol | **`3.182 s`** (**`2.00×` EF!**) | **`3,519.6 /s`** | `31.88 ms` | **`1,001.4 KiB`** | `6.19 GiB` |
 | **`Keccak-WARP-v1` M15 — Direct Rate-`1/2` (`STORE_CW`, CPU)** | **100-bit** (`E256`, K384) | Next-Gen Protocol | **`3.218 s`** | **`3,480.1 /s`** | `30.43 ms` | **`787.2 KiB`** (`70.3 B/sig`) | `6.19 GiB` |
@@ -56,15 +56,15 @@
 
 ---
 
-## 2. Unmodified 100% Byte-Identical `leanVM` Standalone Keccak GKR + WHIR (`leanvm-cpu-turbo` M5 vs. EF `experimental_prover`)
+## 2. Unmodified 100% Byte-Identical `leanVM` Standalone Keccak GKR + WHIR (`leanvm-cpu-turbo` M6 vs. EF `experimental_prover`)
 
 All runs below are **paired live on this exact idle 9950X (`REPEAT=3`)** and verified **`0` byte differences** (`turbo_proof.to_bytes() == ef_proof.to_bytes()`, `verifier::verify_keccak_batch == Ok(())`):
 
-| Batch Size (`depth=12`, `rate=1/2`) | EF `experimental_prover` (Warm 3×) | `leanvm-cpu-turbo` M5 (`K=3`, Warm 3×) | Speedup | Peak RSS (`EF → TURBO`) | Proof Bytes (`0` Diffs) |
+| Batch Size (`depth=12`, `rate=1/2`) | EF `experimental_prover` (Warm 3×) | `leanvm-cpu-turbo` M6 (`K=3`, Warm 3×) | Speedup | Peak RSS (`EF → TURBO`) | Proof Bytes (`0` Diffs) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `KECCAK_N_LOG=14` (`16,384` perms) | `28.1 ms` | **`20.8 ms`** | **`1.35×`** | — | `211,312 B` |
-| `KECCAK_N_LOG=16` (`65,536` perms) | `72.1 ms` | **`54.4 ms`** | **`1.33×`** | — | `231,308 B` |
-| **`KECCAK_N_LOG=18`** (`262,144` perms = 1 `leanXMSS` leaf) | `251.1 ms` (`379.0` cold) | **`208.7 ms`** (`294.6` cold) | **`1.20×`** (`1.29×` cold) | **`1.86 → 1.16 GiB`** (`0.98` M2) | `266,280 B` |
-| **`KECCAK_N_LOG=20`** (`1,048,576` perms) | `1,004.7 ms` (`1.044M/s`) | **`792.6 ms` (`1.323M perms/s`)** | **`1.27×`** (`-212.1 ms`) | **`7.20 → 3.59 GiB` (`2.01×`↓)** | `288,128 B` |
+| `KECCAK_N_LOG=14` (`16,384` perms) | `33.3 ms` | **`20.3 ms`** | **`1.64×`** | — | `211,312 B` |
+| `KECCAK_N_LOG=16` (`65,536` perms) | `70.3 ms` | **`51.4 ms`** | **`1.37×`** | — | `231,308 B` |
+| **`KECCAK_N_LOG=18`** (`262,144` perms = 1 `leanXMSS` leaf) | `258.0 ms` (`244.9` iso) | **`209.7 ms`** (`224.4` iso) | **`1.23×`** (`1.09×` iso) | **`1.87 → 1.16–1.26 GiB`** | `266,280 B` |
+| **`KECCAK_N_LOG=20`** (`1,048,576` perms) | `1,093.4 ms` (`903.5` iso) | **`785.8 ms` (`1.334M perms/s`)** (`804.0` iso) | **`1.39×`** (`1.12×` iso) | **`7.26 → 4.28–4.70 GiB`** (`-2.56 GiB`) | `288,128 B` |
 
 *(For GPU comparison on the same host with a `$350` AMD RX 9060 XT: Track 1 `leanvm-gpu-e2e` M7 proves `KECCAK_N_LOG=20` in **`755.6 ms` (`1,387,747 perms/s`, `0` byte diffs)**; Track 2 `keccak-warp-gpu` M2 proves `11,200` `leanXMSS` sigs via distributed `WARP-8` in **`4.54 s` (`2,468.3 sigs/s`)**.)*

@@ -352,7 +352,7 @@ impl ProductSumsTurbo {
         // SAFETY: AVX-512F enabled via target-cpu=native on Zen 5.
         let zero = unsafe { _mm512_setzero_si512() };
         ProductScratch {
-            staged: vec![zero; STAGED_ZMM * (TILE_BYTES + 5)],
+            staged: vec![zero; STAGED_ZMM * TILE_BYTES],
             acc: Box::new([[zero; WEIGHT_BYTES]; STAGED_ZMM]),
         }
     }
@@ -384,12 +384,26 @@ impl ProductSumsTurbo {
             std::array::from_fn(|p| unsafe { _mm512_loadu_si512(ONES_PAIR[p].as_ptr().cast()) });
         let bit_transpose = _mm512_set1_epi64(BIT_TRANSPOSE);
 
-        let stride = TILE_BYTES + 5;
+        let stride = TILE_BYTES;
         let mut values = [[[zero; POINT_PAIRS]; 8]; 5];
         let mut tile_len = 0usize;
         let mut tile_mat_start = 0usize;
 
         for &(y, zb, mask) in &self.row_bytes {
+            let need = mask.count_ones() as usize;
+            if tile_len + need > TILE_BYTES {
+                unsafe {
+                    self.accumulate_tile(
+                        &s.staged,
+                        stride,
+                        tile_len,
+                        &self.matrices[tile_mat_start..tile_mat_start + tile_len],
+                        &mut s.acc,
+                    );
+                }
+                tile_mat_start += tile_len;
+                tile_len = 0;
+            }
             let (y, zb) = (y as usize, zb as usize);
             for (x, lane) in values.iter_mut().enumerate() {
                 let base_pos = 64 * (x + 5 * y) + 8 * zb;
@@ -425,19 +439,6 @@ impl ProductSumsTurbo {
                     }
                 }
                 tile_len += 1;
-            }
-            if tile_len >= TILE_BYTES {
-                unsafe {
-                    self.accumulate_tile(
-                        &s.staged,
-                        stride,
-                        tile_len,
-                        &self.matrices[tile_mat_start..tile_mat_start + tile_len],
-                        &mut s.acc,
-                    );
-                }
-                tile_mat_start += tile_len;
-                tile_len = 0;
             }
         }
         if tile_len > 0 {

@@ -269,9 +269,26 @@ fn main() {
         let iv = primitives::hash::hash(LABEL);
         verifier::verify_keccak_batch(&iv, n_log, DEPTH, LOG_INV_RATE, &ef_proof).expect("EF verify");
         println!(
-            "EF-ONLY    (N_LOG={n_log}): total={:6.1} ms | witness={:5.1} commit={:5.1} output={:4.1} gkr={:5.1} open={:5.1} | PeakRSS={:.2} GiB",
+            "EF-ONLY cold (N_LOG={n_log}): total={:6.1} ms | witness={:5.1} commit={:5.1} output={:4.1} gkr={:5.1} open={:5.1} | PeakRSS={:.2} GiB",
             ef_t0.total_ms, ef_t0.witness_ms, ef_t0.commit_ms, ef_t0.output_ms, ef_t0.gkr_ms, ef_t0.open_ms, peak_rss_gib()
         );
+        if repeat > 1 {
+            let mut sum = StageTimes::default();
+            for _ in 0..repeat {
+                let (_, t) = prove_ef_baseline(shape, &inputs, &config);
+                sum.witness_ms += t.witness_ms;
+                sum.commit_ms += t.commit_ms;
+                sum.output_ms += t.output_ms;
+                sum.gkr_ms += t.gkr_ms;
+                sum.open_ms += t.open_ms;
+                sum.total_ms += t.total_ms;
+            }
+            let r = repeat as f64;
+            println!(
+                "EF-ONLY warm({repeat}) (N_LOG={n_log}): total={:6.1} ms | witness={:5.1} commit={:5.1} output={:4.1} gkr={:5.1} open={:5.1} | PeakRSS={:.2} GiB",
+                sum.total_ms / r, sum.witness_ms / r, sum.commit_ms / r, sum.output_ms / r, sum.gkr_ms / r, sum.open_ms / r, peak_rss_gib()
+            );
+        }
         return;
     }
     if only.as_deref() == Some("turbo") {
@@ -279,13 +296,45 @@ fn main() {
         let iv = primitives::hash::hash(LABEL);
         verifier::verify_keccak_batch(&iv, n_log, DEPTH, LOG_INV_RATE, &turbo_proof).expect("TURBO verify");
         println!(
-            "TURBO-ONLY (N_LOG={n_log}, K={ckpt_k}): total={:6.1} ms | witness={:5.1} commit={:5.1} output={:4.1} gkr={:5.1} open={:5.1} | PeakRSS={:.2} GiB",
+            "TURBO-ONLY cold (N_LOG={n_log}, K={ckpt_k}): total={:6.1} ms | witness={:5.1} commit={:5.1} output={:4.1} gkr={:5.1} open={:5.1} | PeakRSS={:.2} GiB",
             tb_t0.total_ms, tb_t0.witness_ms, tb_t0.commit_ms, tb_t0.output_ms, tb_t0.gkr_ms, tb_t0.open_ms, peak_rss_gib()
         );
         println!(
             "  TURBO GKR breakdown: outputs={:.1} product={:.1} skip={:.1} tables={:.1} tail={:.1} local={:.1} openings={:.1}",
             bd0.outputs_ms, bd0.product_ms, bd0.skip_ms, bd0.tables_ms, bd0.tail_ms, bd0.local_ms, bd0.openings_ms
         );
+        if repeat > 1 {
+            let mut sum = StageTimes::default();
+            let mut bd_sum = GkrBreakdown::default();
+            for _ in 0..repeat {
+                if !persist {
+                    ws = TurboWorkspace::default();
+                }
+                let (_, t, bd) = prove_turbo(shape, &inputs, &config, ckpt_k, &mut ws);
+                sum.witness_ms += t.witness_ms;
+                sum.commit_ms += t.commit_ms;
+                sum.output_ms += t.output_ms;
+                sum.gkr_ms += t.gkr_ms;
+                sum.open_ms += t.open_ms;
+                sum.total_ms += t.total_ms;
+                bd_sum.outputs_ms += bd.outputs_ms;
+                bd_sum.product_ms += bd.product_ms;
+                bd_sum.skip_ms += bd.skip_ms;
+                bd_sum.tables_ms += bd.tables_ms;
+                bd_sum.tail_ms += bd.tail_ms;
+                bd_sum.local_ms += bd.local_ms;
+                bd_sum.openings_ms += bd.openings_ms;
+            }
+            let r = repeat as f64;
+            println!(
+                "TURBO-ONLY warm({repeat}) (N_LOG={n_log}, K={ckpt_k}): total={:6.1} ms | witness={:5.1} commit={:5.1} output={:4.1} gkr={:5.1} open={:5.1} | PeakRSS={:.2} GiB",
+                sum.total_ms / r, sum.witness_ms / r, sum.commit_ms / r, sum.output_ms / r, sum.gkr_ms / r, sum.open_ms / r, peak_rss_gib()
+            );
+            println!(
+                "  TURBO GKR breakdown: outputs={:.1} product={:.1} skip={:.1} tables={:.1} tail={:.1} local={:.1} openings={:.1}",
+                bd_sum.outputs_ms / r, bd_sum.product_ms / r, bd_sum.skip_ms / r, bd_sum.tables_ms / r, bd_sum.tail_ms / r, bd_sum.local_ms / r, bd_sum.openings_ms / r
+            );
+        }
         return;
     }
 

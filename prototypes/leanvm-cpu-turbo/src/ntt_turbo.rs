@@ -17,11 +17,10 @@ use fiat_shamir::merkle::{Hash, MerklePath};
 use parallel::SendPtr;
 use pcs::ntt::AdditiveNttF64;
 use primitives::field::F64;
-use primitives::field::gf2_64x2::x86_64::reduce_halves512;
-use primitives::hash::{OUT_LEN, RATE, STATE_LANES, hash_many_from_state_uninit, lanes, zero_prefix_state};
-use primitives::simd::{load, load_prefix, store, store_prefix, transpose8, xor};
+use primitives::hash::{OUT_LEN, RATE, RC, STATE_LANES, hash_many_from_state_uninit, lanes, zero_prefix_state};
+use primitives::simd::{from_words, load, load_prefix, store, store_prefix, transpose8, xor};
 use primitives::stream::Stream;
-use primitives::{cast_slice, cast_slice_mut, log2_strict_usize};
+use primitives::{cast_slice, log2_strict_usize};
 
 use crate::huge::{assume_init_vec, into_uninit_vec, take_or_alloc_huge};
 
@@ -55,23 +54,51 @@ fn with_scratch<R>(len: usize, f: impl FnOnce(&mut [F64]) -> R) -> R {
 // AVX-512 Radix-8 / Radix-4 / Radix-2 Kernels
 // ============================================================================
 
+const G_SPILL: __m512i = {
+    let mut words = [0u64; 8];
+    let mut n = 0;
+    while n < 16 {
+        let spill = n ^ (n >> 1) ^ (n >> 3);
+        let g = (spill ^ (spill << 1) ^ (spill << 3) ^ (spill << 4)) as u8 as u64;
+        let mut lane = 0;
+        while lane < 4 {
+            words[2 * lane + n / 8] |= g << (8 * (n % 8));
+            lane += 1;
+        }
+        n += 1;
+    }
+    from_words(words)
+};
+
 #[inline(always)]
 fn mul_xor_avx512(u: __m512i, v: __m512i, tw: __m512i) -> __m512i {
     unsafe {
         let even = _mm512_clmulepi64_epi128::<0x00>(v, tw);
         let odd = _mm512_clmulepi64_epi128::<0x11>(v, tw);
-        _mm512_xor_si512(u, reduce_halves512(even, odd))
+        let lo = _mm512_unpacklo_epi64(even, odd);
+        let hi = _mm512_unpackhi_epi64(even, odd);
+        let g_spill = _mm512_shuffle_epi8(G_SPILL, _mm512_srli_epi64::<60>(hi));
+        let z = _mm512_xor_si512(hi, _mm512_slli_epi64::<1>(hi));
+        let lo_z_g = _mm512_ternarylogic_epi64::<0x96>(lo, z, g_spill);
+        _mm512_ternarylogic_epi64::<0x96>(u, lo_z_g, _mm512_slli_epi64::<3>(z))
     }
 }
 
-type Twiddle = (__m512i, bool);
+/// `(splat_twiddle, kind)` where `kind`: `0 = general`, `1 = ZERO`, `2 = ONE`.
+type Twiddle = (__m512i, u8);
 type RowVectors<const N: usize> = [[__m512i; LANE_VECTORS]; N];
 
 #[inline(always)]
-fn butterfly_regs<const N: usize>(v: &mut RowVectors<N>, top: usize, bot: usize, (tw, zero): Twiddle, vectors: usize) {
+fn butterfly_regs<const N: usize>(v: &mut RowVectors<N>, top: usize, bot: usize, (tw, kind): Twiddle, vectors: usize) {
     for k in 0..vectors {
         let (u, w) = (v[top][k], v[bot][k]);
-        let new_u = if zero { u } else { mul_xor_avx512(u, w, tw) };
+        let new_u = if kind == 1 {
+            u
+        } else if kind == 2 {
+            xor(u, w)
+        } else {
+            mul_xor_avx512(u, w, tw)
+        };
         v[top][k] = new_u;
         v[bot][k] = xor(w, new_u);
     }
@@ -86,7 +113,16 @@ fn fused_lanes_avx512<const N: usize, const T: usize>(
 ) {
     const CHUNK: usize = 8 * LANE_VECTORS;
     let len = rows[0].len();
-    let tw = twiddles.map(|t| (unsafe { _mm512_set1_epi64(t.0 as i64) }, t == F64::ZERO));
+    let tw = twiddles.map(|t| {
+        let kind = if t == F64::ZERO {
+            1
+        } else if t == F64::ONE {
+            2
+        } else {
+            0
+        };
+        (unsafe { _mm512_set1_epi64(t.0 as i64) }, kind)
+    });
     let mut lane = 0;
     while lane + CHUNK <= len {
         let chunks: [&mut [F64; CHUNK]; N] = rows
@@ -154,13 +190,19 @@ fn fused_rows<const N: usize>(
     mut f: impl FnMut(Option<[&[F64]; N]>, &mut [&mut [F64]; N]),
 ) {
     let stride = stride_rows * num_ntts;
-    let mut parts: [&mut [F64]; N] = block.chunks_exact_mut(stride).collect::<Vec<_>>().try_into().unwrap();
-    let src_parts: Option<[&[F64]; N]> =
-        src.map(|s| s.chunks_exact(stride).collect::<Vec<_>>().try_into().unwrap());
+    debug_assert_eq!(block.len(), N * stride);
+    let base = block.as_mut_ptr();
+    let src_base = src.map(|s| {
+        debug_assert_eq!(s.len(), N * stride);
+        s.as_ptr()
+    });
     for r in 0..stride_rows {
         let off = r * num_ntts;
-        let s = src_parts.map(|sp| sp.map(|p| &p[off..off + num_ntts]));
-        let mut rows: [&mut [F64]; N] = parts.each_mut().map(|p| &mut p[off..off + num_ntts]);
+        let s = src_base.map(|sb| {
+            std::array::from_fn(|i| unsafe { std::slice::from_raw_parts(sb.add(i * stride + off), num_ntts) })
+        });
+        let mut rows: [&mut [F64]; N] =
+            std::array::from_fn(|i| unsafe { std::slice::from_raw_parts_mut(base.add(i * stride + off), num_ntts) });
         f(s, &mut rows);
     }
 }
@@ -1139,123 +1181,375 @@ pub fn codeword_rows(ntt: &AdditiveNttF64, cw: &TurboCodeword, msg: &[F64], posi
 }
 
 // ============================================================================
-// Exact CutTree Merkle Builder (byte-identical to EF's `pcs::merkle::CutTree`)
+// Zero-Copy Pad-Aware AVX-512 8-Way Keccak-256 & CutTree Merkle Builder
+// (100% byte-identical to EF's `pcs::merkle::CutTree` + `keccak256`!)
 // ============================================================================
 
 const UNIT: usize = 1 << 10;
-const STAGE_TILE_BYTES: usize = 16 << 10;
 const SCRATCH_LEAVES: usize = 256;
 const CUT: usize = 4;
 const CUT_FROM: usize = 1 << 12;
 const ZERO_STATE: [u64; STATE_LANES] = [0; STATE_LANES];
+const RATE_LANES: usize = RATE / 8; // 17
+const PAD_FIRST_U64: u64 = 0x01;
+const END_BIT_U64: u64 = 0x80u64 << 56;
+
+#[inline(always)]
+unsafe fn xor5_512(a: __m512i, b: __m512i, c: __m512i, d: __m512i, e: __m512i) -> __m512i {
+    unsafe {
+        let t = _mm512_ternarylogic_epi64::<0x96>(a, b, c);
+        _mm512_ternarylogic_epi64::<0x96>(t, d, e)
+    }
+}
+
+#[inline(always)]
+unsafe fn chi_row_x8(out: &mut [__m512i; STATE_LANES], c: &mut [__m512i; 5], y: usize, b: [__m512i; 5], rc: u64) {
+    unsafe {
+        let mut r = [
+            _mm512_ternarylogic_epi64::<0xD2>(b[0], b[1], b[2]),
+            _mm512_ternarylogic_epi64::<0xD2>(b[1], b[2], b[3]),
+            _mm512_ternarylogic_epi64::<0xD2>(b[2], b[3], b[4]),
+            _mm512_ternarylogic_epi64::<0xD2>(b[3], b[4], b[0]),
+            _mm512_ternarylogic_epi64::<0xD2>(b[4], b[0], b[1]),
+        ];
+        if y == 0 {
+            r[0] = _mm512_xor_si512(r[0], _mm512_set1_epi64(rc as i64));
+        }
+        for x in 0..5 {
+            out[5 * y + x] = r[x];
+            c[x] = if y == 0 { r[x] } else { _mm512_xor_si512(c[x], r[x]) };
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn keccak_round_x8<const ROWS: usize>(
+    a: &[__m512i; STATE_LANES],
+    out: &mut [__m512i; STATE_LANES],
+    c: &mut [__m512i; 5],
+    rc: u64,
+) {
+    unsafe {
+        let d: [__m512i; 5] = [
+            _mm512_xor_si512(c[4], _mm512_rol_epi64::<1>(c[1])),
+            _mm512_xor_si512(c[0], _mm512_rol_epi64::<1>(c[2])),
+            _mm512_xor_si512(c[1], _mm512_rol_epi64::<1>(c[3])),
+            _mm512_xor_si512(c[2], _mm512_rol_epi64::<1>(c[4])),
+            _mm512_xor_si512(c[3], _mm512_rol_epi64::<1>(c[0])),
+        ];
+        macro_rules! t {
+            ($i:expr) => {
+                _mm512_xor_si512(a[$i], d[$i % 5])
+            };
+        }
+        chi_row_x8(
+            out,
+            c,
+            0,
+            [
+                t!(0),
+                _mm512_rol_epi64::<44>(t!(6)),
+                _mm512_rol_epi64::<43>(t!(12)),
+                _mm512_rol_epi64::<21>(t!(18)),
+                _mm512_rol_epi64::<14>(t!(24)),
+            ],
+            rc,
+        );
+        if ROWS > 1 {
+            chi_row_x8(
+                out,
+                c,
+                1,
+                [
+                    _mm512_rol_epi64::<28>(t!(3)),
+                    _mm512_rol_epi64::<20>(t!(9)),
+                    _mm512_rol_epi64::<3>(t!(10)),
+                    _mm512_rol_epi64::<45>(t!(16)),
+                    _mm512_rol_epi64::<61>(t!(22)),
+                ],
+                rc,
+            );
+        }
+        if ROWS > 2 {
+            chi_row_x8(
+                out,
+                c,
+                2,
+                [
+                    _mm512_rol_epi64::<1>(t!(1)),
+                    _mm512_rol_epi64::<6>(t!(7)),
+                    _mm512_rol_epi64::<25>(t!(13)),
+                    _mm512_rol_epi64::<8>(t!(19)),
+                    _mm512_rol_epi64::<18>(t!(20)),
+                ],
+                rc,
+            );
+        }
+        if ROWS > 3 {
+            chi_row_x8(
+                out,
+                c,
+                3,
+                [
+                    _mm512_rol_epi64::<27>(t!(4)),
+                    _mm512_rol_epi64::<36>(t!(5)),
+                    _mm512_rol_epi64::<10>(t!(11)),
+                    _mm512_rol_epi64::<15>(t!(17)),
+                    _mm512_rol_epi64::<56>(t!(23)),
+                ],
+                rc,
+            );
+        }
+        if ROWS > 4 {
+            chi_row_x8(
+                out,
+                c,
+                4,
+                [
+                    _mm512_rol_epi64::<62>(t!(2)),
+                    _mm512_rol_epi64::<55>(t!(8)),
+                    _mm512_rol_epi64::<39>(t!(14)),
+                    _mm512_rol_epi64::<41>(t!(15)),
+                    _mm512_rol_epi64::<2>(t!(21)),
+                ],
+                rc,
+            );
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn keccak_permute_x8(a: &mut [__m512i; STATE_LANES]) {
+    unsafe {
+        let mut c = [
+            xor5_512(a[0], a[5], a[10], a[15], a[20]),
+            xor5_512(a[1], a[6], a[11], a[16], a[21]),
+            xor5_512(a[2], a[7], a[12], a[17], a[22]),
+            xor5_512(a[3], a[8], a[13], a[18], a[23]),
+            xor5_512(a[4], a[9], a[14], a[19], a[24]),
+        ];
+        let mut e = *a;
+        for &[rc0, rc1] in RC.as_chunks::<2>().0 {
+            keccak_round_x8::<5>(a, &mut e, &mut c, rc0);
+            keccak_round_x8::<5>(&e, a, &mut c, rc1);
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn keccak_permute_first_row_x8(a: &mut [__m512i; STATE_LANES]) {
+    unsafe {
+        let mut c = [
+            xor5_512(a[0], a[5], a[10], a[15], a[20]),
+            xor5_512(a[1], a[6], a[11], a[16], a[21]),
+            xor5_512(a[2], a[7], a[12], a[17], a[22]),
+            xor5_512(a[3], a[8], a[13], a[18], a[23]),
+            xor5_512(a[4], a[9], a[14], a[19], a[24]),
+        ];
+        let mut e = *a;
+        for &[rc0, rc1] in RC[..RC.len() - 2].as_chunks::<2>().0 {
+            keccak_round_x8::<5>(a, &mut e, &mut c, rc0);
+            keccak_round_x8::<5>(&e, a, &mut c, rc1);
+        }
+        keccak_round_x8::<5>(a, &mut e, &mut c, RC[RC.len() - 2]);
+        keccak_round_x8::<1>(&e, a, &mut c, RC[RC.len() - 1]);
+    }
+}
+
+#[inline(always)]
+unsafe fn store_digests_x8(st: &[__m512i; STATE_LANES], out: &mut [MaybeUninit<Hash>]) {
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let rows = transpose8([st[0], st[1], st[2], st[3], zero, zero, zero, zero]);
+        let dst = out.as_mut_ptr().cast::<u8>();
+        for k in 0..4 {
+            _mm512_storeu_si512(
+                dst.add(64 * k).cast(),
+                _mm512_shuffle_i64x2::<0x44>(rows[2 * k], rows[2 * k + 1]),
+            );
+        }
+    }
+}
+
+/// Absorb `count <= 17` virtual `u64` words starting at `block_w0` across 8 leaves directly from
+/// `rows` (skipping leading `pad_words` zeroes and using scalar gather for single-word `w = 16`!).
+#[inline(always)]
+unsafe fn absorb_words_x8(
+    st: &mut [__m512i; STATE_LANES],
+    base_ptr: *const u64,
+    row_words: usize,
+    pad_words: usize,
+    block_w0: usize,
+    count: usize,
+) {
+    unsafe {
+        let mut w = 0usize;
+        while w < count {
+            let m = (count - w).min(8);
+            let vw0 = block_w0 + w;
+            if vw0 + m <= pad_words {
+                // Entire chunk lies in leading zero padding: zero loads, zero transposes!
+                w += m;
+                continue;
+            }
+            if m == 1 {
+                // 17th word (`w == 16`) or 1-word tail: direct 8-lane gather (skips 24-op transpose8!).
+                let src_w = vw0 - pad_words;
+                let v = _mm512_set_epi64(
+                    *base_ptr.add(7 * row_words + src_w) as i64,
+                    *base_ptr.add(6 * row_words + src_w) as i64,
+                    *base_ptr.add(5 * row_words + src_w) as i64,
+                    *base_ptr.add(4 * row_words + src_w) as i64,
+                    *base_ptr.add(3 * row_words + src_w) as i64,
+                    *base_ptr.add(2 * row_words + src_w) as i64,
+                    *base_ptr.add(row_words + src_w) as i64,
+                    *base_ptr.add(src_w) as i64,
+                );
+                st[w] = _mm512_xor_si512(st[w], v);
+            } else if vw0 >= pad_words {
+                let src_w = vw0 - pad_words;
+                let rows8 = if m == 8 {
+                    std::array::from_fn(|l| _mm512_loadu_si512(base_ptr.add(l * row_words + src_w).cast()))
+                } else {
+                    let mask = ((1u32 << m) - 1) as __mmask8;
+                    std::array::from_fn(|l| _mm512_maskz_loadu_epi64(mask, base_ptr.add(l * row_words + src_w).cast()))
+                };
+                let cols = transpose8(rows8);
+                for k in 0..m {
+                    st[w + k] = _mm512_xor_si512(st[w + k], cols[k]);
+                }
+            } else {
+                // Rare straddling case (`pad_words % 8 != 0`): only `valid = m - skip` words are live.
+                let skip = pad_words - vw0;
+                let valid = m - skip;
+                let mask = ((1u32 << valid) - 1) as __mmask8;
+                let rows8 = std::array::from_fn(|l| _mm512_maskz_loadu_epi64(mask, base_ptr.add(l * row_words).cast()));
+                let cols = transpose8(rows8);
+                for k in 0..valid {
+                    st[w + skip + k] = _mm512_xor_si512(st[w + skip + k], cols[k]);
+                }
+            }
+            w += m;
+        }
+    }
+}
+
+/// Zero-copy pad-aware 8-way AVX-512 Keccak-256 leaf hasher (ZERO `Tile::extend` copy!).
+#[inline(never)]
+unsafe fn hash_leaves_x8_avx512(
+    rows: &[u64],
+    row_words: usize,
+    pad_words: usize,
+    state: &[u64; STATE_LANES],
+    out: &mut [MaybeUninit<Hash>],
+) {
+    unsafe {
+        let n = out.len();
+        let groups = n / 8;
+        let total_words = pad_words + row_words;
+        let blocks = total_words / RATE_LANES;
+        let rem = total_words % RATE_LANES;
+        let init_st: [__m512i; STATE_LANES] = std::array::from_fn(|i| _mm512_set1_epi64(state[i] as i64));
+        let pad_first = _mm512_set1_epi64(PAD_FIRST_U64 as i64);
+        let end_bit = _mm512_set1_epi64(END_BIT_U64 as i64);
+        let ptr = rows.as_ptr();
+
+        for g in 0..groups {
+            let base_ptr = ptr.add(8 * g * row_words);
+            let mut st = init_st;
+            for b in 0..blocks {
+                absorb_words_x8(&mut st, base_ptr, row_words, pad_words, b * RATE_LANES, RATE_LANES);
+                keccak_permute_x8(&mut st);
+            }
+            absorb_words_x8(&mut st, base_ptr, row_words, pad_words, blocks * RATE_LANES, rem);
+            st[rem] = _mm512_xor_si512(st[rem], pad_first);
+            st[RATE_LANES - 1] = _mm512_xor_si512(st[RATE_LANES - 1], end_bit);
+            keccak_permute_first_row_x8(&mut st);
+            store_digests_x8(&st, &mut out[8 * g..8 * g + 8]);
+        }
+
+        // Tail `< 8` leaves: exact fallback via EF's `hash_many_from_state_uninit`.
+        let done = 8 * groups;
+        if done < n {
+            let tail = n - done;
+            let image_bytes = 8 * total_words;
+            let mut tmp = vec![0u8; tail * image_bytes];
+            let pad_bytes = 8 * pad_words;
+            let row_bytes = 8 * row_words;
+            let src_bytes: &[u8] = cast_slice(&rows[done * row_words..]);
+            for i in 0..tail {
+                tmp[i * image_bytes + pad_bytes..][..row_bytes]
+                    .copy_from_slice(&src_bytes[i * row_bytes..][..row_bytes]);
+            }
+            hash_many_from_state_uninit(&tmp, image_bytes, state, digest_bytes(&mut out[done..]));
+        }
+    }
+}
+
+/// Specialized 8-way AVX-512 Keccak-256 internal Merkle node compression (`64 B = 8 u64s` per pair):
+/// single `transpose8`, zero initial-state XOR, `permute_first_row_x8`, zero runtime dispatch!
+#[inline(never)]
+unsafe fn hash_pairs_x8_avx512(children: &[Hash], out: &mut [MaybeUninit<Hash>]) {
+    unsafe {
+        let n_pairs = out.len();
+        debug_assert_eq!(children.len(), 2 * n_pairs);
+        let groups = n_pairs / 8;
+        let zero = _mm512_setzero_si512();
+        let pad_first = _mm512_set1_epi64(PAD_FIRST_U64 as i64);
+        let end_bit = _mm512_set1_epi64(END_BIT_U64 as i64);
+        let src = children.as_ptr().cast::<u64>();
+
+        for g in 0..groups {
+            let base = src.add(64 * g);
+            let rows8 = std::array::from_fn(|l| _mm512_loadu_si512(base.add(8 * l).cast()));
+            let cols = transpose8(rows8);
+            let mut st = [zero; STATE_LANES];
+            st[..8].copy_from_slice(&cols);
+            st[8] = pad_first;
+            st[RATE_LANES - 1] = end_bit;
+            keccak_permute_first_row_x8(&mut st);
+            store_digests_x8(&st, &mut out[8 * g..8 * g + 8]);
+        }
+
+        let done = 8 * groups;
+        if done < n_pairs {
+            let rem_bytes = children[2 * done..].as_flattened();
+            hash_many_from_state_uninit(rem_bytes, 2 * OUT_LEN, &ZERO_STATE, digest_bytes(&mut out[done..]));
+        }
+    }
+}
 
 fn digest_bytes(out: &mut [MaybeUninit<Hash>]) -> &mut [MaybeUninit<u8>] {
     unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), out.len() * OUT_LEN) }
 }
 
-unsafe fn written_bytes(digests: &[MaybeUninit<Hash>]) -> &[u8] {
-    unsafe { digests.assume_init_ref() }.as_flattened()
-}
-
-struct Tile {
-    buf: [u64; STAGE_TILE_BYTES / 8],
-    last_shape: (usize, usize),
-}
-
-impl Tile {
-    fn new() -> Self {
-        Self {
-            buf: [0; STAGE_TILE_BYTES / 8],
-            last_shape: (0, 0),
-        }
-    }
-
-    fn extend(&mut self, rows: &[u8], row_bytes: usize, image: usize) -> &[u8] {
-        let tile: &mut [u8] = cast_slice_mut(&mut self.buf);
-        let n = rows.len() / row_bytes;
-        let pad = image - row_bytes;
-        if self.last_shape != (row_bytes, image) {
-            tile.fill(0);
-            self.last_shape = (row_bytes, image);
-        }
-        if row_bytes == 448 && image == 512 {
-            // Fast AVX-512 7-ZMM leaf copy (zeroes stay intact in the leading 64 B of each 512 B slot!).
-            unsafe {
-                let mut src = rows.as_ptr();
-                let mut dst = tile.as_mut_ptr().add(64);
-                for _ in 0..n {
-                    let v0 = _mm512_loadu_si512(src.cast());
-                    let v1 = _mm512_loadu_si512(src.add(64).cast());
-                    let v2 = _mm512_loadu_si512(src.add(128).cast());
-                    let v3 = _mm512_loadu_si512(src.add(192).cast());
-                    let v4 = _mm512_loadu_si512(src.add(256).cast());
-                    let v5 = _mm512_loadu_si512(src.add(320).cast());
-                    let v6 = _mm512_loadu_si512(src.add(384).cast());
-                    _mm512_storeu_si512(dst.cast(), v0);
-                    _mm512_storeu_si512(dst.add(64).cast(), v1);
-                    _mm512_storeu_si512(dst.add(128).cast(), v2);
-                    _mm512_storeu_si512(dst.add(192).cast(), v3);
-                    _mm512_storeu_si512(dst.add(256).cast(), v4);
-                    _mm512_storeu_si512(dst.add(320).cast(), v5);
-                    _mm512_storeu_si512(dst.add(384).cast(), v6);
-                    src = src.add(448);
-                    dst = dst.add(512);
-                }
-            }
-        } else {
-            for (slot, row) in tile.chunks_exact_mut(image).zip(rows.chunks_exact(row_bytes)) {
-                slot[pad..].copy_from_slice(row);
-            }
-        }
-        &tile[..n * image]
-    }
-}
-
-thread_local! {
-    static TLS_LEAF_TILE: RefCell<Tile> = RefCell::new(Tile::new());
-}
-
-enum LeafHasher {
-    Direct { row_bytes: usize, state: [u64; STATE_LANES] },
-    Staged { row_bytes: usize, image: usize, state: [u64; STATE_LANES] },
+struct LeafHasher {
+    row_words: usize,
+    pad_words: usize,
+    state: [u64; STATE_LANES],
 }
 
 impl LeafHasher {
     fn new(row_bytes: usize, leaf_bytes: usize) -> Self {
+        debug_assert!(row_bytes.is_multiple_of(8) && leaf_bytes.is_multiple_of(8));
         let zero_blocks = (leaf_bytes - row_bytes) / RATE;
         let state = zero_prefix_state(zero_blocks);
         let image = leaf_bytes - zero_blocks * RATE;
-        if image == row_bytes {
-            Self::Direct { row_bytes, state }
-        } else {
-            Self::Staged { row_bytes, image, state }
+        Self {
+            row_words: row_bytes / 8,
+            pad_words: (image - row_bytes) / 8,
+            state,
         }
     }
 
-    fn row_bytes(&self) -> usize {
-        match *self {
-            Self::Direct { row_bytes, .. } | Self::Staged { row_bytes, .. } => row_bytes,
-        }
+    #[inline(always)]
+    fn row_words(&self) -> usize {
+        self.row_words
     }
 
-    fn hash(&self, rows: &[u8], out: &mut [MaybeUninit<Hash>]) {
-        match *self {
-            Self::Direct { row_bytes, state } => {
-                hash_many_from_state_uninit(rows, row_bytes, &state, digest_bytes(out));
-            }
-            Self::Staged { row_bytes, image, state } => {
-                let per_tile = STAGE_TILE_BYTES / image;
-                let l = lanes();
-                let per_tile = if per_tile >= l { per_tile / l * l } else { per_tile };
-                TLS_LEAF_TILE.with(|cell| {
-                    let mut tile = cell.borrow_mut();
-                    for (out, rows) in out.chunks_mut(per_tile).zip(rows.chunks(per_tile * row_bytes)) {
-                        let images = tile.extend(rows, row_bytes, image);
-                        hash_many_from_state_uninit(images, image, &state, digest_bytes(out));
-                    }
-                });
-            }
-        }
+    #[inline]
+    fn hash_words(&self, rows: &[u64], out: &mut [MaybeUninit<Hash>]) {
+        unsafe { hash_leaves_x8_avx512(rows, self.row_words, self.pad_words, &self.state, out) };
     }
 }
 
@@ -1290,8 +1584,8 @@ impl Nodes {
         let (mut first, mut n) = (first, n);
         for j in level..level + height {
             let (children, parents) = unsafe { (self.level_mut(j, first, n), self.level_mut(j + 1, first / 2, n / 2)) };
-            let children = unsafe { written_bytes(children) };
-            hash_many_from_state_uninit(children, 2 * OUT_LEN, &ZERO_STATE, digest_bytes(parents));
+            let children = unsafe { children.assume_init_ref() };
+            unsafe { hash_pairs_x8_avx512(children, parents) };
             (first, n) = (first / 2, n / 2);
         }
     }
@@ -1351,24 +1645,25 @@ impl TurboMerkleBuilder {
     }
 
     pub fn absorb(&self, first_leaf: usize, rows: &[F64]) {
-        let rows_bytes: &[u8] = cast_slice(rows);
-        let n = rows_bytes.len() / self.leaves.row_bytes();
+        let rows_u64: &[u64] = cast_slice(rows);
+        let rw = self.leaves.row_words();
+        let n = rows_u64.len() / rw;
         let chunk = n.min(SCRATCH_LEAVES);
         self.progress.claim(first_leaf, n);
         unsafe {
             if self.cut == 0 {
-                self.leaves.hash(rows_bytes, self.nodes.level_mut(0, first_leaf, n));
+                self.leaves.hash_words(rows_u64, self.nodes.level_mut(0, first_leaf, n));
                 return self.complete(0, first_leaf, n);
             }
             let tops = n >> self.cut;
             let mut scratch = [MaybeUninit::<Hash>::uninit(); 2 * SCRATCH_LEAVES];
-            for (k, rchunk) in rows_bytes.chunks_exact(chunk * self.leaves.row_bytes()).enumerate() {
+            for (k, rchunk) in rows_u64.chunks_exact(chunk * rw).enumerate() {
                 let (a, b) = scratch.split_at_mut(SCRATCH_LEAVES);
-                self.leaves.hash(rchunk, &mut a[..chunk]);
+                self.leaves.hash_words(rchunk, &mut a[..chunk]);
                 let (mut src, mut dst, mut m) = (a, b, chunk);
                 for _ in 0..self.cut {
-                    let children = written_bytes(&src[..m]);
-                    hash_many_from_state_uninit(children, 2 * OUT_LEN, &ZERO_STATE, digest_bytes(&mut dst[..m / 2]));
+                    let children = src[..m].assume_init_ref();
+                    hash_pairs_x8_avx512(children, &mut dst[..m / 2]);
                     (src, dst, m) = (dst, src, m / 2);
                 }
                 self.nodes
@@ -1443,9 +1738,21 @@ impl TurboCutTree {
             Vec::new()
         } else {
             let mut nodes = Nodes::new(n, 0);
+            let hasher = LeafHasher::new(8 * row_words, 8 * leaf_words);
+            let rows_u64: &[u64] = cast_slice(group_rows);
             unsafe {
-                LeafHasher::new(8 * row_words, 8 * leaf_words).hash(cast_slice(group_rows), nodes.level_mut(0, 0, n));
-                nodes.climb(0, 0, n, self.cut);
+                if n >= 256 {
+                    let n_groups = groups.len();
+                    let nodes_ref = &nodes;
+                    parallel::for_each(n_groups, |gi| {
+                        let base = gi * size;
+                        hasher.hash_words(&rows_u64[base * row_words..(base + size) * row_words], nodes_ref.level_mut(0, base, size));
+                        nodes_ref.climb(0, base, size, self.cut);
+                    });
+                } else {
+                    hasher.hash_words(rows_u64, nodes.level_mut(0, 0, n));
+                    nodes.climb(0, 0, n, self.cut);
+                }
                 nodes.tree.truncate(Self::start(n, self.cut));
                 nodes.assume_init()
             }

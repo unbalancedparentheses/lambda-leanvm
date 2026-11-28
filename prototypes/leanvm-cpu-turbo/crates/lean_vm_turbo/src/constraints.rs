@@ -172,7 +172,7 @@ fn expand(form: &Form, cols: &[&[F64]], eqr: &[F128], half: usize) -> (State, [F
     }
     let (blocks, n) = (half / 8, cols.len());
     let zero = F64x8::from_array(&[F64::ZERO; 8]);
-    let mut state = primitives::uninit_vec::<F128x8>(2 * blocks * width);
+    let mut state = leanvm_cpu_turbo::huge::uninit_huge_vec::<F128x8>(2 * blocks * width);
     let acc = {
         let (lows, highs) = state.split_at_mut(blocks * width);
         parallel::map_reduce_chunks_mut(

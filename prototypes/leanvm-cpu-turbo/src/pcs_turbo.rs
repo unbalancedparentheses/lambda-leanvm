@@ -938,9 +938,8 @@ impl Coef for F128 {
 }
 
 #[inline(always)]
-fn sums8<T: Coef>(block: &[T], q: usize, first: usize, outside: impl Fn(usize) -> T) -> ([T; 8], usize) {
-    let b = &block[8 * q..8 * q + 8];
-    let (s0, t0) = match (q, first) {
+fn s0_at<T: Coef>(block: &[T], q: usize, first: usize, outside: impl Fn(usize) -> T) -> (T, usize) {
+    match (q, first) {
         (0, 0) => (T::ZERO, 0),
         (0, _) => {
             let t = first.trailing_zeros() as usize;
@@ -954,7 +953,13 @@ fn sums8<T: Coef>(block: &[T], q: usize, first: usize, outside: impl Fn(usize) -
             let t = 3 + q.trailing_zeros() as usize;
             (block[8 * q - 1] + block[8 * q + (1 << t) - 1], t)
         }
-    };
+    }
+}
+
+#[inline(always)]
+fn sums8<T: Coef>(block: &[T], q: usize, first: usize, outside: impl Fn(usize) -> T) -> ([T; 8], usize) {
+    let b = &block[8 * q..8 * q + 8];
+    let (s0, t0) = s0_at(block, q, first, outside);
     (
         [
             s0,
@@ -1158,11 +1163,17 @@ impl Folded<'_> {
                     );
                     let idx_lo = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
                     let idx_hi = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
+                    let idx_sa = _mm512_setr_epi64(0, 0, 1, 2, 3, 4, 5, 6);
+                    let idx_sb = _mm512_setr_epi64(0, 1, 3, 3, 7, 5, 7, 7);
                     if let Some(g8) = g {
                         for (q, o) in eights.iter_mut().enumerate() {
-                            let (sf, t0) = sums8(fb, q, first, outside(f));
+                            let (s0, t0) = s0_at(fb, q, first, outside(f));
                             let fv = _mm512_loadu_si512(f8[q].as_ptr().cast());
-                            let sfv = _mm512_loadu_si512(sf.as_ptr().cast());
+                            let sf_raw = _mm512_xor_si512(
+                                _mm512_permutexvar_epi64(idx_sa, fv),
+                                _mm512_permutexvar_epi64(idx_sb, fv),
+                            );
+                            let sfv = _mm512_mask_set1_epi64(sf_raw, 1, s0.0 as i64);
                             let gv = _mm512_loadu_si512(g8[q].as_ptr().cast());
                             let cxl = _mm512_mask_set1_epi64(cx_base_lo, 1, self.cx[t0].c0 as i64);
                             let cxh = _mm512_mask_set1_epi64(cx_base_hi, 1, self.cx[t0].c1 as i64);
@@ -1190,9 +1201,13 @@ impl Folded<'_> {
                         }
                     } else {
                         for (q, o) in eights.iter_mut().enumerate() {
-                            let (sf, t0) = sums8(fb, q, first, outside(f));
+                            let (s0, t0) = s0_at(fb, q, first, outside(f));
                             let fv = _mm512_loadu_si512(f8[q].as_ptr().cast());
-                            let sfv = _mm512_loadu_si512(sf.as_ptr().cast());
+                            let sf_raw = _mm512_xor_si512(
+                                _mm512_permutexvar_epi64(idx_sa, fv),
+                                _mm512_permutexvar_epi64(idx_sb, fv),
+                            );
+                            let sfv = _mm512_mask_set1_epi64(sf_raw, 1, s0.0 as i64);
                             let cxl = _mm512_mask_set1_epi64(cx_base_lo, 1, self.cx[t0].c0 as i64);
                             let cxh = _mm512_mask_set1_epi64(cx_base_hi, 1, self.cx[t0].c1 as i64);
                             let lo_e = _mm512_xor_si512(
@@ -1254,8 +1269,10 @@ impl Folded<'_> {
                     let idx_odd = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
                     let idx_lo = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
                     let idx_hi = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
+                    let idx_sa = _mm512_setr_epi64(0, 0, 1, 2, 3, 4, 5, 6);
+                    let idx_sb = _mm512_setr_epi64(0, 1, 3, 3, 7, 5, 7, 7);
                     for (q, o) in eights.iter_mut().enumerate() {
-                        let (sf, t0) = sums8(fb, q, first, outside(f));
+                        let (s0, t0) = s0_at(fb, q, first, outside(f));
                         let fp = f8[q].as_ptr().cast::<u64>();
                         let fv0 = _mm512_loadu_si512(fp.cast());
                         let fv1 = _mm512_loadu_si512(fp.add(8).cast());
@@ -1263,11 +1280,16 @@ impl Folded<'_> {
                         let f_hi = _mm512_permutex2var_epi64(fv0, idx_odd, fv1);
                         let f_s = _mm512_xor_si512(f_lo, f_hi);
 
-                        let sfp = sf.as_ptr().cast::<u64>();
-                        let sv0 = _mm512_loadu_si512(sfp.cast());
-                        let sv1 = _mm512_loadu_si512(sfp.add(8).cast());
-                        let sf_lo = _mm512_permutex2var_epi64(sv0, idx_even, sv1);
-                        let sf_hi = _mm512_permutex2var_epi64(sv0, idx_odd, sv1);
+                        let sf_lo_raw = _mm512_xor_si512(
+                            _mm512_permutexvar_epi64(idx_sa, f_lo),
+                            _mm512_permutexvar_epi64(idx_sb, f_lo),
+                        );
+                        let sf_hi_raw = _mm512_xor_si512(
+                            _mm512_permutexvar_epi64(idx_sa, f_hi),
+                            _mm512_permutexvar_epi64(idx_sb, f_hi),
+                        );
+                        let sf_lo = _mm512_mask_set1_epi64(sf_lo_raw, 1, s0.c0 as i64);
+                        let sf_hi = _mm512_mask_set1_epi64(sf_hi_raw, 1, s0.c1 as i64);
                         let sf_s = _mm512_xor_si512(sf_lo, sf_hi);
 
                         let c0 = self.cx[t0].c0;

@@ -9,11 +9,15 @@
 
 use core::arch::x86_64::*;
 
+use primitives::field::gf2_64x2::x86_64::{reduce_halves512, times_x512};
+use primitives::field::{F128, F128Unreduced, powers};
 use primitives::hash::positions::row_positions;
 use verifier::keccak::{BITS, EMBED_BITS};
 
-use keccak_gkr::kernels::{GROUP, SLOTS, slot};
+use keccak_gkr::kernels::GROUP;
 use keccak_gkr::rmfe::RMFE;
+
+use crate::gkr_tables::byte_planes_to_words;
 
 const BLOCK_WORDS: usize = 8;
 const LANES: usize = 8;
@@ -21,7 +25,7 @@ const LANES: usize = 8;
 const ACTIVE_POINTS: usize = 22;
 const POINTS: usize = 24;
 const RESIDUES: usize = POINTS / LANES; // 3
-const HALF_SLOTS: usize = 65;
+pub const HALF_SLOTS: usize = 65;
 const WORDS: usize = 3;
 const FACTORS: usize = 6;
 const COLUMNS: u64 = 0x0102_0408_1020_4080;
@@ -294,10 +298,157 @@ unsafe fn extend8_unrolled(values: &[[__m512i; GROUP]; FACTORS], acc: &mut [__m5
     }
 }
 
+/// `2.75 KiB` L1d-resident AVX-512 `GFNI` evaluator for `P(s) in F128` directly on
+/// `reconstruct_half_planes`'s 22 native byte-planes!
+///
+/// Eliminates:
+/// - `18×` `transpose_bytes_256` calls/block in `reconstruct_half`,
+/// - `self.sums` staging buffer (`3.12 KiB`/thread),
+/// - `PowerBasis::to_poly` on `eq_table`,
+/// - `780` scalar `mul_wide` (`add_mul`) calls/block, and `PolyEval`!
+pub struct SkipEvalGfni128 {
+    mats: [[u64; 16]; ACTIVE_POINTS],
+}
+
+impl SkipEvalGfni128 {
+    pub fn new(s: F128) -> Self {
+        let pows = powers(s, 8 * ACTIVE_POINTS);
+        let mut mats = [[0u64; 16]; ACTIVE_POINTS];
+        for t in 0..ACTIVE_POINTS {
+            let imgs: [[u8; 16]; 8] = std::array::from_fn(|c| {
+                let [lo, hi] = pows[8 * t + c].to_limbs();
+                let mut b = [0u8; 16];
+                b[..8].copy_from_slice(&lo.to_le_bytes());
+                b[8..].copy_from_slice(&hi.to_le_bytes());
+                b
+            });
+            for o in 0..16 {
+                mats[t][o] = (0..8).fold(0u64, |m, k| {
+                    let row = (0..8).fold(0u8, |r, c| r | (((imgs[c][o] >> k) & 1) << c));
+                    m | (u64::from(row) << (8 * (7 - k)))
+                });
+            }
+        }
+        Self { mats }
+    }
+
+    #[inline(never)]
+    unsafe fn eval_half_65_acc(
+        &self,
+        planes: &[__m512i; ACTIVE_POINTS],
+        last: &[u8; ACTIVE_POINTS],
+        eq: F128,
+        acc: &mut SkipAccF128,
+    ) {
+        unsafe {
+            let zero = _mm512_setzero_si512();
+            let mut out_planes = [zero; 16];
+            for t in (0..ACTIVE_POINTS).step_by(2) {
+                let (x0, x1) = (planes[t], planes[t + 1]);
+                let (m0, m1) = (&self.mats[t], &self.mats[t + 1]);
+                for o in 0..16 {
+                    let g0 = _mm512_gf2p8affine_epi64_epi8::<0>(x0, _mm512_set1_epi64(m0[o] as i64));
+                    let g1 = _mm512_gf2p8affine_epi64_epi8::<0>(x1, _mm512_set1_epi64(m1[o] as i64));
+                    out_planes[o] = _mm512_ternarylogic_epi64::<0x96>(out_planes[o], g0, g1);
+                }
+            }
+            let words0 = byte_planes_to_words(out_planes[0..8].try_into().unwrap());
+            let words1 = byte_planes_to_words(out_planes[8..16].try_into().unwrap());
+
+            let [wl0, wl1] = eq.to_limbs();
+            let w0 = _mm512_set1_epi64(wl0 as i64);
+            let w1 = _mm512_set1_epi64(wl1 as i64);
+            let ws = _mm512_set1_epi64((wl0 ^ wl1) as i64);
+            for r in 0..8 {
+                let v0 = words0[r];
+                let v1 = words1[r];
+                let vs = _mm512_xor_si512(v0, v1);
+                let lane = &mut acc.lanes[r];
+                lane[0] = _mm512_xor_si512(lane[0], _mm512_clmulepi64_epi128::<0x00>(w0, v0));
+                lane[1] = _mm512_xor_si512(lane[1], _mm512_clmulepi64_epi128::<0x11>(w0, v0));
+                lane[2] = _mm512_xor_si512(lane[2], _mm512_clmulepi64_epi128::<0x00>(w1, v1));
+                lane[3] = _mm512_xor_si512(lane[3], _mm512_clmulepi64_epi128::<0x11>(w1, v1));
+                lane[4] = _mm512_xor_si512(lane[4], _mm512_clmulepi64_epi128::<0x00>(ws, vs));
+                lane[5] = _mm512_xor_si512(lane[5], _mm512_clmulepi64_epi128::<0x11>(ws, vs));
+            }
+
+            // Slot 64 (`HALF_SLOTS - 1`): 2 ZMM accumulators (8 output bytes each) over 22 input bytes!
+            let mut acc_last = [zero; 2];
+            for t in (0..ACTIVE_POINTS).step_by(2) {
+                let b0 = _mm512_set1_epi8(last[t] as i8);
+                let b1 = _mm512_set1_epi8(last[t + 1] as i8);
+                let m0 = self.mats[t].as_ptr();
+                let m1 = self.mats[t + 1].as_ptr();
+                for q in 0..2 {
+                    let g0 = _mm512_gf2p8affine_epi64_epi8::<0>(b0, _mm512_loadu_si512(m0.add(8 * q).cast()));
+                    let g1 = _mm512_gf2p8affine_epi64_epi8::<0>(b1, _mm512_loadu_si512(m1.add(8 * q).cast()));
+                    acc_last[q] = _mm512_ternarylogic_epi64::<0x96>(acc_last[q], g0, g1);
+                }
+            }
+            let lo = _mm_cvtsi128_si64(_mm512_cvtepi64_epi8(acc_last[0])) as u64;
+            let hi = _mm_cvtsi128_si64(_mm512_cvtepi64_epi8(acc_last[1])) as u64;
+            acc.last ^= eq.mul_unreduced(F128::new(lo, hi));
+        }
+    }
+}
+
+/// Unreduced AVX-512 Karatsuba accumulator for all `65` mixed skip slots across blocks!
+pub struct SkipAccF128 {
+    lanes: [[__m512i; 6]; 8],
+    last: F128Unreduced,
+}
+
+impl SkipAccF128 {
+    #[inline]
+    pub fn zero() -> Self {
+        let z = unsafe { _mm512_setzero_si512() };
+        Self {
+            lanes: [[z; 6]; 8],
+            last: F128Unreduced::ZERO,
+        }
+    }
+
+    #[inline]
+    pub fn merge(mut self, other: Self) -> Self {
+        unsafe {
+            for (a, b) in self.lanes.iter_mut().zip(other.lanes) {
+                for k in 0..6 {
+                    a[k] = _mm512_xor_si512(a[k], b[k]);
+                }
+            }
+        }
+        self.last ^= other.last;
+        self
+    }
+
+    pub fn finalize(self) -> [F128; HALF_SLOTS] {
+        let mut out = [F128::ZERO; HALF_SLOTS];
+        unsafe {
+            for r in 0..8 {
+                let [p0_e, p0_o, p1_e, p1_o, pm_e, pm_o] = self.lanes[r];
+                let d0_e = _mm512_xor_si512(p0_e, p1_e);
+                let d0_o = _mm512_xor_si512(p0_o, p1_o);
+                let d1_e = _mm512_ternarylogic_epi64::<0x96>(pm_e, d0_e, times_x512(p1_e));
+                let d1_o = _mm512_ternarylogic_epi64::<0x96>(pm_o, d0_o, times_x512(p1_o));
+                let d0 = reduce_halves512(d0_e, d0_o);
+                let d1 = reduce_halves512(d1_e, d1_o);
+                let mut lo = [0u64; 8];
+                let mut hi = [0u64; 8];
+                _mm512_storeu_si512(lo.as_mut_ptr().cast(), d0);
+                _mm512_storeu_si512(hi.as_mut_ptr().cast(), d1);
+                for k in 0..8 {
+                    out[8 * r + k] = F128::new(lo[k], hi[k]);
+                }
+            }
+        }
+        out[HALF_SLOTS - 1] = self.last.reduce();
+        out
+    }
+}
+
 pub struct SkipBlockTurbo {
     /// Compact single-half L1d accumulators: `3 × 65 × 64 B = 12.48 KiB` (26% of 48 KiB L1d!).
     acc: [[__m512i; HALF_SLOTS]; RESIDUES],
-    sums: [[u64; WORDS]; SLOTS],
     values: [[__m512i; GROUP]; FACTORS],
     weights: Vec<[__m512i; RESIDUES]>,
 }
@@ -319,14 +470,20 @@ impl SkipBlockTurbo {
             }
             Box::new(Self {
                 acc: [[zero; HALF_SLOTS]; RESIDUES],
-                sums: [[0u64; WORDS]; SLOTS],
                 values: [[zero; GROUP]; FACTORS],
                 weights: residues,
             })
         }
     }
 
-    pub fn run(&mut self, block: &[u64]) {
+    /// Fused `run` + direct byte-plane `SkipEvalGfni128` + unreduced AVX-512 Karatsuba accumulation!
+    pub fn run_eval_acc(
+        &mut self,
+        ev: &SkipEvalGfni128,
+        block: &[u64],
+        eq_halves: [F128; 2],
+        out_acc: &mut SkipAccF128,
+    ) {
         unsafe {
             let zero = _mm512_setzero_si512();
             let eval_v: [[__m512i; RESIDUES]; 2] = std::array::from_fn(|h| {
@@ -375,23 +532,24 @@ impl SkipBlockTurbo {
                         }
                     }
                 }
-                self.reconstruct_half(half);
+                let (planes, last) = self.reconstruct_half_planes();
+                ev.eval_half_65_acc(&planes, &last, eq_halves[half], out_acc);
             }
         }
     }
 
-    #[inline(always)]
-    unsafe fn reconstruct_half(&mut self, half: usize) {
+    #[inline(never)]
+    unsafe fn reconstruct_half_planes(&self) -> ([__m512i; ACTIVE_POINTS], [u8; ACTIVE_POINTS]) {
         unsafe {
             let zero = _mm512_setzero_si512();
             let cols_v = _mm512_set1_epi64(COLUMNS as i64);
-            for g in 0..9 {
+            let mut raw_planes = [[0u64; 8]; ACTIVE_POINTS];
+            for g in 0..8 {
                 let base = 8 * g;
-                let count = (HALF_SLOTS - base).min(8);
                 let mut points = [[0u64; LANES]; RESIDUES];
                 for (pts, acc) in points.iter_mut().zip(&self.acc) {
                     let mut residues = zero;
-                    for i in 0..count {
+                    for i in 0..8 {
                         let at = _mm512_set1_epi64((0xffu64 << (8 * i)) as i64);
                         let tr = _mm512_gf2p8affine_epi64_epi8::<0>(cols_v, acc[base + i]);
                         residues = _mm512_xor_si512(residues, _mm512_gf2p8affine_epi64_epi8::<0>(at, tr));
@@ -399,11 +557,16 @@ impl SkipBlockTurbo {
                     _mm512_storeu_si512(pts.as_mut_ptr().cast(), residues);
                 }
                 let mut bytes = [zero; RESIDUES];
-                for (&point, maps) in points.as_flattened()[..ACTIVE_POINTS].iter().zip(&CRT) {
-                    let pv = _mm512_set1_epi64(point as i64);
-                    for (b, m) in bytes.iter_mut().zip(maps) {
-                        let mv = _mm512_loadu_si512(m.as_ptr().cast());
-                        *b = _mm512_xor_si512(*b, _mm512_gf2p8affine_epi64_epi8::<0>(pv, mv));
+                let pts_flat = points.as_flattened();
+                for pt in (0..ACTIVE_POINTS).step_by(2) {
+                    let pv0 = _mm512_set1_epi64(pts_flat[pt] as i64);
+                    let pv1 = _mm512_set1_epi64(pts_flat[pt + 1] as i64);
+                    let maps0 = &CRT[pt];
+                    let maps1 = &CRT[pt + 1];
+                    for r in 0..RESIDUES {
+                        let g0 = _mm512_gf2p8affine_epi64_epi8::<0>(pv0, _mm512_loadu_si512(maps0[r].as_ptr().cast()));
+                        let g1 = _mm512_gf2p8affine_epi64_epi8::<0>(pv1, _mm512_loadu_si512(maps1[r].as_ptr().cast()));
+                        bytes[r] = _mm512_ternarylogic_epi64::<0x96>(bytes[r], g0, g1);
                     }
                 }
                 let mut bwords = [[0u64; LANES]; RESIDUES];
@@ -411,18 +574,47 @@ impl SkipBlockTurbo {
                     _mm512_storeu_si512(dst.as_mut_ptr().cast(), v);
                 }
                 let flat = bwords.as_flattened();
-                let words = transpose_bytes_256(std::array::from_fn(|z| {
-                    [flat[z], flat[8 + z], flat[16 + z], 0]
-                }));
-                for i in 0..count {
-                    self.sums[slot(half, base + i)] = std::array::from_fn(|k| words[8 * k + i]);
+                for b in 0..ACTIVE_POINTS {
+                    raw_planes[b][g] = flat[b];
                 }
             }
-        }
-    }
 
-    #[inline(always)]
-    pub fn get(&self, i: usize) -> [u64; WORDS] {
-        self.sums[i]
+            // Group 8: only slot 64 (lane 0) is needed!
+            let mut last_bytes = [0u8; ACTIVE_POINTS];
+            {
+                let mut points = [[0u64; LANES]; RESIDUES];
+                let at0 = _mm512_set1_epi64(0xffi64);
+                for (pts, acc) in points.iter_mut().zip(&self.acc) {
+                    let tr = _mm512_gf2p8affine_epi64_epi8::<0>(cols_v, acc[64]);
+                    let residues = _mm512_gf2p8affine_epi64_epi8::<0>(at0, tr);
+                    _mm512_storeu_si512(pts.as_mut_ptr().cast(), residues);
+                }
+                let mut bytes = [zero; RESIDUES];
+                let pts_flat = points.as_flattened();
+                for pt in (0..ACTIVE_POINTS).step_by(2) {
+                    let pv0 = _mm512_set1_epi64(pts_flat[pt] as i64);
+                    let pv1 = _mm512_set1_epi64(pts_flat[pt + 1] as i64);
+                    let maps0 = &CRT[pt];
+                    let maps1 = &CRT[pt + 1];
+                    for r in 0..RESIDUES {
+                        let g0 = _mm512_gf2p8affine_epi64_epi8::<0>(pv0, _mm512_loadu_si512(maps0[r].as_ptr().cast()));
+                        let g1 = _mm512_gf2p8affine_epi64_epi8::<0>(pv1, _mm512_loadu_si512(maps1[r].as_ptr().cast()));
+                        bytes[r] = _mm512_ternarylogic_epi64::<0x96>(bytes[r], g0, g1);
+                    }
+                }
+                let mut bwords = [[0u64; LANES]; RESIDUES];
+                for (dst, &v) in bwords.iter_mut().zip(&bytes) {
+                    _mm512_storeu_si512(dst.as_mut_ptr().cast(), v);
+                }
+                let flat = bwords.as_flattened();
+                for b in 0..ACTIVE_POINTS {
+                    last_bytes[b] = (flat[b] & 0xff) as u8;
+                }
+            }
+
+            let planes: [__m512i; ACTIVE_POINTS] =
+                std::array::from_fn(|b| _mm512_loadu_si512(raw_planes[b].as_ptr().cast()));
+            (planes, last_bytes)
+        }
     }
 }

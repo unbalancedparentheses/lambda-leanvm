@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::mem::MaybeUninit;
 use std::time::Instant;
 
-use keccak_gkr::kernels::{GROUP, slot};
+use keccak_gkr::kernels::GROUP;
 use keccak_gkr::rmfe::RMFE;
 
 const PACKS: usize = 32;
@@ -42,7 +42,6 @@ fn mixed_points() -> [usize; MIXED] {
 }
 use keccak_gkr::{Opening, Openings, OutputClaim, Shape, WordOpening};
 use primitives::bit_fold::{BLOCK as BF_ROWS, BitFold};
-use primitives::field::gf2_64::mul_wide;
 use primitives::field::{F64, F128, F128Unreduced, powers};
 use primitives::hash::STATE_LANES;
 use primitives::multilinear::{eq_table, interp, mle_eval, poly_eval};
@@ -51,8 +50,8 @@ use primitives::transcript::ProverState;
 use verifier::keccak::{BITS, EMBED_BITS, LANE_BITS, LOCAL_BITS, PACK, PRODUCT_BITS, along, linear_transpose};
 
 use crate::gkr_products::{ProductAcc, ProductSumsTurbo, coefficients as product_coefficients};
-use crate::gkr_skip::SkipBlockTurbo;
-use crate::gkr_tables::{ROW, RoundF128, RowMapsF128, fold_row_f128};
+use crate::gkr_skip::{SkipAccF128, SkipBlockTurbo, SkipEvalGfni128};
+use crate::gkr_tables::{ROW, RoundF128, RowMapsF128, fold_row_f128, fold_row_f128_ky};
 use crate::huge::uninit_huge_vec;
 use crate::witness_turbo::{TurboWitness, transpose64_avx512, with_advance_scratch};
 
@@ -174,51 +173,6 @@ impl PowerBasis {
     }
 }
 
-struct PolyEval {
-    tables: Vec<[F128; 256]>,
-}
-
-impl PolyEval {
-    fn new(s: F128, n_bytes: usize) -> Self {
-        Self {
-            tables: powers(s, 8 * n_bytes)
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .map(|weights| {
-                    let mut t = [F128::ZERO; 256];
-                    for (bit, &w) in weights.iter().enumerate() {
-                        for byte in (1usize << bit)..(2 << bit) {
-                            t[byte] = t[byte - (1 << bit)] + w;
-                        }
-                    }
-                    t
-                })
-                .collect(),
-        }
-    }
-
-    #[inline]
-    fn eval(&self, words: &[u64]) -> F128 {
-        let mut acc = F128::ZERO;
-        for (k, table) in self.tables.iter().enumerate() {
-            acc += table[((words[k / 8] >> (8 * (k % 8))) & 0xff) as usize];
-        }
-        acc
-    }
-}
-
-#[inline(always)]
-fn add_mul<const A: usize, const B: usize, const N: usize>(acc: &mut [u64; N], a: &[u64; A], b: &[u64; B]) {
-    for (i, &a) in a.iter().enumerate() {
-        for (k, &b) in b.iter().enumerate() {
-            let p = mul_wide(a, b);
-            acc[i + k] ^= p as u64;
-            acc[i + k + 1] ^= (p >> 64) as u64;
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 struct Rows {
     m: usize,
@@ -337,6 +291,10 @@ fn local_round(tables: &[[F128; 4]], kappa: F128) -> [F128; 4] {
 
 thread_local! {
     static TLS_QUAD_ROWS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    static TLS_KY_QUAD: RefCell<Box<KyQuad>> = RefCell::new(Box::new(KyQuad {
+        c0: [[0u64; 320]; 4],
+        c1: [[0u64; 320]; 4],
+    }));
 }
 
 #[inline]
@@ -350,7 +308,19 @@ fn with_quad_rows<R>(len: usize, f: impl FnOnce(&mut [u64]) -> R) -> R {
     })
 }
 
-/// Pass 0 (`Tables`): Standard-basis `RowMapsF128` + Cyclic-5 `alpha` scaling + zero-spill `quad_sums` + L3-aware NT stores.
+#[inline]
+fn with_ky_quad<R>(f: impl FnOnce(&mut KyQuad) -> R) -> R {
+    TLS_KY_QUAD.with(|cell| f(&mut cell.borrow_mut()))
+}
+
+#[repr(C, align(64))]
+struct KyQuad {
+    c0: [[u64; 320]; 4],
+    c1: [[u64; 320]; 4],
+}
+
+/// Pass 0 (`Tables`): `ky`-tiled `20.48 KiB` L1d-resident Standard-basis `RowMapsF128` + Cyclic-5
+/// `alpha` scaling + `quad_sums` + L3-aware NT stores (ZERO `102.4 KiB` L2 spill/reload!).
 #[allow(clippy::too_many_arguments)]
 fn pass_tables_tiled(
     witness: &TurboWitness,
@@ -394,9 +364,10 @@ fn pass_tables_tiled(
             let n = (to_active.live - r_start).min(group);
             let round_idx = rounds[segment];
             let stream = Stream::new();
-            with_quad_rows(group * ROW, |rows_fallback| {
+
+            with_quad_rows(group * ROW, |rows| {
                 with_advance_scratch(|adv| {
-                    for (g, chunk) in rows_fallback[..n * ROW]
+                    for (g, chunk) in rows[..n * ROW]
                         .as_chunks_mut::<{ 2 * ROW }>()
                         .0
                         .iter_mut()
@@ -408,12 +379,12 @@ fn pass_tables_tiled(
                     if n % 2 == 1 {
                         let off = (n - 1) * ROW;
                         let blk = witness.layer_into(round_idx, r_start / 2 + n / 2, adv);
-                        row_maps.rows_scaled(blk, &mut rows_fallback[off..off + ROW], 1, round_f128);
+                        row_maps.rows_scaled(blk, &mut rows[off..off + ROW], 1, round_f128);
                     }
                 });
                 let row_ref = |k: usize| {
                     if k % group < n {
-                        &rows_fallback[(k % group) * ROW..][..ROW]
+                        &rows[(k % group) * ROW..][..ROW]
                     } else {
                         &pads[segment * ROW..][..ROW]
                     }
@@ -421,7 +392,7 @@ fn pass_tables_tiled(
                 let terms = round_f128.quad_sums(std::array::from_fn(row_ref));
                 sums.add_weighted(terms, eq[groups * segment + t]);
                 let out = unsafe { ptr.slice((to_active.live * segment + r_start) * ROW, n * ROW) };
-                stream.copy(out, &rows_fallback[..n * ROW]);
+                stream.copy(out, &rows[..n * ROW]);
             });
         },
         F128Sums::merge,
@@ -444,7 +415,7 @@ fn pass_tables_tiled(
     )
 }
 
-/// Fold pass (`Tail`): binds 1 or 2 variables in standard `F128` and sums the next 1 or 2 rounds.
+/// Fold pass (`Tail`): `ky`-tiled `20.48 KiB` L1d-resident fold + `quad_sums` + L3-aware stores!
 fn pass_fold_f128(
     round_f128: &RoundF128,
     src: &[MaybeUninit<u64>],
@@ -460,6 +431,7 @@ fn pass_fold_f128(
     let eq = eq_table(if group == 4 { &point[1..] } else { point });
     let (tasks, groups) = (to.live.div_ceil(group), to.m / group);
     let ptr = parallel::SendPtr(dst[..to.len() * ROW].as_mut_ptr());
+    let use_stream = to.len() * ROW * std::mem::size_of::<u64>() > (16 << 20);
 
     let mut sums = parallel::map_reduce_with_state(
         to.segments * tasks,
@@ -469,6 +441,59 @@ fn pass_fold_f128(
             let (segment, t) = (task / tasks, task % tasks);
             let r_start = group * t;
             let n = (to.live - r_start).min(group);
+
+            // Hot path (`n == 4 && scaled`): tile by `ky in 0..5` (`20.48 KiB` L1d-resident)!
+            if n == 4 && round_f128.is_scaled() {
+                with_ky_quad(|q| {
+                    let zero = unsafe { core::arch::x86_64::_mm512_setzero_si512() };
+                    let mut acc_lo = [[zero; 3]; 4];
+                    let mut acc_hi = [[zero; 3]; 4];
+                    let stream = use_stream.then(Stream::new);
+                    let row_base = to.live * segment + r_start;
+                    let v0 = to.m * segment + r_start;
+                    let row = |v: usize, b: usize| {
+                        let u = eq_ch.len() * v + b;
+                        unsafe { from.row(src, pads, u / from.m, u % from.m) }
+                    };
+                    for ky in 0..5 {
+                        for r in 0..4 {
+                            let v = v0 + r;
+                            match eq_ch.len() {
+                                2 => fold_row_f128_ky(ky, &mut q.c0[r], &mut q.c1[r], row(v, 0), [(row(v, 1), eq_ch[1])]),
+                                _ => fold_row_f128_ky(
+                                    ky,
+                                    &mut q.c0[r],
+                                    &mut q.c1[r],
+                                    row(v, 0),
+                                    [(row(v, 1), eq_ch[1]), (row(v, 2), eq_ch[2]), (row(v, 3), eq_ch[3])],
+                                ),
+                            }
+                        }
+                        let rc0 = q.c0.each_ref().map(|a| a.as_ptr());
+                        let rc1 = q.c1.each_ref().map(|a| a.as_ptr());
+                        unsafe { round_f128.quad_sums_ky_scaled(ky, rc0, rc1, &mut acc_lo, &mut acc_hi) };
+                        let off_ky = 320 * ky;
+                        for r in 0..4 {
+                            let row_off = (row_base + r) * ROW;
+                            unsafe {
+                                let d0 = ptr.slice(row_off + off_ky, 320);
+                                let d1 = ptr.slice(row_off + BITS + off_ky, 320);
+                                if let Some(ref st) = stream {
+                                    st.copy(d0, &q.c0[r]);
+                                    st.copy(d1, &q.c1[r]);
+                                } else {
+                                    d0.write_copy_of_slice(&q.c0[r]);
+                                    d1.write_copy_of_slice(&q.c1[r]);
+                                }
+                            }
+                        }
+                    }
+                    let terms = unsafe { round_f128.finish_quad_sums_scaled(acc_lo, acc_hi) };
+                    sums.add_weighted(terms, eq[groups * segment + t]);
+                });
+                return;
+            }
+
             with_quad_rows(group * ROW, |rows| {
                 for (v, out) in (to.m * segment + r_start..).zip(rows[..n * ROW].as_chunks_mut::<ROW>().0) {
                     let row = |b: usize| {
@@ -494,9 +519,7 @@ fn pass_fold_f128(
                 let terms = round_f128.quad_sums(std::array::from_fn(row_ref));
                 sums.add_weighted(terms, eq[groups * segment + t]);
                 let out = unsafe { ptr.slice((to.live * segment + r_start) * ROW, n * ROW) };
-                // Keep outputs that fit inside one 32 MiB CCD L3 (Passes 2..6: <= 13.1 MiB) temporal;
-                // stream larger passes (>= 16 MiB, Pass 1 = 52.4 MiB) to avoid cross-CCD RFO fetches.
-                if to.len() * ROW * std::mem::size_of::<u64>() > (16 << 20) {
+                if use_stream {
                     Stream::new().copy(out, &rows[..n * ROW]);
                 } else {
                     out.write_copy_of_slice(&rows[..n * ROW]);
@@ -575,7 +598,7 @@ fn prove_layer(
     let mut value = poly_eval(&product, s);
     bd.product_ms += t.elapsed().as_secs_f64() * 1e3;
 
-    // 2. Skip sums (22-point tight CRT + single-pass 512-bit witness load + vpternlogq)
+    // 2. Skip sums (22-pt tight CRT + 2.75 KiB L1d GFNI direct byte-plane eval + unreduced Karatsuba F128)
     let t = Instant::now();
     let basis = PowerBasis::new(s).expect("an `s` outside `K` has a power basis");
     let binary: [F128; GROUP] = std::array::from_fn(|q| {
@@ -583,41 +606,27 @@ fn prove_layer(
         (F128::ONE + half) * poly_eval(&per_pack[q], s) + half * poly_eval(&per_pack[GROUP + q], s)
     });
     let polys: Vec<[u64; 2]> = claim.weights.iter().map(|&w| basis.to_poly(w)).collect();
-    let groups_poly: Vec<[u64; 2]> = eq_table(&claim.point[SKIP..])
-        .iter()
-        .map(|&e| basis.to_poly(e))
-        .collect();
+    let eq_halves_table = eq_table(&claim.point[SKIP..]);
+    let skip_eval = SkipEvalGfni128::new(s);
     let mixed = parallel::map_reduce_with_state(
         rounds.len() * written,
         || SkipBlockTurbo::new(&polys),
-        || vec![[0u64; 5]; MIXED],
+        SkipAccF128::zero,
         |skip, total, task| {
             let (seg, g) = (task / written, task % written);
             let row = g + nb * seg;
+            let eq_h = [eq_halves_table[2 * row], eq_halves_table[2 * row + 1]];
             with_advance_scratch(|adv| {
                 let block = witness.layer_into(rounds[seg], g, adv);
-                skip.run(block);
+                skip.run_eval_acc(&skip_eval, block, eq_h, total);
             });
-            for half in 0..2 {
-                let gw = &groups_poly[2 * row + half];
-                for (i, total) in total.iter_mut().enumerate() {
-                    add_mul(total, &skip.get(slot(half, i)), gw);
-                }
-            }
         },
-        |mut a, b| {
-            for (x, y) in a.iter_mut().zip(b) {
-                for (x, y) in x.iter_mut().zip(y) {
-                    *x ^= y;
-                }
-            }
-            a
-        },
-    );
-    let eval = PolyEval::new(s, 40);
+        SkipAccF128::merge,
+    )
+    .finalize();
     let mut sums = vec![F128::ZERO; TERNARY];
     for (sl, p) in mixed_points().into_iter().enumerate() {
-        sums[p] = eval.eval(&mixed[sl]);
+        sums[p] = mixed[sl];
     }
     for (q, &v) in binary.iter().enumerate() {
         sums[ternary(q)] = v;
