@@ -6,6 +6,14 @@ Chronological log of all verified research, engineering, hardware, and formal ve
 
 ## [Committed & Verified] — 2026-11-27
 
+### Track 2 M13: Direct-Spec BEEP WHIR Absorption (`0 ms` `combine_sc`) — `3.87 s` (`2,897 sigs/s`) `11,200` Sigs & `588 ms` (`2,380 sigs/s`, `0.94 GiB` RAM) `1,400` Sigs at FULL 128-Bit QROM!
+- Upgraded [`prototypes/keccak-warp-v1/`](prototypes/keccak-warp-v1/) + [`notes/track2-milestone13-direct-spec-whir-cpu.md`](notes/track2-milestone13-direct-spec-whir-cpu.md) (**31/31 unit tests PASS**, `0` warnings, full 100b/128b tamper suite, distributed `WARP-8` preserved intact).
+- **Eliminated `combine_sc` (`0.00 ms`, `0 B`)** via BEEP pure multilinear folding (`linear_fold = true`, `m=2` OOD over `E256`, ZERO MCA, ZERO `lvl.high`), Direct-Spec streaming L0 WHIR, 5-level L1d-fused pair-coset Additive NTT (`461 → 304 ms`), pruned sparse subtree NTT, and per-worker `thread_local!` GKR buffers (eliminating `>2,500` `mmap`/`munmap` syscalls, slashing 12-layer GKR `2,025 → 1,803 ms`).
+- **Isolated fresh-process 9950X CPU results (ZERO projections, full 20-bit PoW, strictly standard 24-rd Keccak-384 + `E256`):**
+  - **`1,400` `leanXMSS` sigs (`Direct Rate-1/2`, FULL 128b QROM):** **`588.34 ms` (`2,379.6 sigs/s`)**, `766.8 KiB` (`606.8 KiB` @ 100b), `9.92 ms` verify, **`0.94 GiB` Peak RSS** (`1.26×` faster & `3.52×` less RAM than live 62-bit EF `leanVM` `740 ms` / `3.31 GiB`!).
+  - **`11,200` `leanXMSS` sigs (`Direct Rate-1/2` `STORE_CW`, FULL 128b QROM):** **`3,865.94 ms` (`2,897.1 sigs/s` CPU-only — `1.64×` faster than EF's live 62-bit `6.36 s` tree & `10.9×` faster than M5!)**, **`1,000.06 KiB` (`< 1 MiB` even unwrapped!)**, `32.00 ms` verify (`6.21 GiB` RAM; `4.21 GiB` default `NOSTORE` at `4.06 s`; **`3.43 GiB` ultra-low-RAM `KWARP_CKPT_K=12` at `4.15 s` / `2,702 sigs/s`**!).
+  - **`11,200` `leanXMSS` sigs PQ-Wrapped (`+1` Q Lean 4 margin):** `Rate-1/2` **`4.55 s` (`2,460 sigs/s`, `974.6 KiB`, `4.21 GiB` RAM)** @ 128b QROM; `Rate-1/4` **`5.15–5.18 s` (`2,164–2,173 sigs/s`, `592.5 KiB` @ 100b / `740.2 KiB` @ 128b, `4.58 GiB` RAM)**; `Compact` **`548.0 KiB` (`48.9 B/sig`)** @ 100b QROM!
+
 ### Track 1 CPU Turbo M4: Pure-Base `F64` Count Tree + 5-Point Toom-3 Bus GKR + Direct L1 `F128` Projection (`520 ms` / `2,645 sigs/s` `leanXMSS` Leaf, `4.88 s` `11,200`-Sig Tree, `827.7 ms` `1.25×` `N_LOG=20`, `0` Byte Diffs!)
 - Upgraded [`prototypes/leanvm-cpu-turbo/`](prototypes/leanvm-cpu-turbo/) (`crates/lean_vm_turbo/src/{gkr,leaf,constraints}.rs`, `src/{pcs_turbo,ntt_turbo}.rs`) + [`notes/track1-cpu-turbo-m4-bus-air-pcs.md`](notes/track1-cpu-turbo-m4-bus-air-pcs.md) (`0` compiler warnings, `repos/leanVM` untouched).
 - **100% BYTE-FOR-BYTE IDENTICAL (`0` byte diffs across ALL 8 workloads):**

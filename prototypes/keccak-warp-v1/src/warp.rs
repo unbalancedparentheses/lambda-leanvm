@@ -340,7 +340,6 @@ pub fn commit_witness_only_with_scratch(
     // with `2 * lanes = 32` parallel half-coset tasks so ALL 32 cores stay saturated!
     if params.log_inv_rate >= 1
         && msg_len >= 16
-        && lanes < 32
         && encoded_scratch.len() >= lanes * msg_len
     {
         let num_cosets = 1usize << params.log_inv_rate;
@@ -575,7 +574,7 @@ pub fn commit_witness_only(
     witness: Vec<K>,
 ) -> CommittedInput {
     let sc_len = if params.log_inv_rate >= 1 && params.lane_msg_len() >= 16 {
-        if params.lanes() < 32 {
+        if params.lanes() < 32 || params.lanes() * params.lane_msg_len() <= (1usize << 27) {
             params.lanes() * params.lane_msg_len()
         } else {
             params.lanes() * (params.lane_msg_len() >> 1)
@@ -612,7 +611,10 @@ pub fn commit_witness_rs_no_store(
     let mut dt_hash_ns = 0u128;
     let mut total_perms = 0u64;
 
-    if lanes < 32 {
+    // Use full-coset pair-fused NTT (`1×` witness read per full coset + shared `butterfly_k_copy`)
+    // whenever `enc_coset` fits comfortably (`<= 1.0 GiB`, i.e., `lanes * msg_len <= 1 << 27` -> up to `mu = 27`!)
+    // so BOTH `k0 = 4` (`16` lanes) AND `k0 = 6` (`64` lanes) halve witness DRAM reads & top-level muls!
+    if lanes < 32 || lanes * msg_len <= (1usize << 27) {
         let num_cosets = 1usize << params.log_inv_rate;
         let mut enc_coset: Vec<K> =
             unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(lanes * msg_len) };
@@ -734,8 +736,9 @@ pub fn commit_witness_rs_no_store(
 }
 
 /// On-demand streaming RS L0 leaf evaluation for `commit_witness_rs_no_store`:
-/// Re-encodes ONLY the cosets/half-cosets touched by `queries` using a single reusable scratch buffer
-/// and extracts ONLY the queried column byte payloads (`lanes * 8 B` each) — ZERO `2–4 GiB` `codeword_cols`!
+/// Parallelizes over `lane in 0..lanes` ONCE so each lane's `16 MiB` row stays hot in L3 cache across
+/// all touched half-cosets (`4×` less `witness` DRAM traffic!), using our pruned sparse subtree NTT
+/// (`encode_rs_k_half_coset_sparse`) with a per-thread `8 MiB` scratch buffer (ZERO `512 MiB` alloc!).
 pub fn open_rs_k_leaves_streaming(
     ntt: &AdditiveNtt,
     witness: &[K],
@@ -750,59 +753,115 @@ pub fn open_rs_k_leaves_streaming(
 
     let mut out = std::collections::HashMap::with_capacity(unique.len());
     if log_inv_rate >= 1 && msg_len >= 16 {
-        if lanes < 32 {
-            let num_cosets = 1usize << log_inv_rate;
-            let mut by_c: Vec<Vec<usize>> = vec![Vec::new(); num_cosets];
-            for &col in &unique {
-                by_c[col / msg_len].push(col);
-            }
-            let mut enc_coset: Vec<K> =
-                unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(lanes * msg_len) };
-            for (c, cols) in by_c.iter().enumerate() {
-                if cols.is_empty() {
-                    continue;
+        let sub_len = msg_len >> 1;
+        let num_cosets = 1usize << log_inv_rate;
+        let num_hc = 2 * num_cosets;
+        let mut by_hc: Vec<Vec<(usize, usize)>> = vec![Vec::new(); num_hc];
+        for (u_idx, &col) in unique.iter().enumerate() {
+            let hc = col / sub_len;
+            by_hc[hc].push((col - hc * sub_len, u_idx));
+        }
+        let by_coset: Vec<(usize, Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>)> = (0..num_cosets)
+            .filter_map(|c| {
+                let lo = &by_hc[2 * c];
+                let hi = &by_hc[2 * c + 1];
+                if lo.is_empty() && hi.is_empty() {
+                    return None;
                 }
-                ntt.encode_rs_k_coset_par(witness, lanes, msg_len, log_inv_rate, c, &mut enc_coset);
-                let col_offset = c * msg_len;
-                for &col in cols {
-                    let local = col - col_offset;
-                    let mut buf = Vec::with_capacity(lanes * 8);
-                    for lane in 0..lanes {
-                        buf.extend_from_slice(&enc_coset[lane * msg_len + local].to_le_bytes());
-                    }
-                    out.insert(col, buf);
-                }
-            }
-        } else {
-            let sub_len = msg_len >> 1;
-            let num_hc = 2usize << log_inv_rate;
-            let mut by_hc: Vec<Vec<usize>> = vec![Vec::new(); num_hc];
-            for &col in &unique {
-                by_hc[col / sub_len].push(col);
-            }
-            let mut enc_half: Vec<K> =
-                unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(lanes * sub_len) };
-            for (hc, cols) in by_hc.iter().enumerate() {
-                if cols.is_empty() {
-                    continue;
-                }
-                enc_half
-                    .par_chunks_mut(sub_len)
-                    .enumerate()
-                    .for_each(|(lane, dst_row)| {
+                let loc_lo: Vec<usize> = lo.iter().map(|&(l, _)| l).collect();
+                let u_lo: Vec<usize> = lo.iter().map(|&(_, u)| u).collect();
+                let loc_hi: Vec<usize> = hi.iter().map(|&(l, _)| l).collect();
+                let u_hi: Vec<usize> = hi.iter().map(|&(_, u)| u).collect();
+                Some((c, loc_lo, u_lo, loc_hi, u_hi))
+            })
+            .collect();
+        let n_u = unique.len();
+
+        // Pair-fused full-coset sparse NTT: reads each lane's `row` ONCE per full coset (`2×` fewer
+        // DRAM reads & `2×` fewer top-level `VPCLMULQDQ` muls!) with per-worker `(lo, hi)` scratch!
+        let lane_vals: Vec<Vec<K>> = if lanes >= 32 {
+            (0..lanes)
+                .into_par_iter()
+                .map_init(
+                    || {
+                        (
+                            unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit::<K>(sub_len) },
+                            unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit::<K>(sub_len) },
+                        )
+                    },
+                    |(dst_lo, dst_hi), lane| {
                         let row = &witness[lane * msg_len..(lane + 1) * msg_len];
-                        ntt.encode_rs_k_half_coset(row, log_inv_rate, hc, dst_row);
-                    });
-                let col_offset = hc * sub_len;
-                for &col in cols {
-                    let local = col - col_offset;
-                    let mut buf = Vec::with_capacity(lanes * 8);
-                    for lane in 0..lanes {
-                        buf.extend_from_slice(&enc_half[lane * sub_len + local].to_le_bytes());
-                    }
-                    out.insert(col, buf);
+                        let mut vals = vec![K::ZERO; n_u];
+                        for (c, loc_lo, u_lo, loc_hi, u_hi) in &by_coset {
+                            ntt.encode_rs_k_coset_sparse(
+                                row,
+                                log_inv_rate,
+                                *c,
+                                loc_lo,
+                                loc_hi,
+                                dst_lo,
+                                dst_hi,
+                            );
+                            for (&loc, &ui) in loc_lo.iter().zip(u_lo) {
+                                vals[ui] = dst_lo[loc];
+                            }
+                            for (&loc, &ui) in loc_hi.iter().zip(u_hi) {
+                                vals[ui] = dst_hi[loc];
+                            }
+                        }
+                        vals
+                    },
+                )
+                .collect()
+        } else {
+            let n_act = by_coset.len();
+            let tasks: Vec<(usize, usize, Vec<K>, Vec<K>)> = (0..(lanes * n_act))
+                .into_par_iter()
+                .map_init(
+                    || {
+                        (
+                            unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit::<K>(sub_len) },
+                            unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit::<K>(sub_len) },
+                        )
+                    },
+                    |(dst_lo, dst_hi), tid| {
+                        let lane = tid / n_act;
+                        let ai = tid % n_act;
+                        let (c, ref loc_lo, _, ref loc_hi, _) = by_coset[ai];
+                        let row = &witness[lane * msg_len..(lane + 1) * msg_len];
+                        ntt.encode_rs_k_coset_sparse(
+                            row,
+                            log_inv_rate,
+                            c,
+                            loc_lo,
+                            loc_hi,
+                            dst_lo,
+                            dst_hi,
+                        );
+                        let got_lo: Vec<K> = loc_lo.iter().map(|&loc| dst_lo[loc]).collect();
+                        let got_hi: Vec<K> = loc_hi.iter().map(|&loc| dst_hi[loc]).collect();
+                        (lane, ai, got_lo, got_hi)
+                    },
+                )
+                .collect();
+            let mut grid = vec![vec![K::ZERO; n_u]; lanes];
+            for (lane, ai, got_lo, got_hi) in tasks {
+                for (&ui, &val) in by_coset[ai].2.iter().zip(&got_lo) {
+                    grid[lane][ui] = val;
+                }
+                for (&ui, &val) in by_coset[ai].4.iter().zip(&got_hi) {
+                    grid[lane][ui] = val;
                 }
             }
+            grid
+        };
+
+        for (u_idx, &col) in unique.iter().enumerate() {
+            let mut buf = Vec::with_capacity(lanes * 8);
+            for lane in 0..lanes {
+                buf.extend_from_slice(&lane_vals[lane][u_idx].to_le_bytes());
+            }
+            out.insert(col, buf);
         }
     } else {
         let block_len = msg_len << log_inv_rate;

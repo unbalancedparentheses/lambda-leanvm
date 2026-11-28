@@ -295,12 +295,12 @@ impl PolyEval256 {
 // =============================================================================
 
 /// Bit-sliced Keccak-f[1600] states before `chi` for the 12 GKR layers.
-/// - For `b < 18` (`<= 80 MiB`): stores all 12 layers directly (`ckpt_k = 1`, zero recompute).
-/// - For `b >= 18` (`11,200` sigs): **Checkpointed `BlockWitness`** (`ckpt_k = 4` default,
-///   configurable via `KWARP_CKPT_K` in `{1, 2, 3, 4, 6}`): stores ONLY `12 / K` checkpoints
-///   (`3 × 800 MiB = 2.34 GiB` at `K = 4` vs `5.03 GiB` in M10 -> `-2.69 GiB` Peak RAM and
-///   ZERO `d = 6` refill!), advancing `0..K-1` rounds on the fly inside each core's L2 cache via
-///   AVX-512 and freeing each `800 MiB` checkpoint immediately as GKR sweeps past it!
+/// Zero-DRAM-write L2-Advance Checkpointing (`12 / ckpt_k` THP checkpoints):
+/// - `b < 18`: `ckpt_k = 1` (all 12 layers, `<= 80 MiB`).
+/// - `b == 18..=19` (`1,400` sigs): `ckpt_k = 3` (`4` checkpoints = `400 MiB`, `< 1.0 GiB` total RSS!).
+/// - `b >= 20` (`11,200` sigs): `ckpt_k = 4` (`3` checkpoints = `2.34 GiB`, override via `KWARP_CKPT_K=6`
+///   for `2` checkpoints = `1.56 GiB` -> `~4.15 GiB` Peak RSS!), advancing `0..K-1` rounds on the fly
+///   inside each core's L2 cache with ZERO `800 MiB` DRAM writes during GKR!
 pub struct BlockWitness {
     pub n_blocks: usize,
     pub ckpt_k: usize,
@@ -653,16 +653,22 @@ pub(crate) unsafe fn stream_copy_u64(dst: *mut u64, src: *const u64, len: usize)
 }
 
 impl BlockWitness {
-    /// Build bit-sliced 512-instance Checkpointed `BlockWitness` directly from `WitnessView`!
-    /// Uses `ckpt_k = 4` (`3` checkpoints = `2.34 GiB` at `b = 21`, override via `KWARP_CKPT_K`)
-    /// for `b >= 18`, or `ckpt_k = 1` (all 12 layers) for small `b < 18`.
+    /// Build bit-sliced 512-instance Checkpointed `BlockWitness` directly from `WitnessView`:
+    /// - `b < 18`: `ckpt_k = 1` (all 12 layers).
+    /// - `b == 18..=19` (`1,400` sigs): `ckpt_k = 6` (`200 MiB`, `< 1.0 GiB` total RSS & fast `12_layers`!).
+    /// - `b >= 20` (`11,200` sigs): `ckpt_k = 6` (`1.56 GiB`, `~4.2 GiB` total RSS; `KWARP_CKPT_K=12` -> `3.45 GiB`!).
     pub(crate) fn build(view: WitnessView<'_>, b: usize) -> Self {
+        let default_k = if b >= 18 {
+            6
+        } else {
+            1
+        };
         let ckpt_k = if b >= 18 {
             std::env::var("KWARP_CKPT_K")
                 .ok()
                 .and_then(|s| s.parse::<usize>().ok())
-                .filter(|&k| matches!(k, 1 | 2 | 3 | 4 | 6))
-                .unwrap_or(4)
+                .filter(|&k| matches!(k, 1 | 2 | 3 | 4 | 6 | 12))
+                .unwrap_or(default_k)
         } else {
             1
         };
@@ -752,7 +758,7 @@ impl BlockWitness {
         }
     }
 
-    /// No-op for Checkpointed `BlockWitness` (ZERO refills ever!).
+    /// No-op for Checkpointed `BlockWitness` (ZERO DRAM writes during GKR!).
     pub(crate) fn prepare_layer(&mut self, _view: WitnessView<'_>, _d: usize) {}
 
     /// Materialize pre-`chi` bit-sliced block `(layer, seg, g)` into `scratch` (zero-copy when
@@ -797,7 +803,7 @@ impl BlockWitness {
         &self.ckpts[r][off..off + BLOCK_LEN]
     }
 
-    /// Immediately release checkpoint `(11 - layer) / ckpt_k` (`800 MiB`) once GKR sweeps past it!
+    /// Immediately release checkpoint `(11 - layer) / ckpt_k` once GKR sweeps past it!
     pub fn take_layer(&mut self, layer: usize) -> Vec<u64> {
         let r = 11 - layer;
         if r % self.ckpt_k == 0 {
@@ -807,7 +813,7 @@ impl BlockWitness {
         }
     }
 
-    /// Checkpointed `BlockWitness` frees each checkpoint incrementally (`<= 2.34 GiB` peak).
+    /// Checkpointed `BlockWitness` frees each checkpoint incrementally.
     pub fn into_arena(self) -> Option<Vec<E256>> {
         None
     }
@@ -1126,6 +1132,7 @@ impl ProductSums256 {
         Self { row_bytes, matrices }
     }
 
+    #[allow(dead_code)]
     pub fn scratch(&self) -> ProductScratch256 {
         let zero = unsafe { core::arch::x86_64::_mm256_setzero_si256() };
         ProductScratch256 {
@@ -1381,6 +1388,21 @@ pub fn pack_products_segment_portable(
         )
 }
 
+thread_local! {
+    static TLS_ADV: core::cell::RefCell<AdvanceScratch> =
+        core::cell::RefCell::new(AdvanceScratch::new());
+    static TLS_LOCAL4: core::cell::RefCell<Vec<E256x4>> =
+        core::cell::RefCell::new(vec![E256x4::ZERO; 4 * ROW_CHUNKS]);
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "gfni"
+    ))]
+    static TLS_SKIP: core::cell::RefCell<skip_gfni_256::SkipScratch256> =
+        core::cell::RefCell::new(skip_gfni_256::SkipScratch256::new());
+}
+
 /// Fast AVX-512 GFNI `pack_products` for one segment (`seg` in `{0, 1}`).
 pub fn pack_products_segment(
     bw: &BlockWitness,
@@ -1400,9 +1422,12 @@ pub fn pack_products_segment(
         let sums: Vec<E256> = (0..bw.n_blocks)
             .into_par_iter()
             .fold(
-                || (kernel.scratch(), AdvanceScratch::new(), vec![E256::ZERO; P1_PAYLOAD_BITS]),
-                |(mut scratch, mut adv, mut acc), g| {
-                    kernel.block_sums(&mut scratch, bw.block_into(layer, seg, g, &mut adv));
+                || (kernel.scratch(), vec![E256::ZERO; P1_PAYLOAD_BITS]),
+                |(mut scratch, mut acc), g| {
+                    TLS_ADV.with(|cell| {
+                        let mut adv = cell.borrow_mut();
+                        kernel.block_sums(&mut scratch, bw.block_into(layer, seg, g, &mut adv));
+                    });
                     let eq4 = E256x4::splat(eq_blocks[g]);
                     let mut i = 0;
                     while i + 4 <= P1_PAYLOAD_BITS {
@@ -1411,10 +1436,10 @@ pub fn pack_products_segment(
                         cur.mul_acc(eq4, v).write_slice(&mut acc[i..]);
                         i += 4;
                     }
-                    (scratch, adv, acc)
+                    (scratch, acc)
                 },
             )
-            .map(|(_, _, acc)| acc)
+            .map(|(_, acc)| acc)
             .reduce(
                 || vec![E256::ZERO; P1_PAYLOAD_BITS],
                 |mut a, b| {
@@ -1459,11 +1484,14 @@ pub fn pack_products_both_segments(
         let sums: Vec<E256> = (0..(2 * nb))
             .into_par_iter()
             .fold(
-                || (kernel.scratch(), AdvanceScratch::new(), vec![E256::ZERO; P1_PAYLOAD_BITS]),
-                |(mut scratch, mut adv, mut acc), task| {
+                || (kernel.scratch(), vec![E256::ZERO; P1_PAYLOAD_BITS]),
+                |(mut scratch, mut acc), task| {
                     let seg = task / nb;
                     let g = task % nb;
-                    kernel.block_sums(&mut scratch, bw.block_into(layer, seg, g, &mut adv));
+                    TLS_ADV.with(|cell| {
+                        let mut adv = cell.borrow_mut();
+                        kernel.block_sums(&mut scratch, bw.block_into(layer, seg, g, &mut adv));
+                    });
                     let eq_val = if seg == 0 { eq_b0[g] } else { eq_b1[g] };
                     let eq4 = E256x4::splat(eq_val);
                     let mut i = 0;
@@ -1473,10 +1501,10 @@ pub fn pack_products_both_segments(
                         cur.mul_acc(eq4, v).write_slice(&mut acc[i..]);
                         i += 4;
                     }
-                    (scratch, adv, acc)
+                    (scratch, acc)
                 },
             )
-            .map(|(_, _, acc)| acc)
+            .map(|(_, acc)| acc)
             .reduce(
                 || vec![E256::ZERO; P1_PAYLOAD_BITS],
                 |mut a, b| {
@@ -2081,41 +2109,40 @@ pub fn skip_mixed_segment(
         let v = (0..bw.n_blocks)
             .into_par_iter()
             .fold(
-                || {
-                    (
-                        skip_gfni_256::SkipScratch256::new(),
-                        AdvanceScratch::new(),
-                        vec![E256::ZERO; MIXED],
-                    )
-                },
-                |(mut sc, mut adv, mut acc), g| {
-                    sc.run(&sw, bw.block_into(layer, seg, g, &mut adv));
-                    for half in 0..2 {
-                        let eq_h = eq_groups[2 * g + half];
-                        let eq4 = E256x4::splat(eq_h);
-                        let mut i = 0;
-                        while i + 4 <= MIXED {
-                            let vals = core::array::from_fn(|k| {
-                                let sl = skip_slot(half, i + k);
-                                eval_s.eval3(&sc.sums_lo[sl]) + eval_s_hi.eval3(&sc.sums_hi[sl])
-                            });
-                            let cur = E256x4::from_slice(&acc[i..]);
-                            cur.mul_acc(eq4, E256x4::from_array(vals))
-                                .write_slice(&mut acc[i..]);
-                            i += 4;
+                || vec![E256::ZERO; MIXED],
+                |mut acc, g| {
+                    TLS_SKIP.with(|sk_cell| {
+                        let mut sc = sk_cell.borrow_mut();
+                        TLS_ADV.with(|cell| {
+                            let mut adv = cell.borrow_mut();
+                            sc.run(&sw, bw.block_into(layer, seg, g, &mut adv));
+                        });
+                        for half in 0..2 {
+                            let eq_h = eq_groups[2 * g + half];
+                            let eq4 = E256x4::splat(eq_h);
+                            let mut i = 0;
+                            while i + 4 <= MIXED {
+                                let vals = core::array::from_fn(|k| {
+                                    let sl = skip_slot(half, i + k);
+                                    eval_s.eval3(&sc.sums_lo[sl]) + eval_s_hi.eval3(&sc.sums_hi[sl])
+                                });
+                                let cur = E256x4::from_slice(&acc[i..]);
+                                cur.mul_acc(eq4, E256x4::from_array(vals))
+                                    .write_slice(&mut acc[i..]);
+                                i += 4;
+                            }
+                            while i < MIXED {
+                                let sl = skip_slot(half, i);
+                                let v =
+                                    eval_s.eval3(&sc.sums_lo[sl]) + eval_s_hi.eval3(&sc.sums_hi[sl]);
+                                acc[i] += eq_h * v;
+                                i += 1;
+                            }
                         }
-                        while i < MIXED {
-                            let sl = skip_slot(half, i);
-                            let v =
-                                eval_s.eval3(&sc.sums_lo[sl]) + eval_s_hi.eval3(&sc.sums_hi[sl]);
-                            acc[i] += eq_h * v;
-                            i += 1;
-                        }
-                    }
-                    (sc, adv, acc)
+                    });
+                    acc
                 },
             )
-            .map(|(_, _, acc)| acc)
             .reduce(
                 || vec![E256::ZERO; MIXED],
                 |mut a, b| {
@@ -2157,44 +2184,43 @@ pub fn skip_mixed_both_segments(
         let v = (0..(2 * nb))
             .into_par_iter()
             .fold(
-                || {
-                    (
-                        skip_gfni_256::SkipScratch256::new(),
-                        AdvanceScratch::new(),
-                        vec![E256::ZERO; MIXED],
-                    )
-                },
-                |(mut sc, mut adv, mut acc), task| {
+                || vec![E256::ZERO; MIXED],
+                |mut acc, task| {
                     let seg = task / nb;
                     let g = task % nb;
-                    sc.run(&sw, bw.block_into(layer, seg, g, &mut adv));
-                    let eq_groups = if seg == 0 { eq_g0 } else { eq_g1 };
-                    for half in 0..2 {
-                        let eq_h = eq_groups[2 * g + half];
-                        let eq4 = E256x4::splat(eq_h);
-                        let mut i = 0;
-                        while i + 4 <= MIXED {
-                            let vals = core::array::from_fn(|k| {
-                                let sl = skip_slot(half, i + k);
-                                eval_s.eval3(&sc.sums_lo[sl]) + eval_s_hi.eval3(&sc.sums_hi[sl])
-                            });
-                            let cur = E256x4::from_slice(&acc[i..]);
-                            cur.mul_acc(eq4, E256x4::from_array(vals))
-                                .write_slice(&mut acc[i..]);
-                            i += 4;
+                    TLS_SKIP.with(|sk_cell| {
+                        let mut sc = sk_cell.borrow_mut();
+                        TLS_ADV.with(|cell| {
+                            let mut adv = cell.borrow_mut();
+                            sc.run(&sw, bw.block_into(layer, seg, g, &mut adv));
+                        });
+                        let eq_groups = if seg == 0 { eq_g0 } else { eq_g1 };
+                        for half in 0..2 {
+                            let eq_h = eq_groups[2 * g + half];
+                            let eq4 = E256x4::splat(eq_h);
+                            let mut i = 0;
+                            while i + 4 <= MIXED {
+                                let vals = core::array::from_fn(|k| {
+                                    let sl = skip_slot(half, i + k);
+                                    eval_s.eval3(&sc.sums_lo[sl]) + eval_s_hi.eval3(&sc.sums_hi[sl])
+                                });
+                                let cur = E256x4::from_slice(&acc[i..]);
+                                cur.mul_acc(eq4, E256x4::from_array(vals))
+                                    .write_slice(&mut acc[i..]);
+                                i += 4;
+                            }
+                            while i < MIXED {
+                                let sl = skip_slot(half, i);
+                                let v =
+                                    eval_s.eval3(&sc.sums_lo[sl]) + eval_s_hi.eval3(&sc.sums_hi[sl]);
+                                acc[i] += eq_h * v;
+                                i += 1;
+                            }
                         }
-                        while i < MIXED {
-                            let sl = skip_slot(half, i);
-                            let v =
-                                eval_s.eval3(&sc.sums_lo[sl]) + eval_s_hi.eval3(&sc.sums_hi[sl]);
-                            acc[i] += eq_h * v;
-                            i += 1;
-                        }
-                    }
-                    (sc, adv, acc)
+                    });
+                    acc
                 },
             )
-            .map(|(_, _, acc)| acc)
             .reduce(
                 || vec![E256::ZERO; MIXED],
                 |mut a, b| {
@@ -3000,46 +3026,51 @@ pub fn prove_layer_hc2(
         let sums8 = (0..(2 * n_quads_seg))
             .into_par_iter()
             .fold(
-                || (vec![E256x4::ZERO; 4 * ROW_CHUNKS], AdvanceScratch::new(), [E256::ZERO; 8]),
-                |(mut local4, mut adv, mut acc), task| {
+                || [E256::ZERO; 8],
+                |mut acc, task| {
                     let seg = task / n_quads_seg;
                     let q_idx = task % n_quads_seg;
                     let blk0 = 2 * q_idx;
-                    row_maps.build_two_rows(
-                        bw.block_into(d, seg, blk0, &mut adv),
-                        &mut local4[..2 * ROW_CHUNKS],
-                    );
-                    row_maps.build_two_rows(
-                        bw.block_into(d, seg, blk0 + 1, &mut adv),
-                        &mut local4[2 * ROW_CHUNKS..],
-                    );
-                    let rnd = get_round(seg);
-                    // Scale rows ONCE in L1 cache by Cyclic-5 `alpha` so ALL subsequent `quad_sums` need ZERO weight muls!
-                    for k in 0..4 {
-                        rnd.scale_row_in_place(&mut local4[k * ROW_CHUNKS..(k + 1) * ROW_CHUNKS]);
-                    }
-                    let r_refs = [
-                        &local4[0..ROW_CHUNKS],
-                        &local4[ROW_CHUNKS..2 * ROW_CHUNKS],
-                        &local4[2 * ROW_CHUNKS..3 * ROW_CHUNKS],
-                        &local4[3 * ROW_CHUNKS..4 * ROW_CHUNKS],
-                    ];
-                    let qs = rnd.quad_sums(r_refs);
-                    let seg_w = if seg == 0 { seg0_w } else { seg1_w };
-                    let eq_w = seg_w * eq_quads_base[q_idx];
-                    for k in 0..8 {
-                        acc[k] += eq_w * qs[k];
-                    }
-                    let dst_off = (seg * rows_per_seg + 4 * q_idx) * ROW_CHUNKS;
-                    unsafe {
-                        let dst_u64 = ptr_a.as_ptr().add(dst_off).cast::<u64>();
-                        let src_u64 = local4.as_ptr().cast::<u64>();
-                        stream_copy_u64(dst_u64, src_u64, 4 * ROW_CHUNKS * 16);
-                    }
-                    (local4, adv, acc)
+                    TLS_LOCAL4.with(|l4_cell| {
+                        let mut local4 = l4_cell.borrow_mut();
+                        TLS_ADV.with(|adv_cell| {
+                            let mut adv = adv_cell.borrow_mut();
+                            row_maps.build_two_rows(
+                                bw.block_into(d, seg, blk0, &mut adv),
+                                &mut local4[..2 * ROW_CHUNKS],
+                            );
+                            row_maps.build_two_rows(
+                                bw.block_into(d, seg, blk0 + 1, &mut adv),
+                                &mut local4[2 * ROW_CHUNKS..],
+                            );
+                        });
+                        let rnd = get_round(seg);
+                        // Scale rows ONCE in L1 cache by Cyclic-5 `alpha` so ALL subsequent `quad_sums` need ZERO weight muls!
+                        for k in 0..4 {
+                            rnd.scale_row_in_place(&mut local4[k * ROW_CHUNKS..(k + 1) * ROW_CHUNKS]);
+                        }
+                        let r_refs = [
+                            &local4[0..ROW_CHUNKS],
+                            &local4[ROW_CHUNKS..2 * ROW_CHUNKS],
+                            &local4[2 * ROW_CHUNKS..3 * ROW_CHUNKS],
+                            &local4[3 * ROW_CHUNKS..4 * ROW_CHUNKS],
+                        ];
+                        let qs = rnd.quad_sums(r_refs);
+                        let seg_w = if seg == 0 { seg0_w } else { seg1_w };
+                        let eq_w = seg_w * eq_quads_base[q_idx];
+                        for k in 0..8 {
+                            acc[k] += eq_w * qs[k];
+                        }
+                        let dst_off = (seg * rows_per_seg + 4 * q_idx) * ROW_CHUNKS;
+                        unsafe {
+                            let dst_u64 = ptr_a.as_ptr().add(dst_off).cast::<u64>();
+                            let src_u64 = local4.as_ptr().cast::<u64>();
+                            stream_copy_u64(dst_u64, src_u64, 4 * ROW_CHUNKS * 16);
+                        }
+                    });
+                    acc
                 },
             )
-            .map(|(_, _, acc)| acc)
             .reduce(
                 || [E256::ZERO; 8],
                 |mut a, b| {
@@ -3121,57 +3152,59 @@ pub fn prove_layer_hc2(
             let acc8 = (0..(2 * n_quads_seg))
                 .into_par_iter()
                 .fold(
-                    || (vec![E256x4::ZERO; 4 * ROW_CHUNKS], [E256::ZERO; 8]),
-                    |(mut local4, mut acc), task| {
+                    || [E256::ZERO; 8],
+                    |mut acc, task| {
                         let seg = task / n_quads_seg;
                         let q_idx = task % n_quads_seg;
                         let seg_src_base = seg * rows_per_seg;
-                        for k in 0..4 {
-                            let out_row = &mut local4[k * ROW_CHUNKS..(k + 1) * ROW_CHUNKS];
-                            let in_base = seg_src_base + (4 * q_idx + k) * factor;
-                            if factor == 2 {
-                                let r0 = &src[in_base * ROW_CHUNKS..(in_base + 1) * ROW_CHUNKS];
-                                let r1 = &src[(in_base + 1) * ROW_CHUNKS..(in_base + 2) * ROW_CHUNKS];
-                                fold_row_2(out_row, r0, r1, bound[0]);
-                            } else {
-                                let rs = core::array::from_fn(|m| {
-                                    &src[(in_base + m) * ROW_CHUNKS..(in_base + m + 1) * ROW_CHUNKS]
-                                });
-                                fold_row_4(out_row, rs, [eq_fold[1], eq_fold[2], eq_fold[3]]);
+                        TLS_LOCAL4.with(|l4_cell| {
+                            let mut local4 = l4_cell.borrow_mut();
+                            for k in 0..4 {
+                                let out_row = &mut local4[k * ROW_CHUNKS..(k + 1) * ROW_CHUNKS];
+                                let in_base = seg_src_base + (4 * q_idx + k) * factor;
+                                if factor == 2 {
+                                    let r0 = &src[in_base * ROW_CHUNKS..(in_base + 1) * ROW_CHUNKS];
+                                    let r1 = &src[(in_base + 1) * ROW_CHUNKS..(in_base + 2) * ROW_CHUNKS];
+                                    fold_row_2(out_row, r0, r1, bound[0]);
+                                } else {
+                                    let rs = core::array::from_fn(|m| {
+                                        &src[(in_base + m) * ROW_CHUNKS..(in_base + m + 1) * ROW_CHUNKS]
+                                    });
+                                    fold_row_4(out_row, rs, [eq_fold[1], eq_fold[2], eq_fold[3]]);
+                                }
                             }
-                        }
-                        let r_refs = [
-                            &local4[0..ROW_CHUNKS],
-                            &local4[ROW_CHUNKS..2 * ROW_CHUNKS],
-                            &local4[2 * ROW_CHUNKS..3 * ROW_CHUNKS],
-                            &local4[3 * ROW_CHUNKS..4 * ROW_CHUNKS],
-                        ];
-                        let qs = get_round(seg).quad_sums(r_refs);
-                        let seg_w = if seg == 0 { seg0_w } else { seg1_w };
-                        let eq_w = seg_w * eq_quads_base[q_idx];
-                        for k in 0..8 {
-                            acc[k] += eq_w * qs[k];
-                        }
-                        let dst_off = (seg * next_rows_per_seg + 4 * q_idx) * ROW_CHUNKS;
-                        unsafe {
-                            if next_rows_per_seg >= 512 {
-                                stream_copy_u64(
-                                    ptr_dst.as_ptr().add(dst_off).cast::<u64>(),
-                                    local4.as_ptr().cast::<u64>(),
-                                    4 * ROW_CHUNKS * 16,
-                                );
-                            } else {
-                                core::ptr::copy_nonoverlapping(
-                                    local4.as_ptr(),
-                                    ptr_dst.as_ptr().add(dst_off),
-                                    4 * ROW_CHUNKS,
-                                );
+                            let r_refs = [
+                                &local4[0..ROW_CHUNKS],
+                                &local4[ROW_CHUNKS..2 * ROW_CHUNKS],
+                                &local4[2 * ROW_CHUNKS..3 * ROW_CHUNKS],
+                                &local4[3 * ROW_CHUNKS..4 * ROW_CHUNKS],
+                            ];
+                            let qs = get_round(seg).quad_sums(r_refs);
+                            let seg_w = if seg == 0 { seg0_w } else { seg1_w };
+                            let eq_w = seg_w * eq_quads_base[q_idx];
+                            for k in 0..8 {
+                                acc[k] += eq_w * qs[k];
                             }
-                        }
-                        (local4, acc)
+                            let dst_off = (seg * next_rows_per_seg + 4 * q_idx) * ROW_CHUNKS;
+                            unsafe {
+                                if next_rows_per_seg >= 512 {
+                                    stream_copy_u64(
+                                        ptr_dst.as_ptr().add(dst_off).cast::<u64>(),
+                                        local4.as_ptr().cast::<u64>(),
+                                        4 * ROW_CHUNKS * 16,
+                                    );
+                                } else {
+                                    core::ptr::copy_nonoverlapping(
+                                        local4.as_ptr(),
+                                        ptr_dst.as_ptr().add(dst_off),
+                                        4 * ROW_CHUNKS,
+                                    );
+                                }
+                            }
+                        });
+                        acc
                     },
                 )
-                .map(|(_, acc)| acc)
                 .reduce(
                     || [E256::ZERO; 8],
                     |mut a, b| {

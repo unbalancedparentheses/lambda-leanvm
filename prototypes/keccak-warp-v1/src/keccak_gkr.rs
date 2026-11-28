@@ -1657,8 +1657,7 @@ fn build_m4ri8_eq_lut(eq_slice: &[E256], lut: &mut [[[u64; 4]; 256]; 8]) {
     }
 }
 
-/// Accumulate `sum_{t < 64} bit_z(vals[t]) * eq[t]` for all `z in 0..64` via AVX-512 `transpose64` + M4RI-8 LUT!
-/// `10-20x` fewer AVX-512 ops than per-row `xor_bits_e256_64`!
+/// Accumulate `sum_{t < 64} bit_z(vals[t]) * eq[t]` for all `z in 0..64` via AVX-512 `transpose64` + AVX2 M4RI-8 LUT!
 #[inline(always)]
 fn accum_transposed_m4ri8(
     acc: &mut [[u64; 4]; 64],
@@ -1666,6 +1665,28 @@ fn accum_transposed_m4ri8(
     lut: &[[[u64; 4]; 256]; 8],
 ) {
     crate::keccak_gkr_hc2::transpose64(vals);
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    unsafe {
+        use core::arch::x86_64::*;
+        for z in 0..64 {
+            let m = vals[z];
+            if m == 0 {
+                continue;
+            }
+            let ld = |b: usize, idx: usize| {
+                _mm256_loadu_si256(lut[b][idx].as_ptr().cast::<__m256i>())
+            };
+            let v01 = _mm256_xor_si256(ld(0, (m & 0xff) as usize), ld(1, ((m >> 8) & 0xff) as usize));
+            let v23 = _mm256_xor_si256(ld(2, ((m >> 16) & 0xff) as usize), ld(3, ((m >> 24) & 0xff) as usize));
+            let v45 = _mm256_xor_si256(ld(4, ((m >> 32) & 0xff) as usize), ld(5, ((m >> 40) & 0xff) as usize));
+            let v67 = _mm256_xor_si256(ld(6, ((m >> 48) & 0xff) as usize), ld(7, (m >> 56) as usize));
+            let sum = _mm256_xor_si256(_mm256_xor_si256(v01, v23), _mm256_xor_si256(v45, v67));
+            let cur = _mm256_loadu_si256(acc[z].as_ptr().cast::<__m256i>());
+            _mm256_storeu_si256(acc[z].as_mut_ptr().cast::<__m256i>(), _mm256_xor_si256(cur, sum));
+        }
+        return;
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
     for z in 0..64 {
         let m = vals[z];
         if m == 0 {
@@ -1694,7 +1715,7 @@ fn fold_perm_bits_mid_and_out(
     out_count: usize,
 ) -> (Vec<[E256; 64]>, Vec<[E256; 64]>) {
     let n_perms = eq_perm.len();
-    let chunk = (n_perms / (rayon::current_num_threads() * 2)).clamp(64, 16384);
+    let chunk = (n_perms / rayon::current_num_threads().max(1)).clamp(64, 32768);
     let chunk = ((chunk + 63) & !63).max(64);
     let (mid_raw, out_raw) = eq_perm
         .par_chunks(chunk)
@@ -1775,12 +1796,13 @@ fn fold_perm_bits_mid_and_out(
 
 /// Compute `T[i][seg][lane][z] = sum_{pack} eq_pack[pack] * bit_z(Q((pack<<4)|i, (seg<<5)|lane))`
 /// for `i in 0..16, seg in 0..2, lane in 0..32` (`1,024` entries of `[E256; 64]`).
-/// Uses 64-pack tiles + AVX-512 `transpose64` + M4RI-8 `eq_pack` LUT (`~10x` faster!).
+/// Uses ONE sequential DRAM pass per 64-pack tile into an L2-resident `[16][64][64]` buffer +
+/// AVX-512 `transpose64` + AVX2 M4RI-8 `eq_pack` LUT (`16×` fewer DRAM passes!).
 fn fold_pack_bits_1024(view: WitnessView<'_>, eq_pack: &[E256]) -> Vec<[E256; 64]> {
     let n_packs = eq_pack.len();
-    let chunk_packs = (n_packs / (rayon::current_num_threads() * 2)).clamp(64, 4096);
+    let chunk_packs = (n_packs / rayon::current_num_threads().max(1)).clamp(64, 8192);
     let chunk_packs = ((chunk_packs + 63) & !63).max(64);
-    let raw = eq_pack
+    let (raw, _) = eq_pack
         .par_chunks(chunk_packs)
         .enumerate()
         .fold(
@@ -1788,58 +1810,63 @@ fn fold_pack_bits_1024(view: WitnessView<'_>, eq_pack: &[E256]) -> Vec<[E256; 64
                 (
                     vec![[[0u64; 4]; 64]; 1024],
                     Box::new([[[0u64; 4]; 256]; 8]),
-                    vec![[0u64; 64]; 64],
+                    vec![[0u64; 64]; 1024],
+                    vec![0u64; 1024],
+                    vec![0u64; 1024],
                 )
             },
-            |(mut acc, mut lut, mut slot_cols), (cid, eq_chunk)| {
+            |(mut acc, mut lut, mut tile_cols, mut any_mask, mut used_mask), (cid, eq_chunk)| {
                 let p_base = cid * chunk_packs;
                 let mut tile_off = 0usize;
                 while tile_off < eq_chunk.len() {
                     let tile_len = (eq_chunk.len() - tile_off).min(64);
                     build_m4ri8_eq_lut(&eq_chunk[tile_off..tile_off + tile_len], &mut lut);
                     let tile_p0 = p_base + tile_off;
-                    for i in 0..16 {
-                        let i_base = i << 6;
-                        for s in 0..64 {
-                            slot_cols[s].fill(0);
+                    if tile_len < 64 {
+                        for col in tile_cols.iter_mut() {
+                            col[tile_len..64].fill(0);
                         }
-                        for t in 0..tile_len {
-                            let row = view.row(((tile_p0 + t) << 4) | i);
+                    }
+                    any_mask.fill(0);
+                    // ONE strictly sequential sweep over `64 * 16 = 1,024` consecutive rows (`512 KiB`)!
+                    for t in 0..tile_len {
+                        let perm_base = (tile_p0 + t) << 4;
+                        for i in 0..16 {
+                            let row = view.row(perm_base | i);
+                            let idx_base = i << 6;
                             for slot in 0..64 {
-                                slot_cols[slot][t] = row[slot].0;
+                                let v = row[slot].0;
+                                tile_cols[idx_base + slot][t] = v;
+                                any_mask[idx_base + slot] |= v;
                             }
                         }
-                        for slot in 0..64 {
-                            let mut any = 0u64;
-                            for t in 0..tile_len {
-                                any |= slot_cols[slot][t];
-                            }
-                            if any != 0 {
-                                accum_transposed_m4ri8(
-                                    &mut acc[i_base + slot],
-                                    &mut slot_cols[slot],
-                                    &lut,
-                                );
-                            }
+                    }
+                    for idx in 0..1024 {
+                        if any_mask[idx] != 0 {
+                            used_mask[idx] |= any_mask[idx];
+                            accum_transposed_m4ri8(&mut acc[idx], &mut tile_cols[idx], &lut);
                         }
                     }
                     tile_off += tile_len;
                 }
-                (acc, lut, slot_cols)
+                (acc, lut, tile_cols, any_mask, used_mask)
             },
         )
-        .map(|(acc, _, _)| acc)
+        .map(|(acc, _, _, _, used)| (acc, used))
         .reduce(
-            || vec![[[0u64; 4]; 64]; 1024],
-            |mut a, b| {
+            || (vec![[[0u64; 4]; 64]; 1024], vec![0u64; 1024]),
+            |(mut a, mut ua), (b, ub)| {
                 for idx in 0..1024 {
-                    for z in 0..64 {
-                        for k in 0..4 {
-                            a[idx][z][k] ^= b[idx][z][k];
+                    if ub[idx] != 0 {
+                        ua[idx] |= ub[idx];
+                        for z in 0..64 {
+                            for k in 0..4 {
+                                a[idx][z][k] ^= b[idx][z][k];
+                            }
                         }
                     }
                 }
-                a
+                (a, ua)
             },
         );
     raw.into_iter()
@@ -3830,11 +3857,177 @@ pub struct BatchedWeightSpec {
     pub target: E256,
 }
 
+/// Precomputed zero-allocation row evaluator + lane-bucketed sparse public deltas for
+/// Milestone 13 Direct-Spec Streaming L0 WHIR (eliminates `combine_sc` completely!).
+pub struct DirectL0WeightEval {
+    sh: BatchedSharedTables,
+    n_perms: usize,
+    w_shift: E256,
+    w_shift_g: E256,
+    g_we_scaled: [E256; 8],
+    /// Pre-scaled slot tables (`mid_out_s4` fuses `cm*eq_mid_s + co*eq_out_s` when `p_mid[..b] == p_out[..b]`!).
+    same_mid_out_p: bool,
+    mid_s4: [E256x4; 16],
+    out_s4: [E256x4; 16],
+    end_s4: [E256x4; 16],
+    mid_nz: [bool; 16],
+    out_nz: [bool; 16],
+    /// Sparse public-input weight deltas bucketed by WHIR L0 lane `m in 0..2^{k0}`:
+    /// each entry is `(local_j, delta)` where `local_j in 0..msg_len`!
+    pub pub_deltas_by_lane: Vec<Vec<(usize, E256)>>,
+}
+
+impl DirectL0WeightEval {
+    /// Compute the 64-slot dense weight row (Ring-Switching + 1-Shift + Wiring, excluding sparse
+    /// public deltas which live in `pub_deltas_by_lane`) for permutation `t in 0..2^b` in L1 cache!
+    #[inline(always)]
+    pub fn build_dense_row(&self, t: usize, row: &mut [E256; SLOTS_PER_PERM]) {
+        let mp4 = E256x4::splat(self.sh.eq_mid_p[t]);
+        let ep4 = E256x4::splat(self.sh.eq_end_p[t]);
+        if self.same_mid_out_p {
+            for c in 0..16 {
+                let mut v = ep4.mul(self.end_s4[c]);
+                if self.mid_nz[c] {
+                    v = v.mul_acc(mp4, self.mid_s4[c]);
+                }
+                v.write_slice(&mut row[c * 4..]);
+            }
+        } else {
+            let op4 = E256x4::splat(self.sh.eq_out_p[t]);
+            for c in 0..16 {
+                let mut v = ep4.mul(self.end_s4[c]);
+                if self.mid_nz[c] {
+                    v = v.mul_acc(mp4, self.mid_s4[c]);
+                }
+                if self.out_nz[c] {
+                    v = v.mul_acc(op4, self.out_s4[c]);
+                }
+                v.write_slice(&mut row[c * 4..]);
+            }
+        }
+        self.sh.rs_lut.apply_row64_in_place(row);
+        let es = self.sh.eq_sh_p[t];
+        row[SLOT_PREV0] += self.w_shift * es;
+        row[SLOT_PREV1] += self.w_shift_g * es;
+        if t + 1 < self.n_perms {
+            let es_next = self.sh.eq_sh_p[t + 1];
+            row[SLOT_OUT0] += self.w_shift * es_next;
+            row[SLOT_OUT1] += self.w_shift_g * es_next;
+        }
+        let ew = self.sh.eq_wp_p[t];
+        for k in 0..8 {
+            row[WIRE_SLOTS[k]] += ew * self.g_we_scaled[k];
+        }
+    }
+}
+
 impl BatchedWeightSpec {
+    /// Build a zero-allocation `DirectL0WeightEval` for Direct-Spec Streaming L0 WHIR (`m_batches == 1`, `b >= k0`).
+    pub fn build_direct_l0_eval(&self, k0: usize) -> DirectL0WeightEval {
+        assert_eq!(self.m_batches, 1);
+        assert_eq!(self.m_log, 0);
+        assert!(self.b >= k0);
+        let n_perms = 1usize << self.b;
+        let lanes0 = 1usize << k0;
+        let perms_per_lane = 1usize << (self.b - k0);
+        let sh = self.build_shared_tables();
+        let cm = sh.eq_mid_b[0];
+        let co = self.eta * sh.eq_out_b[0];
+        let ce = self.eta.square() * sh.eq_end_b[0];
+        let w_shift = self.w_shift * sh.eq_sh_b[0];
+        let w_shift_g = w_shift * self.gamma_shift;
+        let w_wire = self.w_wire * sh.eq_wire_b[0];
+        let wp = self.w_pub * sh.eq_pub_b[0];
+        let g_we_scaled: [E256; 8] = core::array::from_fn(|k| w_wire * sh.g_we[k]);
+
+        let same_mid_out_p = self.p_mid[..self.b] == self.p_out[..self.b];
+        let mid_scaled: [E256; SLOTS_PER_PERM] = core::array::from_fn(|s| {
+            if same_mid_out_p {
+                cm * sh.eq_mid_s[s] + co * sh.eq_out_s[s]
+            } else {
+                cm * sh.eq_mid_s[s]
+            }
+        });
+        let out_scaled: [E256; SLOTS_PER_PERM] = core::array::from_fn(|s| co * sh.eq_out_s[s]);
+        let end_scaled: [E256; SLOTS_PER_PERM] = core::array::from_fn(|s| ce * sh.eq_end_s[s]);
+
+        let mid_s4: [E256x4; 16] =
+            core::array::from_fn(|c| E256x4::from_slice(&mid_scaled[c * 4..]));
+        let out_s4: [E256x4; 16] =
+            core::array::from_fn(|c| E256x4::from_slice(&out_scaled[c * 4..]));
+        let end_s4: [E256x4; 16] =
+            core::array::from_fn(|c| E256x4::from_slice(&end_scaled[c * 4..]));
+        let mid_nz: [bool; 16] =
+            core::array::from_fn(|c| (0..4).any(|k| mid_scaled[c * 4 + k] != E256::ZERO));
+        let out_nz: [bool; 16] =
+            core::array::from_fn(|c| (0..4).any(|k| out_scaled[c * 4 + k] != E256::ZERO));
+
+        let mut pub_deltas_by_lane: Vec<Vec<(usize, E256)>> = vec![Vec::new(); lanes0];
+        let mut push_delta = |t: usize, slot: usize, delta: E256| {
+            let lane = t / perms_per_lane;
+            let local_t = t - lane * perms_per_lane;
+            pub_deltas_by_lane[lane].push((local_t * SLOTS_PER_PERM + slot, delta));
+        };
+        let gp = &sh.gp;
+        for s in 0..self.sigs_per_batch {
+            let base_t = s * VERIFY_PERMS_PER_SIG;
+            let t_end = base_t + (VERIFY_PERMS_PER_SIG - 1);
+            let e_end = wp * sh.eq_pub_p.at(t_end);
+            push_delta(t_end, SLOT_OUT0, e_end * gp[0]);
+            push_delta(t_end, SLOT_OUT1, e_end * gp[1]);
+
+            let t_m0 = base_t;
+            let e_m0 = wp * sh.eq_pub_p.at(t_m0);
+            push_delta(t_m0, 0, e_m0 * gp[2]);
+            push_delta(t_m0, 1, e_m0 * gp[3]);
+            push_delta(t_m0, 6, e_m0 * gp[4]);
+            push_delta(t_m0, 7, e_m0 * gp[5]);
+            push_delta(t_m0, 8, e_m0 * gp[6]);
+            push_delta(t_m0, 9, e_m0 * gp[7]);
+
+            let t_m1 = base_t + 93;
+            let e_m1 = wp * sh.eq_pub_p.at(t_m1);
+            push_delta(t_m1, 0, e_m1 * gp[8]);
+            push_delta(t_m1, 1, e_m1 * gp[9]);
+            push_delta(t_m1, 6, e_m1 * gp[10]);
+            push_delta(t_m1, SLOT_PREV0, e_m1 * gp[10]);
+            push_delta(t_m1, 7, e_m1 * gp[11]);
+            push_delta(t_m1, SLOT_PREV1, e_m1 * gp[11]);
+
+            for off in (77..77 + LAYER_HEIGHT).chain(170..170 + LAYER_HEIGHT) {
+                let tm = base_t + off;
+                let em = wp * sh.eq_pub_p.at(tm) * gp[11];
+                push_delta(tm, SLOT_SEL45, em);
+                push_delta(tm, SLOT_SEL67, em);
+            }
+        }
+
+        DirectL0WeightEval {
+            sh,
+            n_perms,
+            w_shift,
+            w_shift_g,
+            g_we_scaled,
+            same_mid_out_p,
+            mid_s4,
+            out_s4,
+            end_s4,
+            mid_nz,
+            out_nz,
+            pub_deltas_by_lane,
+        }
+    }
+
     /// Precompute all shared `eq` tables and `RingSwitchLut` ONCE across all `M = 8` batches!
     pub fn build_shared_tables(&self) -> BatchedSharedTables {
         let ml = self.m_log;
         let b = self.b;
+        let eq_mid_p = eq_table_e256(&self.p_mid[ml..ml + b]);
+        let eq_out_p = if self.p_mid[ml..ml + b] == self.p_out[ml..ml + b] {
+            Vec::new()
+        } else {
+            eq_table_e256(&self.p_out[ml..ml + b])
+        };
         BatchedSharedTables {
             rs_lut: self.rs_map.build_lut(),
             eq_mid_b: eq_table_e256(&self.p_mid[..ml]),
@@ -3843,9 +4036,9 @@ impl BatchedWeightSpec {
             eq_sh_b: eq_table_e256(&self.r_shift[..ml]),
             eq_pub_b: eq_table_e256(&self.r_pub[..ml]),
             eq_wire_b: eq_table_e256(&self.r_wire_prime[..ml]),
-            eq_mid_p: eq_table_e256(&self.p_mid[ml..ml + b]),
+            eq_mid_p,
             eq_mid_s: eq_table_e256(&self.p_mid[ml + b..]),
-            eq_out_p: eq_table_e256(&self.p_out[ml..ml + b]),
+            eq_out_p,
             eq_out_s: eq_table_e256(&self.p_out[ml + b..]),
             eq_end_p: eq_table_e256(&self.p_end[ml..ml + b]),
             eq_end_s: eq_table_e256(&self.p_end[ml + b..]),
@@ -3876,11 +4069,16 @@ impl BatchedWeightSpec {
             core::array::from_fn(|c| E256x4::from_slice(&sh.eq_out_s[c * 4..]));
         let end_s4: [E256x4; 16] =
             core::array::from_fn(|c| E256x4::from_slice(&sh.eq_end_s[c * 4..]));
+        let eq_out_p: &[E256] = if sh.eq_out_p.is_empty() {
+            &sh.eq_mid_p
+        } else {
+            &sh.eq_out_p
+        };
         w.par_chunks_mut(SLOTS_PER_PERM)
             .enumerate()
             .for_each(|(t, row)| {
                 let mp4 = E256x4::splat(cm * sh.eq_mid_p[t]);
-                let op4 = E256x4::splat(co * sh.eq_out_p[t]);
+                let op4 = E256x4::splat(co * eq_out_p[t]);
                 let ep4 = E256x4::splat(ce * sh.eq_end_p[t]);
                 for c in 0..16 {
                     mp4.mul(mid_s4[c])
@@ -3993,9 +4191,14 @@ impl BatchedWeightSpec {
         let (w_lo, w_hi) = w.split_at_mut(half);
         let (f_lo, f_hi) = witness_k.split_at(half);
 
+        let eq_out_p: &[E256] = if sh.eq_out_p.is_empty() {
+            &sh.eq_mid_p
+        } else {
+            &sh.eq_out_p
+        };
         let build_row = |t: usize, row: &mut [E256]| {
             let mp4 = E256x4::splat(cm * sh.eq_mid_p[t]);
-            let op4 = E256x4::splat(co * sh.eq_out_p[t]);
+            let op4 = E256x4::splat(co * eq_out_p[t]);
             let ep4 = E256x4::splat(ce * sh.eq_end_p[t]);
             for c in 0..16 {
                 let mut v = ep4.mul(end_s4[c]);
@@ -4264,9 +4467,14 @@ impl BatchedWeightSpec {
         let out_nz: [bool; 16] =
             core::array::from_fn(|c| (0..4).any(|k| sh.eq_out_s[c * 4 + k] != E256::ZERO));
 
+        let eq_out_p: &[E256] = if sh.eq_out_p.is_empty() {
+            &sh.eq_mid_p
+        } else {
+            &sh.eq_out_p
+        };
         let build_row = |t: usize, row: &mut [E256; SLOTS_PER_PERM]| {
             let mp4 = E256x4::splat(cm * sh.eq_mid_p[t]);
-            let op4 = E256x4::splat(co * sh.eq_out_p[t]);
+            let op4 = E256x4::splat(co * eq_out_p[t]);
             let ep4 = E256x4::splat(ce * sh.eq_end_p[t]);
             for c in 0..16 {
                 let mut v = ep4.mul(end_s4[c]);

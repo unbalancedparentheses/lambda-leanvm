@@ -12,25 +12,26 @@ use std::time::{Duration, Instant};
 use rayon::prelude::*;
 
 use crate::codec::{ByteReader, ByteWriter, CodecError};
-use crate::field::{E256, K};
+use crate::field::K;
 use crate::frs::{BinaryFrsPfa, FrsL0Spec};
 use crate::keccak384::{Digest384, Transcript, keccak_count, reset_keccak_count};
 use crate::keccak_gkr::{
-    BatchCircuitProof, Deg2Msg, SLOTS_LOG, prove_batched_circuits_with_arena,
+    BatchCircuitProof, SLOTS_LOG, prove_batched_circuits_with_arena,
     verify_batched_circuits,
 };
 use crate::merkle::{MerkleTree, PrunedMerklePublic, PrunedMerkleWitness};
 use crate::merkle_wrap::{MerkleWrapProof, prove_merkle_wrap, verify_merkle_wrap};
 use crate::ntt::AdditiveNtt;
 use crate::warp::{
-    AccumulatedClaim, WarpParams, WarpProof, commit_witness_frs_2lanes_with_scratch,
+    WarpParams, WarpProof, commit_witness_frs_2lanes_with_scratch,
     commit_witness_frs_with_scratch, commit_witness_only, commit_witness_only_with_scratch,
     commit_witness_rs_no_store, warp_accumulate_prove_batched_with_arena,
     warp_accumulate_verify_batched_ex,
 };
 use crate::whir_decider::{
-    L0CodeMode, SecurityLevel, WhirConfig, WhirProof, prove_whir_decider_k,
+    L0CodeMode, SecurityLevel, WhirConfig, WhirProof, prove_whir_decider_k_spec,
     prove_whir_decider_with_inputs, verify_whir_decider, verify_whir_decider_ex,
+    verify_whir_decider_spec,
 };
 use crate::xmss_direct::{
     DirectXmssPublicKey, DirectXmssSignature, VERIFY_PERMS_PER_SIG, build_direct_xmss_witness_k,
@@ -38,8 +39,8 @@ use crate::xmss_direct::{
 
 pub const PROOF_MAGIC: [u8; 8] = *b"KWARP04\0";
 pub const WRAPPED_PROOF_MAGIC: [u8; 8] = *b"KWRP04W\0";
-pub const DIRECT_PROOF_MAGIC: [u8; 8] = *b"KDIR01\0\0";
-pub const DIRECT_WRAPPED_PROOF_MAGIC: [u8; 8] = *b"KDRW01\0\0";
+pub const DIRECT_PROOF_MAGIC: [u8; 8] = *b"KDIR02\0\0";
+pub const DIRECT_WRAPPED_PROOF_MAGIC: [u8; 8] = *b"KDRW02\0\0";
 pub const WARP_M: usize = 8;
 pub const WARP_K0: usize = 6;
 pub const WARP_LOG_INV_RATE: usize = 2; // Rate 1/4
@@ -1121,6 +1122,7 @@ fn derive_direct_whir(
     override_grind: Option<u32>,
 ) -> WhirConfig {
     let mut cfg = WhirConfig::derive_with_mode_ex(mu, security, l0_mode, true, extra_queries);
+    cfg.linear_fold = true;
     if let Some(g) = override_grind {
         cfg.query_grind_bits = g;
         if cfg.fold_grind_bits > 0 {
@@ -1185,7 +1187,8 @@ fn commit_direct_witness(
     }
 }
 
-/// Complete serialized Single-Commit Direct `leanXMSS` proof (`KDIR01\0\0`) — unwrapped!
+/// Complete serialized Single-Commit Direct `leanXMSS` proof (`KDIR02\0\0`) — unwrapped!
+/// Milestone 13: Direct-Spec Streaming L0 WHIR absorbs `BatchedWeightSpec` directly (`0 ms` / `0 B` `combine_sc`!).
 #[derive(Clone, Debug)]
 pub struct XmssDirectProof {
     pub security: SecurityLevel,
@@ -1194,8 +1197,6 @@ pub struct XmssDirectProof {
     pub b: usize,
     pub root: Digest384,
     pub circuit: BatchCircuitProof,
-    pub combine_sc: Vec<Deg2Msg>,
-    pub v_claim: E256,
     pub whir_proof: WhirProof,
 }
 
@@ -1232,11 +1233,6 @@ impl XmssDirectProof {
         w.write_u32(self.b as u32);
         w.write_digest(&self.root);
         self.circuit.write(&mut w);
-        w.write_u32(self.combine_sc.len() as u32);
-        for msg in &self.combine_sc {
-            msg.write(&mut w);
-        }
-        w.write_e256(self.v_claim);
         self.whir_proof.write(&mut w, &whir_cfg);
         w.into_bytes()
     }
@@ -1250,7 +1246,7 @@ impl XmssDirectProof {
         self.circuit.write(&mut bw_c);
         let circuit = bw_c.into_bytes().len();
 
-        let combine_sc = 4 + self.combine_sc.len() * 64 + 32;
+        let combine_sc = 0usize;
 
         let mut bw_w = ByteWriter::new();
         self.whir_proof.write(&mut bw_w, &whir_cfg);
@@ -1281,15 +1277,6 @@ impl XmssDirectProof {
         let whir_cfg = derive_direct_whir(mu, security, l0_mode, 0, None);
         let root = r.read_digest()?;
         let circuit = BatchCircuitProof::read(&mut r, b)?;
-        let sc_len = r.read_u32()? as usize;
-        if sc_len != mu {
-            return Err(CodecError::InvalidLength);
-        }
-        let mut combine_sc = Vec::with_capacity(sc_len);
-        for _ in 0..sc_len {
-            combine_sc.push(Deg2Msg::read(&mut r)?);
-        }
-        let v_claim = r.read_e256()?;
         let whir_proof = WhirProof::read(&mut r, &whir_cfg)?;
         r.finish()?;
         Ok(Self {
@@ -1299,14 +1286,12 @@ impl XmssDirectProof {
             b,
             root,
             circuit,
-            combine_sc,
-            v_claim,
             whir_proof,
         })
     }
 }
 
-/// Single-Commit Direct `leanXMSS` prover (Unwrapped — ZERO `WARP-8` overhead!).
+/// Single-Commit Direct `leanXMSS` prover (Unwrapped — ZERO `WARP-8` & ZERO `combine_sc` overhead!).
 pub fn prove_xmss_direct_with_opt(
     pub_in: &XmssDirectPublicInputs,
     sigs: &[DirectXmssSignature],
@@ -1336,7 +1321,7 @@ pub fn prove_xmss_direct_with_opt(
     let root = committed.claim.root;
     let leaf_commit = t1.elapsed();
 
-    let mut tr = Transcript::new(b"keccak-warp-v1/e2e-xmss-direct/v1");
+    let mut tr = Transcript::new(b"keccak-warp-v1/e2e-xmss-direct/v2");
     pub_in.absorb_into(&mut tr);
     tr.absorb_digest(&root);
 
@@ -1353,15 +1338,9 @@ pub fn prove_xmss_direct_with_opt(
     );
     let keccak_gkr_and_wiring = t2.elapsed();
 
-    // 4. Streaming 2-Round Quad combine sumcheck (`W(u) * Q(u) = target` -> `(r_claim, v_claim)`)
-    let t3 = Instant::now();
-    let (combine_sc, r_claim, v_claim) = spec.prove_single_combine_sc(&committed.witness, &mut tr);
-    tr.absorb_e256(v_claim);
-    let combine_sc_dur = t3.elapsed();
-
-    // 5. Direct `K`-valued L0 `BEEP m=2` WHIR opening (`4×` smaller L0 leaves, `0` WARP overhead!)
+    // 4. Direct-Spec `K`-valued L0 `BEEP m=2` WHIR opening (absorbs `BatchedWeightSpec` directly — ZERO `combine_sc`!)
     let t4 = Instant::now();
-    let whir_proof = prove_whir_decider_k(&whir_cfg, ntt, &committed, &r_claim, v_claim, &mut tr);
+    let whir_proof = prove_whir_decider_k_spec(&whir_cfg, ntt, &committed, &spec, &mut tr);
     let whir_decider = t4.elapsed();
 
     let proof = XmssDirectProof {
@@ -1371,8 +1350,6 @@ pub fn prove_xmss_direct_with_opt(
         b,
         root,
         circuit,
-        combine_sc,
-        v_claim,
         whir_proof,
     };
     let t5 = Instant::now();
@@ -1388,7 +1365,7 @@ pub fn prove_xmss_direct_with_opt(
             witness_build,
             leaf_commit,
             keccak_gkr_and_wiring,
-            combine_sc: combine_sc_dur,
+            combine_sc: Duration::ZERO,
             whir_decider,
             serialize,
             total,
@@ -1430,7 +1407,7 @@ pub fn verify_xmss_direct_with_opt(
     let mu = b + SLOTS_LOG;
     let whir_cfg = derive_direct_whir(mu, pub_in.security, pub_in.l0_mode, 0, override_grind);
 
-    let mut tr = Transcript::new(b"keccak-warp-v1/e2e-xmss-direct/v1");
+    let mut tr = Transcript::new(b"keccak-warp-v1/e2e-xmss-direct/v2");
     pub_in.absorb_into(&mut tr);
     tr.absorb_digest(&proof.root);
 
@@ -1439,27 +1416,16 @@ pub fn verify_xmss_direct_with_opt(
     let spec = verify_batched_circuits(&proof.circuit, b, &pks_slice, &msgs_slice, &mut tr)
         .map_err(VerifyError::Circuit)?;
 
-    let mut running = spec.target;
-    let mut r_claim = Vec::with_capacity(mu);
-    for msg in &proof.combine_sc {
-        tr.absorb_e256(msg.g0);
-        tr.absorb_e256(msg.gx);
-        let chal = tr.challenge_e256();
-        running = msg.eval(running, chal);
-        r_claim.push(chal);
-    }
-    let w_val = spec.eval_all_at(&r_claim)[0];
-    if w_val * proof.v_claim != running {
-        return Err(VerifyError::Circuit("direct combine sumcheck terminal mismatch"));
-    }
-    tr.absorb_e256(proof.v_claim);
-
-    let claim = AccumulatedClaim {
-        root: proof.root,
-        point: r_claim,
-        value: proof.v_claim,
-    };
-    verify_whir_decider(&whir_cfg, &claim, &proof.whir_proof, &mut tr).map_err(VerifyError::Whir)?;
+    verify_whir_decider_spec(
+        &whir_cfg,
+        &proof.root,
+        spec.target,
+        |r_msb| spec.eval_all_at(r_msb)[0],
+        &proof.whir_proof,
+        &mut tr,
+        None,
+    )
+    .map_err(VerifyError::Whir)?;
     Ok(())
 }
 
@@ -1470,8 +1436,9 @@ pub fn verify_xmss_direct(
     verify_xmss_direct_with_opt(pub_in, proof_bytes, None)
 }
 
-/// Complete serialized Single-Commit Direct + PQ Merkle-Wrap proof (`KDRW01\0\0`)!
+/// Complete serialized Single-Commit Direct + PQ Merkle-Wrap proof (`KDRW02\0\0`)!
 /// Strict Lean 4 `+1` query union-bound margin (`extra_queries = 1`) on BOTH outer WHIR & wrap!
+/// Milestone 13: Direct-Spec Streaming L0 WHIR absorbs `BatchedWeightSpec` directly (`0 ms` / `0 B` `combine_sc`!).
 #[derive(Clone, Debug)]
 pub struct XmssDirectWrappedProof {
     pub security: SecurityLevel,
@@ -1480,8 +1447,6 @@ pub struct XmssDirectWrappedProof {
     pub b: usize,
     pub root: Digest384,
     pub circuit: BatchCircuitProof,
-    pub combine_sc: Vec<Deg2Msg>,
-    pub v_claim: E256,
     /// Outer `K`-L0 `BEEP m=2` WHIR proof (serialized with `include_siblings = false`!).
     pub whir_proof: WhirProof,
     /// Terminal PQ-safe `E256` + `Keccak-384` wrap proof verifying all outer WHIR Merkle paths!
@@ -1525,11 +1490,6 @@ impl XmssDirectWrappedProof {
         w.write_u32(self.b as u32);
         w.write_digest(&self.root);
         self.circuit.write(&mut w);
-        w.write_u32(self.combine_sc.len() as u32);
-        for msg in &self.combine_sc {
-            msg.write(&mut w);
-        }
-        w.write_e256(self.v_claim);
         self.whir_proof.write_ex(&mut w, &whir_cfg, false);
         self.merkle_wrap.write(&mut w, self.security);
         w.into_bytes()
@@ -1544,7 +1504,7 @@ impl XmssDirectWrappedProof {
         self.circuit.write(&mut bw_c);
         let circuit = bw_c.into_bytes().len();
 
-        let combine_sc = 4 + self.combine_sc.len() * 64 + 32;
+        let combine_sc = 0usize;
 
         let mut bw_w = ByteWriter::new();
         self.whir_proof.write_ex(&mut bw_w, &whir_cfg, false);
@@ -1580,15 +1540,6 @@ impl XmssDirectWrappedProof {
         let whir_cfg = derive_direct_whir(mu, security, l0_mode, 1, None);
         let root = r.read_digest()?;
         let circuit = BatchCircuitProof::read(&mut r, b)?;
-        let sc_len = r.read_u32()? as usize;
-        if sc_len != mu {
-            return Err(CodecError::InvalidLength);
-        }
-        let mut combine_sc = Vec::with_capacity(sc_len);
-        for _ in 0..sc_len {
-            combine_sc.push(Deg2Msg::read(&mut r)?);
-        }
-        let v_claim = r.read_e256()?;
         let whir_proof = WhirProof::read_ex(&mut r, &whir_cfg, false)?;
         let merkle_wrap = MerkleWrapProof::read(&mut r, security)?;
         r.finish()?;
@@ -1599,8 +1550,6 @@ impl XmssDirectWrappedProof {
             b,
             root,
             circuit,
-            combine_sc,
-            v_claim,
             whir_proof,
             merkle_wrap,
         })
@@ -1675,7 +1624,7 @@ pub fn prove_xmss_direct_wrapped_with_opt(
     let root = committed.claim.root;
     let leaf_commit = t1.elapsed();
 
-    let mut tr = Transcript::new(b"keccak-warp-v1/e2e-xmss-direct-wrapped/v1");
+    let mut tr = Transcript::new(b"keccak-warp-v1/e2e-xmss-direct-wrapped/v2");
     pub_in.absorb_into(&mut tr);
     tr.absorb_digest(&root);
 
@@ -1692,20 +1641,13 @@ pub fn prove_xmss_direct_wrapped_with_opt(
     );
     let keccak_gkr_and_wiring = t2.elapsed();
 
-    // 4. Streaming 2-Round Quad combine sumcheck
-    let t3 = Instant::now();
-    let (combine_sc, r_claim, v_claim) = spec.prove_single_combine_sc(&committed.witness, &mut tr);
-    tr.absorb_e256(v_claim);
-    let combine_sc_dur = t3.elapsed();
-
-    // 5. Outer `K`-valued L0 `BEEP m=2` WHIR opening (`+1` Q margin)
+    // 4. Outer Direct-Spec `K`-valued L0 `BEEP m=2` WHIR opening (`+1` Q margin, ZERO `combine_sc`!)
     let t4 = Instant::now();
-    let mut whir_proof =
-        prove_whir_decider_k(&whir_cfg, ntt, &committed, &r_claim, v_claim, &mut tr);
+    let mut whir_proof = prove_whir_decider_k_spec(&whir_cfg, ntt, &committed, &spec, &mut tr);
     drop(committed); // Release witness + L0 MerkleTree BEFORE PQ Merkle-Wrap to minimize Peak RSS!
     let whir_decider = t4.elapsed();
 
-    // 6. Terminal PQ Merkle-Wrap (`+1` Q margin on wrap, continuing unified Fiat-Shamir transcript!)
+    // 5. Terminal PQ Merkle-Wrap (`+1` Q margin on wrap, continuing unified Fiat-Shamir transcript!)
     let t_wrap = Instant::now();
     let merkle_witnesses = collect_direct_whir_merkle_witnesses(&whir_cfg, &root, &whir_proof);
     let outer_siblings_replaced: usize = merkle_witnesses.iter().map(|w| w.siblings.len()).sum();
@@ -1732,8 +1674,6 @@ pub fn prove_xmss_direct_wrapped_with_opt(
         b,
         root,
         circuit,
-        combine_sc,
-        v_claim,
         whir_proof,
         merkle_wrap: merkle_wrap_proof,
     };
@@ -1750,7 +1690,7 @@ pub fn prove_xmss_direct_wrapped_with_opt(
             witness_build,
             leaf_commit,
             keccak_gkr_and_wiring,
-            combine_sc: combine_sc_dur,
+            combine_sc: Duration::ZERO,
             whir_decider,
             merkle_wrap: merkle_wrap_dur,
             serialize,
@@ -1796,7 +1736,7 @@ pub fn verify_xmss_direct_wrapped_with_opt(
     let mu = b + SLOTS_LOG;
     let whir_cfg = derive_direct_whir(mu, pub_in.security, pub_in.l0_mode, 1, override_grind);
 
-    let mut tr = Transcript::new(b"keccak-warp-v1/e2e-xmss-direct-wrapped/v1");
+    let mut tr = Transcript::new(b"keccak-warp-v1/e2e-xmss-direct-wrapped/v2");
     pub_in.absorb_into(&mut tr);
     tr.absorb_digest(&proof.root);
 
@@ -1805,30 +1745,12 @@ pub fn verify_xmss_direct_wrapped_with_opt(
     let spec = verify_batched_circuits(&proof.circuit, b, &pks_slice, &msgs_slice, &mut tr)
         .map_err(VerifyError::Circuit)?;
 
-    let mut running = spec.target;
-    let mut r_claim = Vec::with_capacity(mu);
-    for msg in &proof.combine_sc {
-        tr.absorb_e256(msg.g0);
-        tr.absorb_e256(msg.gx);
-        let chal = tr.challenge_e256();
-        running = msg.eval(running, chal);
-        r_claim.push(chal);
-    }
-    let w_val = spec.eval_all_at(&r_claim)[0];
-    if w_val * proof.v_claim != running {
-        return Err(VerifyError::Circuit("direct combine sumcheck terminal mismatch"));
-    }
-    tr.absorb_e256(proof.v_claim);
-
-    let claim = AccumulatedClaim {
-        root: proof.root,
-        point: r_claim,
-        value: proof.v_claim,
-    };
     let mut collected_trees: Vec<PrunedMerklePublic> = Vec::with_capacity(whir_cfg.folds.len());
-    verify_whir_decider_ex(
+    verify_whir_decider_spec(
         &whir_cfg,
-        &claim,
+        &proof.root,
+        spec.target,
+        |r_msb| spec.eval_all_at(r_msb)[0],
         &proof.whir_proof,
         &mut tr,
         Some(&mut collected_trees),
@@ -2232,10 +2154,10 @@ mod tests {
                 bad_wire.circuit.wiring.wire_sc[1].gx += E256::ONE;
                 assert!(verify_xmss_direct_with_opt(&pub_in, &bad_wire.to_bytes(), Some(6)).is_err());
 
-                // Tamper combine_sc -> MUST reject!
-                let mut bad_comb = proof.clone();
-                bad_comb.combine_sc[2].g0 += E256::ONE;
-                assert!(verify_xmss_direct_with_opt(&pub_in, &bad_comb.to_bytes(), Some(6)).is_err());
+                // Tamper WHIR L0 fold message (replaces old combine_sc tamper!) -> MUST reject!
+                let mut bad_fold0 = proof.clone();
+                bad_fold0.whir_proof.intermediate[0].fold_msgs[0].u0 += E256::ONE;
+                assert!(verify_xmss_direct_with_opt(&pub_in, &bad_fold0.to_bytes(), Some(6)).is_err());
 
                 // Tamper WHIR L0 leaf -> MUST reject!
                 let mut bad_leaf = proof.clone();
