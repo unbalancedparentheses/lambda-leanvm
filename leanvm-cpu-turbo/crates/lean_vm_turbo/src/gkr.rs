@@ -1158,6 +1158,11 @@ mod vertical {
         }
 
         #[inline(always)]
+        fn even_odd(a: Self, b: Self) -> (Self, Self) {
+            (Self(select(a.0, EVEN, b.0)), Self(select(a.0, ODD, b.0)))
+        }
+
+        #[inline(always)]
         fn store_interleaved(a: Self, b: Self, dst: &mut [MaybeUninit<F64>; 16]) {
             let q = dst.as_mut_ptr().cast::<u64>();
             unsafe {
@@ -2037,6 +2042,850 @@ mod vertical {
         (msgs, q0s)
     }
 
+    pub(super) const TWO_ROUND_ROWS: usize = 4096;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Grid(pub [[F128; 5]; 5]);
+
+    #[inline(always)]
+    fn interp_quartic_5([at0, at1, at_x, at_x1, lead]: [F128; 5]) -> [F128; 5] {
+        let inv = inv_x2_plus_x();
+        let diff = at0 + at1;
+        let c3 = (at_x + at_x1 + diff).mul_base(inv);
+        let c2 = (at_x + at0 + diff.mul_base(F64(2)) + c3.mul_base(F64(10)) + lead.mul_base(F64(18))).mul_base(inv);
+        let c1 = diff + c2 + c3 + lead;
+        [at0, c1, c2, c3, lead]
+    }
+
+    impl Grid {
+        fn interpolate(values: [[F128; 5]; 5], s_ones: F128) -> Self {
+            let in_y2 = values.map(interp_quartic_5);
+            let mut coeffs: [[F128; 5]; 5] =
+                std::array::from_fn(|m| interp_quartic_5(std::array::from_fn(|i| in_y2[i][m])));
+            coeffs[0][0] += s_ones;
+            Self(coeffs)
+        }
+
+        /// First round message (Y1, weighted by `eq(p1, Y2)`): returns `([diff, c2, c3, c4], Q(0))`.
+        #[inline]
+        pub(super) fn first_round(&self, p1: F128) -> ([F128; 4], F128) {
+            let c: [F128; 5] = std::array::from_fn(|k| {
+                self.0[0][k] + p1 * (self.0[1][k] + self.0[2][k] + self.0[3][k] + self.0[4][k])
+            });
+            ([c[1] + c[2] + c[3] + c[4], c[2], c[3], c[4]], c[0])
+        }
+
+        /// Second round message (Y2, once Y1 is bound to `ch0`): returns `([diff, c2, c3, c4], Q(0))`.
+        #[inline]
+        pub(super) fn second_round(&self, ch0: F128) -> ([F128; 4], F128) {
+            let c: [F128; 5] = std::array::from_fn(|m| {
+                self.0[m].iter().rev().fold(F128::ZERO, |acc, &v| acc * ch0 + v)
+            });
+            ([c[1] + c[2] + c[3] + c[4], c[2], c[3], c[4]], c[0])
+        }
+    }
+
+    #[inline(always)]
+    fn at_points5_v128([a0, a1, a2]: [V128; 3]) -> [V128; 5] {
+        let a12 = a1 + a2;
+        let ax = a0 + a1.times_x() + a2.times_x2();
+        [a0, a0 + a12, ax, ax + a12, a2]
+    }
+
+    #[inline(always)]
+    fn at_points5_v64([a0, a1, a2]: [V64; 3]) -> [V64; 5] {
+        let a12 = a1 + a2;
+        let ax = a0 + a1.times_x() + a2.times_x2();
+        [a0, a0 + a12, ax, ax + a12, a2]
+    }
+
+    #[inline(always)]
+    fn mul_lin_v128([l0, l1]: [V128; 2], [r0, r1]: [V128; 2]) -> [V128; 3] {
+        let p0 = l0 * r0;
+        let p2 = l1 * r1;
+        [p0, (l0 + l1) * (r0 + r1) + p0 + p2, p2]
+    }
+
+    #[inline(always)]
+    fn mul_lin_v128_v64([l0, l1]: [V128; 2], [r0, r1]: [V64; 2]) -> [V128; 3] {
+        let p0 = l0.mul_base(r0);
+        let p2 = l1.mul_base(r1);
+        [p0, (l0 + l1).mul_base(r0 + r1) + p0 + p2, p2]
+    }
+
+    #[inline(always)]
+    fn mul_lin_v64([l0, l1]: [V64; 2], [r0, r1]: [V64; 2]) -> [V64; 3] {
+        let p0 = l0 * r0;
+        let p2 = l1 * r1;
+        [p0, (l0 + l1) * (r0 + r1) + p0 + p2, p2]
+    }
+
+    #[inline(always)]
+    fn bilinear_grid_v128(c0: [V128; 4], c1: [V128; 4]) -> [[V128; 5]; 5] {
+        let p0 = mul_lin_v128([c0[0], c0[1]], [c1[0], c1[1]]);
+        let p2 = mul_lin_v128([c0[2], c0[3]], [c1[2], c1[3]]);
+        let ps = mul_lin_v128([c0[0] + c0[2], c0[1] + c0[3]], [c1[0] + c1[2], c1[1] + c1[3]]);
+        let p1 = [ps[0] + p0[0] + p2[0], ps[1] + p0[1] + p2[1], ps[2] + p0[2] + p2[2]];
+        let e0 = at_points5_v128(p0);
+        let e1 = at_points5_v128(p1);
+        let e2 = at_points5_v128(p2);
+        std::array::from_fn(|i| at_points5_v128([e0[i], e1[i], e2[i]]))
+    }
+
+    #[inline(always)]
+    fn bilinear_grid_v128_v64(c0: [V128; 4], c1: [V64; 4]) -> [[V128; 5]; 5] {
+        let p0 = mul_lin_v128_v64([c0[0], c0[1]], [c1[0], c1[1]]);
+        let p2 = mul_lin_v128_v64([c0[2], c0[3]], [c1[2], c1[3]]);
+        let ps = mul_lin_v128_v64([c0[0] + c0[2], c0[1] + c0[3]], [c1[0] + c1[2], c1[1] + c1[3]]);
+        let p1 = [ps[0] + p0[0] + p2[0], ps[1] + p0[1] + p2[1], ps[2] + p0[2] + p2[2]];
+        let e0 = at_points5_v128(p0);
+        let e1 = at_points5_v128(p1);
+        let e2 = at_points5_v128(p2);
+        std::array::from_fn(|i| at_points5_v128([e0[i], e1[i], e2[i]]))
+    }
+
+    #[inline(always)]
+    fn bilinear_grid_v64(c0: [V64; 4], c1: [V64; 4]) -> [[V64; 5]; 5] {
+        let p0 = mul_lin_v64([c0[0], c0[1]], [c1[0], c1[1]]);
+        let p2 = mul_lin_v64([c0[2], c0[3]], [c1[2], c1[3]]);
+        let ps = mul_lin_v64([c0[0] + c0[2], c0[1] + c0[3]], [c1[0] + c1[2], c1[1] + c1[3]]);
+        let p1 = [ps[0] + p0[0] + p2[0], ps[1] + p0[1] + p2[1], ps[2] + p0[2] + p2[2]];
+        let e0 = at_points5_v64(p0);
+        let e1 = at_points5_v64(p1);
+        let e2 = at_points5_v64(p2);
+        std::array::from_fn(|i| at_points5_v64([e0[i], e1[i], e2[i]]))
+    }
+
+    #[inline(always)]
+    fn unpack_child_v128(ga: &Group, gb: &Group, c: usize) -> [V128; 4] {
+        let (v0, v2) = V128::even_odd(ga[c], gb[c]);
+        let (v1, v3) = V128::even_odd(ga[4 + c], gb[4 + c]);
+        let b = v0 + v1;
+        [v0, b, v0 + v2, b + v2 + v3]
+    }
+
+    #[inline(always)]
+    fn unpack_child_v64(ga: &BaseGroup, gb: &BaseGroup, c: usize) -> [V64; 4] {
+        let (v0, v2) = V64::even_odd(ga[c], gb[c]);
+        let (v1, v3) = V64::even_odd(ga[4 + c], gb[4 + c]);
+        let b = v0 + v1;
+        [v0, b, v0 + v2, b + v2 + v3]
+    }
+
+    #[inline(always)]
+    fn add_grid_pair(ga: &Group, gb: &Group, eq: V128, sums: &mut [[VSum; 5]; 5]) {
+        let eq01 = xor(eq.0[0], eq.0[1]);
+        let c0 = unpack_child_v128(ga, gb, 0).map(|v| v.mul_with_sum(eq, eq01));
+        let c1 = unpack_child_v128(ga, gb, 1);
+        let c2 = unpack_child_v128(ga, gb, 2);
+        let c3 = unpack_child_v128(ga, gb, 3);
+        let lg = bilinear_grid_v128(c0, c1);
+        let rg = bilinear_grid_v128(c2, c3);
+        for i in 0..5 {
+            for j in 0..5 {
+                sums[i][j].mul_acc(lg[i][j], rg[i][j]);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn add_grid_pair_base(ga: &BaseGroup, gb: &BaseGroup, eq: V128, sums: &mut [[VSumBase; 5]; 5]) {
+        let c0 = unpack_child_v64(ga, gb, 0).map(|v| eq.mul_base(v));
+        let c1 = unpack_child_v64(ga, gb, 1);
+        let c2 = unpack_child_v64(ga, gb, 2);
+        let c3 = unpack_child_v64(ga, gb, 3);
+        let lg = bilinear_grid_v128_v64(c0, c1);
+        let rg = bilinear_grid_v64(c2, c3);
+        for i in 0..5 {
+            for j in 0..5 {
+                sums[i][j].mul_acc(lg[i][j], rg[i][j]);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn add5x5(a: [[F128; 5]; 5], b: [[F128; 5]; 5]) -> [[F128; 5]; 5] {
+        std::array::from_fn(|i| std::array::from_fn(|j| a[i][j] + b[i][j]))
+    }
+
+    struct GridAcc<'a> {
+        eq: &'a SplitEq,
+        block: usize,
+        sums: [[VSum; 5]; 5],
+        total: [[F128; 5]; 5],
+    }
+
+    impl<'a> GridAcc<'a> {
+        fn new(eq: &'a SplitEq, first_pair: usize) -> Self {
+            Self {
+                eq,
+                block: first_pair >> (eq.lo_bits - 3),
+                sums: [[VSum::ZERO; 5]; 5],
+                total: [[F128::ZERO; 5]; 5],
+            }
+        }
+
+        #[inline(always)]
+        fn eq_at(&mut self, p: usize) -> V128 {
+            let shift = self.eq.lo_bits - 3;
+            if p >> shift != self.block {
+                self.flush();
+                self.block = p >> shift;
+            }
+            self.eq.lo8[p & ((1 << shift) - 1)]
+        }
+
+        #[inline(always)]
+        fn add(&mut self, p: usize, ga: &Group, gb: &Group) {
+            let eq = self.eq_at(p);
+            add_grid_pair(ga, gb, eq, &mut self.sums);
+        }
+
+        fn flush(&mut self) {
+            let hi = self.eq.hi[self.block];
+            let sums = std::mem::replace(&mut self.sums, [[VSum::ZERO; 5]; 5]);
+            for i in 0..5 {
+                let r = [
+                    sums[i][0].reduce(),
+                    sums[i][1].reduce(),
+                    sums[i][2].reduce(),
+                    sums[i][3].reduce(),
+                ];
+                let m = primitives::field::mul4([hi; 4], r);
+                for j in 0..4 {
+                    self.total[i][j] += m[j];
+                }
+                self.total[i][4] += hi * sums[i][4].reduce();
+            }
+        }
+
+        fn finish(mut self) -> [[F128; 5]; 5] {
+            self.flush();
+            self.total
+        }
+    }
+
+    struct GridBaseAcc<'a> {
+        eq: &'a SplitEq,
+        block: usize,
+        sums: [[VSumBase; 5]; 5],
+        total: [[F128; 5]; 5],
+    }
+
+    impl<'a> GridBaseAcc<'a> {
+        fn new(eq: &'a SplitEq, first_pair: usize) -> Self {
+            Self {
+                eq,
+                block: first_pair >> (eq.lo_bits - 3),
+                sums: [[VSumBase::ZERO; 5]; 5],
+                total: [[F128::ZERO; 5]; 5],
+            }
+        }
+
+        #[inline(always)]
+        fn eq_at(&mut self, p: usize) -> V128 {
+            let shift = self.eq.lo_bits - 3;
+            if p >> shift != self.block {
+                self.flush();
+                self.block = p >> shift;
+            }
+            self.eq.lo8[p & ((1 << shift) - 1)]
+        }
+
+        #[inline(always)]
+        fn add_base(&mut self, p: usize, ga: &BaseGroup, gb: &BaseGroup) {
+            let eq = self.eq_at(p);
+            add_grid_pair_base(ga, gb, eq, &mut self.sums);
+        }
+
+        fn flush(&mut self) {
+            let hi = self.eq.hi[self.block];
+            let sums = std::mem::replace(&mut self.sums, [[VSumBase::ZERO; 5]; 5]);
+            for i in 0..5 {
+                let r = [
+                    sums[i][0].reduce(),
+                    sums[i][1].reduce(),
+                    sums[i][2].reduce(),
+                    sums[i][3].reduce(),
+                ];
+                let m = primitives::field::mul4([hi; 4], r);
+                for j in 0..4 {
+                    self.total[i][j] += m[j];
+                }
+                self.total[i][4] += hi * sums[i][4].reduce();
+            }
+        }
+
+        fn finish(mut self) -> [[F128; 5]; 5] {
+            self.flush();
+            self.total
+        }
+    }
+
+    fn skipped_eq_sum_pairs(eq: &SplitEq, ones: &[Range<usize>], n_pairs: usize, logical_pairs: usize) -> F128 {
+        let mut sum = F128::ZERO;
+        let mut prev_end = 0usize;
+        for r in ones {
+            let p0 = r.start.div_ceil(32).max(prev_end).min(n_pairs);
+            let p1 = (r.end / 32).min(n_pairs);
+            if p0 < p1 {
+                sum += eq.sum_groups(p0..p1);
+                prev_end = p1;
+            }
+        }
+        if n_pairs < logical_pairs {
+            sum += eq.sum_groups(n_pairs..logical_pairs);
+        }
+        sum
+    }
+
+    #[inline(always)]
+    fn fold_4to1(
+        g0: &Group,
+        g1: &Group,
+        g2: &Group,
+        g3: &Group,
+        r0: V128,
+        r0_01: __m512i,
+        r1: V128,
+        r1_01: __m512i,
+    ) -> Group {
+        let f0 = |g: &Group, c: usize| g[c] + (g[c] + g[4 + c]).mul_with_sum(r0, r0_01);
+        let mut out = [V128::splat(F128::ZERO); 8];
+        for c in 0..4 {
+            let (lo01, hi01) = V128::even_odd(f0(g0, c), f0(g1, c));
+            let q01 = lo01 + (lo01 + hi01).mul_with_sum(r1, r1_01);
+            let (lo23, hi23) = V128::even_odd(f0(g2, c), f0(g3, c));
+            let q23 = lo23 + (lo23 + hi23).mul_with_sum(r1, r1_01);
+            (out[c], out[4 + c]) = V128::even_odd(q01, q23);
+        }
+        out
+    }
+
+    #[inline(always)]
+    fn fold_4to1_base(
+        g0: &BaseGroup,
+        g1: &BaseGroup,
+        g2: &BaseGroup,
+        g3: &BaseGroup,
+        r0: V128,
+        r1: V128,
+        r1_01: __m512i,
+    ) -> Group {
+        let f0 = |g: &BaseGroup, c: usize| g[c].to_v128() + r0.mul_base(g[c] + g[4 + c]);
+        let mut out = [V128::splat(F128::ZERO); 8];
+        for c in 0..4 {
+            let (lo01, hi01) = V128::even_odd(f0(g0, c), f0(g1, c));
+            let q01 = lo01 + (lo01 + hi01).mul_with_sum(r1, r1_01);
+            let (lo23, hi23) = V128::even_odd(f0(g2, c), f0(g3, c));
+            let q23 = lo23 + (lo23 + hi23).mul_with_sum(r1, r1_01);
+            (out[c], out[4 + c]) = V128::even_odd(q01, q23);
+        }
+        out
+    }
+
+    pub(super) fn grid_all(inputs: [Input; N_BUS_TREES], eq2: &SplitEq, logical_rows: usize) -> [Grid; N_BUS_TREES] {
+        let n_pairs = inputs.each_ref().map(|inp| inp.len().div_ceil(2));
+        let total_pairs: usize = n_pairs.iter().sum();
+        let task_sz = if total_pairs >= 4096 { 64 } else { 16 };
+        let tasks: Vec<(usize, usize)> = (0..N_BUS_TREES)
+            .flat_map(|t| (0..n_pairs[t]).step_by(task_sz).map(move |p| (t, p)))
+            .collect();
+        let task = |i: usize| {
+            let (t, first) = tasks[i];
+            let end = (first + task_sz).min(n_pairs[t]);
+            let ones = inputs[t].ones;
+            let mut cur_pair = ones.partition_point(|r| r.end <= 32 * first);
+            let mut cur_grp = ones.partition_point(|r| r.end <= 32 * first);
+            let ones_group = [V128::splat(F128::ONE); 8];
+            let ones_base = [V64::splat(F64::ONE); 8];
+            let mut raw = [[[F128::ZERO; 5]; 5]; N_BUS_TREES];
+            raw[t] = match inputs[t].data {
+                Data::InitGroups(groups) | Data::Groups(groups) => {
+                    let glen = groups.len();
+                    let mut acc = GridAcc::new(eq2, first);
+                    for p in first..end {
+                        if advance_covered(ones, &mut cur_pair, 32 * p, 32 * p + 32) {
+                            continue;
+                        }
+                        if 2 * p + 3 < glen {
+                            unsafe {
+                                let pf = groups.as_ptr().add(2 * p + 2).cast::<i8>();
+                                _mm_prefetch(pf, _MM_HINT_T0);
+                                _mm_prefetch(pf.add(1024), _MM_HINT_T0);
+                            }
+                        }
+                        let ga: &Group = if 2 * p >= glen
+                            || advance_covered(ones, &mut cur_grp, 32 * p, 32 * p + 16)
+                        {
+                            &ones_group
+                        } else {
+                            unsafe { groups.get_unchecked(2 * p).assume_init_ref() }
+                        };
+                        let gb: &Group = if 2 * p + 1 >= glen
+                            || advance_covered(ones, &mut cur_grp, 32 * p + 16, 32 * p + 32)
+                        {
+                            &ones_group
+                        } else {
+                            unsafe { groups.get_unchecked(2 * p + 1).assume_init_ref() }
+                        };
+                        acc.add(p, ga, gb);
+                    }
+                    acc.finish()
+                }
+                Data::InitBaseGroups(groups) => {
+                    let glen = groups.len();
+                    let mut acc = GridBaseAcc::new(eq2, first);
+                    for p in first..end {
+                        if advance_covered(ones, &mut cur_pair, 32 * p, 32 * p + 32) {
+                            continue;
+                        }
+                        if 2 * p + 3 < glen {
+                            unsafe {
+                                _mm_prefetch(groups.as_ptr().add(2 * p + 2).cast::<i8>(), _MM_HINT_T0);
+                            }
+                        }
+                        let ga: &BaseGroup = if 2 * p >= glen
+                            || advance_covered(ones, &mut cur_grp, 32 * p, 32 * p + 16)
+                        {
+                            &ones_base
+                        } else {
+                            unsafe { groups.get_unchecked(2 * p).assume_init_ref() }
+                        };
+                        let gb: &BaseGroup = if 2 * p + 1 >= glen
+                            || advance_covered(ones, &mut cur_grp, 32 * p + 16, 32 * p + 32)
+                        {
+                            &ones_base
+                        } else {
+                            unsafe { groups.get_unchecked(2 * p + 1).assume_init_ref() }
+                        };
+                        acc.add_base(p, ga, gb);
+                    }
+                    acc.finish()
+                }
+                Data::Rows(values) => {
+                    let mut acc = GridAcc::new(eq2, first);
+                    for p in first..end {
+                        if advance_covered(ones, &mut cur_pair, 32 * p, 32 * p + 32) {
+                            continue;
+                        }
+                        let ga = if advance_covered(ones, &mut cur_grp, 32 * p, 32 * p + 16) {
+                            ones_group
+                        } else {
+                            load(values, 2 * p)
+                        };
+                        let gb = if advance_covered(ones, &mut cur_grp, 32 * p + 16, 32 * p + 32) {
+                            ones_group
+                        } else {
+                            load(values, 2 * p + 1)
+                        };
+                        acc.add(p, &ga, &gb);
+                    }
+                    acc.finish()
+                }
+                Data::BaseRows(values) => {
+                    let mut acc = GridBaseAcc::new(eq2, first);
+                    for p in first..end {
+                        if advance_covered(ones, &mut cur_pair, 32 * p, 32 * p + 32) {
+                            continue;
+                        }
+                        let ga = if advance_covered(ones, &mut cur_grp, 32 * p, 32 * p + 16) {
+                            ones_base
+                        } else {
+                            load_base(values, 2 * p)
+                        };
+                        let gb = if advance_covered(ones, &mut cur_grp, 32 * p + 16, 32 * p + 32) {
+                            ones_base
+                        } else {
+                            load_base(values, 2 * p + 1)
+                        };
+                        acc.add_base(p, &ga, &gb);
+                    }
+                    acc.finish()
+                }
+            };
+            raw
+        };
+        let add = |a: [[[F128; 5]; 5]; N_BUS_TREES], b: [[[F128; 5]; 5]; N_BUS_TREES]| {
+            std::array::from_fn(|t| add5x5(a[t], b[t]))
+        };
+        let raw = if total_pairs > 2 * TASK {
+            parallel::map_reduce(tasks.len(), || [[[F128::ZERO; 5]; 5]; N_BUS_TREES], task, add)
+        } else {
+            (0..tasks.len()).map(task).fold([[[F128::ZERO; 5]; 5]; N_BUS_TREES], add)
+        };
+        let logical_pairs = logical_rows / 32;
+        std::array::from_fn(|t| {
+            let s_ones = skipped_eq_sum_pairs(eq2, inputs[t].ones, n_pairs[t], logical_pairs);
+            Grid::interpolate(raw[t], s_ones)
+        })
+    }
+
+    #[inline(always)]
+    fn fold_one_out_group(
+        data: &Data<'_>,
+        ones_in: &[Range<usize>],
+        cur_in: &mut usize,
+        out_g: usize,
+        r0: V128,
+        r0_01: __m512i,
+        r1: V128,
+        r1_01: __m512i,
+        ones_group: &Group,
+        ones_base: &BaseGroup,
+    ) -> Group {
+        let base_g = 4 * out_g;
+        match *data {
+            Data::InitGroups(groups) | Data::Groups(groups) => {
+                let glen = groups.len();
+                let get = |k: usize, cur: &mut usize| -> &Group {
+                    let ig = base_g + k;
+                    if ig >= glen || advance_covered(ones_in, cur, 16 * ig, 16 * ig + 16) {
+                        ones_group
+                    } else {
+                        unsafe { groups.get_unchecked(ig).assume_init_ref() }
+                    }
+                };
+                if base_g + 7 < glen {
+                    unsafe {
+                        let pf = groups.as_ptr().add(base_g + 4).cast::<i8>();
+                        _mm_prefetch(pf, _MM_HINT_T0);
+                        _mm_prefetch(pf.add(1024), _MM_HINT_T0);
+                        _mm_prefetch(pf.add(2048), _MM_HINT_T0);
+                        _mm_prefetch(pf.add(3072), _MM_HINT_T0);
+                    }
+                }
+                let g0 = get(0, cur_in);
+                let g1 = get(1, cur_in);
+                let g2 = get(2, cur_in);
+                let g3 = get(3, cur_in);
+                fold_4to1(g0, g1, g2, g3, r0, r0_01, r1, r1_01)
+            }
+            Data::InitBaseGroups(groups) => {
+                let glen = groups.len();
+                let get = |k: usize, cur: &mut usize| -> &BaseGroup {
+                    let ig = base_g + k;
+                    if ig >= glen || advance_covered(ones_in, cur, 16 * ig, 16 * ig + 16) {
+                        ones_base
+                    } else {
+                        unsafe { groups.get_unchecked(ig).assume_init_ref() }
+                    }
+                };
+                let g0 = get(0, cur_in);
+                let g1 = get(1, cur_in);
+                let g2 = get(2, cur_in);
+                let g3 = get(3, cur_in);
+                fold_4to1_base(g0, g1, g2, g3, r0, r1, r1_01)
+            }
+            Data::Rows(values) => {
+                let mut get = |k: usize| -> Group {
+                    let ig = base_g + k;
+                    if advance_covered(ones_in, cur_in, 16 * ig, 16 * ig + 16) {
+                        *ones_group
+                    } else {
+                        load(values, ig)
+                    }
+                };
+                let (g0, g1, g2, g3) = (get(0), get(1), get(2), get(3));
+                fold_4to1(&g0, &g1, &g2, &g3, r0, r0_01, r1, r1_01)
+            }
+            Data::BaseRows(values) => {
+                let mut get = |k: usize| -> BaseGroup {
+                    let ig = base_g + k;
+                    if advance_covered(ones_in, cur_in, 16 * ig, 16 * ig + 16) {
+                        *ones_base
+                    } else {
+                        load_base(values, ig)
+                    }
+                };
+                let (g0, g1, g2, g3) = (get(0), get(1), get(2), get(3));
+                fold_4to1_base(&g0, &g1, &g2, &g3, r0, r1, r1_01)
+            }
+        }
+    }
+
+    pub(super) fn fold_4to1_and_grid(
+        inputs: [Input; N_BUS_TREES],
+        ch0: F128,
+        ch1: F128,
+        eq2_next: &SplitEq,
+        logical_rows_in: usize,
+        outs: [&mut Vec<MaybeUninit<Group>>; N_BUS_TREES],
+    ) -> [Grid; N_BUS_TREES] {
+        let n_out = inputs.each_ref().map(|inp| inp.len().div_ceil(4));
+        let n_pairs = n_out.map(|n| n.div_ceil(2));
+        let total_out: usize = n_out.iter().sum();
+        let use_stream = total_out * std::mem::size_of::<Group>() > STREAM_CUTOFF_BYTES;
+        let total_pairs: usize = n_pairs.iter().sum();
+        let task_sz = if total_pairs >= 4096 { 64 } else { 16 };
+        let mut outs = outs;
+        let dst: [parallel::SendPtr<MaybeUninit<Group>>; N_BUS_TREES] = std::array::from_fn(|t| {
+            let out = &mut *outs[t];
+            if out.capacity() < n_out[t] {
+                *out = Vec::new();
+                *out = leanvm_cpu_turbo::huge::uninit_huge_vec(n_out[t]);
+            } else {
+                unsafe { out.set_len(n_out[t]) };
+            }
+            parallel::SendPtr(out.as_mut_ptr())
+        });
+        let tasks: Vec<(usize, usize)> = (0..N_BUS_TREES)
+            .flat_map(|t| (0..n_pairs[t]).step_by(task_sz).map(move |p| (t, p)))
+            .collect();
+        let r0 = V128::splat(ch0);
+        let r0_01 = xor(r0.0[0], r0.0[1]);
+        let r1 = V128::splat(ch1);
+        let r1_01 = xor(r1.0[0], r1.0[1]);
+        let ones_out_all = inputs.each_ref().map(|inp| coarsen(inp.ones, 2));
+        let task = |i: usize| {
+            let (t, first) = tasks[i];
+            let end = (first + task_sz).min(n_pairs[t]);
+            let stream = use_stream.then(Stream::new);
+            let mut acc = GridAcc::new(eq2_next, first);
+            let ones_out = &ones_out_all[t];
+            let ones_in = inputs[t].ones;
+            let mut cur_pair = ones_out.partition_point(|r| r.end <= 32 * first);
+            let mut cur_grp = ones_out.partition_point(|r| r.end <= 32 * first);
+            let mut cur_in = ones_in.partition_point(|r| r.end <= 128 * first);
+            let ones_group = [V128::splat(F128::ONE); 8];
+            let ones_base = [V64::splat(F64::ONE); 8];
+            for p in first..end {
+                if advance_covered(ones_out, &mut cur_pair, 32 * p, 32 * p + 32) {
+                    continue;
+                }
+                let ga_idx = 2 * p;
+                let ga = if advance_covered(ones_out, &mut cur_grp, 16 * ga_idx, 16 * ga_idx + 16) {
+                    ones_group
+                } else {
+                    let g = fold_one_out_group(
+                        &inputs[t].data,
+                        ones_in,
+                        &mut cur_in,
+                        ga_idx,
+                        r0,
+                        r0_01,
+                        r1,
+                        r1_01,
+                        &ones_group,
+                        &ones_base,
+                    );
+                    unsafe {
+                        if let Some(ref st) = stream {
+                            st.copy_lines(dst[t].0.add(ga_idx).cast::<Group>(), &g);
+                        } else {
+                            dst[t].0.add(ga_idx).write(MaybeUninit::new(g));
+                        }
+                    }
+                    g
+                };
+                let gb_idx = 2 * p + 1;
+                let gb = if gb_idx >= n_out[t]
+                    || advance_covered(ones_out, &mut cur_grp, 16 * gb_idx, 16 * gb_idx + 16)
+                {
+                    ones_group
+                } else {
+                    let g = fold_one_out_group(
+                        &inputs[t].data,
+                        ones_in,
+                        &mut cur_in,
+                        gb_idx,
+                        r0,
+                        r0_01,
+                        r1,
+                        r1_01,
+                        &ones_group,
+                        &ones_base,
+                    );
+                    unsafe {
+                        if let Some(ref st) = stream {
+                            st.copy_lines(dst[t].0.add(gb_idx).cast::<Group>(), &g);
+                        } else {
+                            dst[t].0.add(gb_idx).write(MaybeUninit::new(g));
+                        }
+                    }
+                    g
+                };
+                acc.add(p, &ga, &gb);
+            }
+            let mut raw = [[[F128::ZERO; 5]; 5]; N_BUS_TREES];
+            raw[t] = acc.finish();
+            raw
+        };
+        let add = |a: [[[F128; 5]; 5]; N_BUS_TREES], b: [[[F128; 5]; 5]; N_BUS_TREES]| {
+            std::array::from_fn(|t| add5x5(a[t], b[t]))
+        };
+        let raw = if total_pairs > 2 * TASK {
+            parallel::map_reduce(tasks.len(), || [[[F128::ZERO; 5]; 5]; N_BUS_TREES], task, add)
+        } else {
+            (0..tasks.len()).map(task).fold([[[F128::ZERO; 5]; 5]; N_BUS_TREES], add)
+        };
+        let logical_pairs_out = (logical_rows_in / 4) / 32;
+        std::array::from_fn(|t| {
+            let s_ones = skipped_eq_sum_pairs(eq2_next, &ones_out_all[t], n_pairs[t], logical_pairs_out);
+            Grid::interpolate(raw[t], s_ones)
+        })
+    }
+
+    pub(super) fn fold_4to1_and_msg4pt(
+        inputs: [Input; N_BUS_TREES],
+        ch0: F128,
+        ch1: F128,
+        eq_next: &SplitEq,
+        logical_rows_in: usize,
+        r_next: F128,
+        next_claims: &[F128; N_BUS_TREES],
+        outs: [&mut Vec<MaybeUninit<Group>>; N_BUS_TREES],
+    ) -> ([[F128; 4]; N_BUS_TREES], [F128; N_BUS_TREES]) {
+        let n_out = inputs.each_ref().map(|inp| inp.len().div_ceil(4));
+        let total_out: usize = n_out.iter().sum();
+        let use_stream = total_out * std::mem::size_of::<Group>() > STREAM_CUTOFF_BYTES;
+        let task_sz = if total_out >= 8192 { 128 } else { TASK };
+        let mut outs = outs;
+        let dst: [parallel::SendPtr<MaybeUninit<Group>>; N_BUS_TREES] = std::array::from_fn(|t| {
+            let out = &mut *outs[t];
+            if out.capacity() < n_out[t] {
+                *out = Vec::new();
+                *out = leanvm_cpu_turbo::huge::uninit_huge_vec(n_out[t]);
+            } else {
+                unsafe { out.set_len(n_out[t]) };
+            }
+            parallel::SendPtr(out.as_mut_ptr())
+        });
+        let tasks: Vec<(usize, usize)> = (0..N_BUS_TREES)
+            .flat_map(|t| (0..n_out[t]).step_by(task_sz).map(move |g| (t, g)))
+            .collect();
+        let r0 = V128::splat(ch0);
+        let r0_01 = xor(r0.0[0], r0.0[1]);
+        let r1 = V128::splat(ch1);
+        let r1_01 = xor(r1.0[0], r1.0[1]);
+        let ones_out_all = inputs.each_ref().map(|inp| coarsen(inp.ones, 2));
+        let task = |i: usize| {
+            let (t, first) = tasks[i];
+            let end = (first + task_sz).min(n_out[t]);
+            let stream = use_stream.then(Stream::new);
+            let mut message = Message4::new(eq_next, first);
+            let ones_out = &ones_out_all[t];
+            let ones_in = inputs[t].ones;
+            let mut cur_out = ones_out.partition_point(|r| r.end <= 16 * first);
+            let mut cur_in = ones_in.partition_point(|r| r.end <= 64 * first);
+            let ones_group = [V128::splat(F128::ONE); 8];
+            let ones_base = [V64::splat(F64::ONE); 8];
+            for g in first..end {
+                if advance_covered(ones_out, &mut cur_out, 16 * g, 16 * g + 16) {
+                    continue;
+                }
+                let out_grp = fold_one_out_group(
+                    &inputs[t].data,
+                    ones_in,
+                    &mut cur_in,
+                    g,
+                    r0,
+                    r0_01,
+                    r1,
+                    r1_01,
+                    &ones_group,
+                    &ones_base,
+                );
+                unsafe {
+                    if let Some(ref st) = stream {
+                        st.copy_lines(dst[t].0.add(g).cast::<Group>(), &out_grp);
+                    } else {
+                        dst[t].0.add(g).write(MaybeUninit::new(out_grp));
+                    }
+                }
+                message.add(g, &out_grp);
+            }
+            let mut raw = [[F128::ZERO; 4]; N_BUS_TREES];
+            raw[t] = message.finish();
+            raw
+        };
+        let add = |a: [[F128; 4]; N_BUS_TREES], b: [[F128; 4]; N_BUS_TREES]| std::array::from_fn(|t| add4(a[t], b[t]));
+        let raw = if total_out > 4 * TASK {
+            parallel::map_reduce(tasks.len(), || [[F128::ZERO; 4]; N_BUS_TREES], task, add)
+        } else {
+            (0..tasks.len()).map(task).fold([[F128::ZERO; 4]; N_BUS_TREES], add)
+        };
+        let logical_groups_out = (logical_rows_in / 4) / 16;
+        let mut msgs = [[F128::ZERO; 4]; N_BUS_TREES];
+        let mut q0s = [F128::ZERO; N_BUS_TREES];
+        for t in 0..N_BUS_TREES {
+            let s_ones = skipped_eq_sum(eq_next, &ones_out_all[t], n_out[t], logical_groups_out);
+            (msgs[t], q0s[t]) = finish_4pt(raw[t], s_ones, r_next, next_claims[t]);
+        }
+        (msgs, q0s)
+    }
+
+    pub(super) fn fold_4to1_only(
+        inputs: [Input; N_BUS_TREES],
+        ch0: F128,
+        ch1: F128,
+        outs: [&mut Vec<MaybeUninit<Group>>; N_BUS_TREES],
+    ) {
+        let n_out = inputs.each_ref().map(|inp| inp.len().div_ceil(4));
+        let total_out: usize = n_out.iter().sum();
+        let use_stream = total_out * std::mem::size_of::<Group>() > STREAM_CUTOFF_BYTES;
+        let task_sz = if total_out >= 8192 { 128 } else { TASK };
+        let mut outs = outs;
+        let dst: [parallel::SendPtr<MaybeUninit<Group>>; N_BUS_TREES] = std::array::from_fn(|t| {
+            let out = &mut *outs[t];
+            if out.capacity() < n_out[t] {
+                *out = Vec::new();
+                *out = leanvm_cpu_turbo::huge::uninit_huge_vec(n_out[t]);
+            } else {
+                unsafe { out.set_len(n_out[t]) };
+            }
+            parallel::SendPtr(out.as_mut_ptr())
+        });
+        let tasks: Vec<(usize, usize)> = (0..N_BUS_TREES)
+            .flat_map(|t| (0..n_out[t]).step_by(task_sz).map(move |g| (t, g)))
+            .collect();
+        let r0 = V128::splat(ch0);
+        let r0_01 = xor(r0.0[0], r0.0[1]);
+        let r1 = V128::splat(ch1);
+        let r1_01 = xor(r1.0[0], r1.0[1]);
+        let ones_out_all = inputs.each_ref().map(|inp| coarsen(inp.ones, 2));
+        let run_task = |i: usize| {
+            let (t, first) = tasks[i];
+            let end = (first + task_sz).min(n_out[t]);
+            let stream = use_stream.then(Stream::new);
+            let ones_out = &ones_out_all[t];
+            let ones_in = inputs[t].ones;
+            let mut cur_out = ones_out.partition_point(|r| r.end <= 16 * first);
+            let mut cur_in = ones_in.partition_point(|r| r.end <= 64 * first);
+            let ones_group = [V128::splat(F128::ONE); 8];
+            let ones_base = [V64::splat(F64::ONE); 8];
+            for g in first..end {
+                if advance_covered(ones_out, &mut cur_out, 16 * g, 16 * g + 16) {
+                    continue;
+                }
+                let out_grp = fold_one_out_group(
+                    &inputs[t].data,
+                    ones_in,
+                    &mut cur_in,
+                    g,
+                    r0,
+                    r0_01,
+                    r1,
+                    r1_01,
+                    &ones_group,
+                    &ones_base,
+                );
+                unsafe {
+                    if let Some(ref st) = stream {
+                        st.copy_lines(dst[t].0.add(g).cast::<Group>(), &out_grp);
+                    } else {
+                        dst[t].0.add(g).write(MaybeUninit::new(out_grp));
+                    }
+                }
+            }
+        };
+        if total_out > 4 * TASK {
+            parallel::for_each(tasks.len(), run_task);
+        } else {
+            (0..tasks.len()).for_each(run_task);
+        }
+    }
+
     pub(super) fn unpack_ext_groups(groups: &[MaybeUninit<Group>], ones: &[Range<usize>], n: usize) -> Vec<F128> {
         let mut values = vec![F128::ZERO; 64 * groups.len()];
         for (g, group) in groups.iter().enumerate() {
@@ -2294,16 +3143,166 @@ pub(crate) fn prove_products(leaves: [Leaves; N_BUS_TREES], ps: &mut ProverState
         let mut round_point = Vec::with_capacity(round_count);
         let mut round_claims = values;
         let t_msg0 = std::time::Instant::now();
-        let (mut messages, mut msg_q0s) = if round_count > 0 {
-            let eq = SplitEq::new(&point[1..]);
-            round_messages_all(&mut trees, &eq, point[0], &round_claims)
+        let mut grind_ms = 0.0f64;
+        let mut fold_ms = 0.0f64;
+        let mut round = 0usize;
+
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "vpclmulqdq"
+        ))]
+        let use_two_rounds = {
+            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ENABLED.get_or_init(|| std::env::var("BUS_TWO_ROUNDS").ok().as_deref() != Some("0"))
+        };
+
+        let mut pending_single: Option<([[F128; 4]; N_BUS_TREES], [F128; N_BUS_TREES])> = None;
+
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "vpclmulqdq"
+        ))]
+        if use_two_rounds && round_count >= 2 && trees[0].logical_rows >= vertical::TWO_ROUND_ROWS {
+            let eq2 = SplitEq::new(&point[2..]);
+            let inputs = trees.each_ref().map(QuaternaryLayerState::input_view);
+            let mut grids = vertical::grid_all(inputs, &eq2, trees[0].logical_rows);
+            let mut first_msg_recorded = false;
+            loop {
+                if !first_msg_recorded {
+                    first_msg_recorded = true;
+                }
+                // Round `round` (Y1)
+                let (mut msgs1, mut q0s1) = ([[F128::ZERO; 4]; N_BUS_TREES], [F128::ZERO; N_BUS_TREES]);
+                for t in 0..N_BUS_TREES {
+                    (msgs1[t], q0s1[t]) = grids[t].first_round(point[round + 1]);
+                }
+                let mut coeffs = [0, 1, 2, 3].map(|coefficient| {
+                    msgs1
+                        .iter()
+                        .rev()
+                        .fold(F128::ZERO, |acc, message| message[coefficient] + lambda * acc)
+                });
+                coeffs[0] = coeffs[0] + coeffs[1] + coeffs[2] + coeffs[3];
+                ps.add_scalars(&coeffs);
+                let tg = std::time::Instant::now();
+                ps.grind(ROUND_GRIND);
+                grind_ms += tg.elapsed().as_secs_f64() * 1e3;
+                let ch0 = ps.sample();
+                round_point.push(ch0);
+                for t in 0..N_BUS_TREES {
+                    let [diff, c2, c3, c4] = msgs1[t];
+                    let c1 = diff + c2 + c3 + c4;
+                    round_claims[t] = q0s1[t] + ch0 * (c1 + ch0 * (c2 + ch0 * (c3 + ch0 * c4)));
+                }
+
+                // Round `round + 1` (Y2) — zero memory traffic!
+                let (mut msgs2, mut q0s2) = ([[F128::ZERO; 4]; N_BUS_TREES], [F128::ZERO; N_BUS_TREES]);
+                for t in 0..N_BUS_TREES {
+                    (msgs2[t], q0s2[t]) = grids[t].second_round(ch0);
+                }
+                let mut coeffs = [0, 1, 2, 3].map(|coefficient| {
+                    msgs2
+                        .iter()
+                        .rev()
+                        .fold(F128::ZERO, |acc, message| message[coefficient] + lambda * acc)
+                });
+                coeffs[0] = coeffs[0] + coeffs[1] + coeffs[2] + coeffs[3];
+                ps.add_scalars(&coeffs);
+                let tg = std::time::Instant::now();
+                ps.grind(ROUND_GRIND);
+                grind_ms += tg.elapsed().as_secs_f64() * 1e3;
+                let ch1 = ps.sample();
+                round_point.push(ch1);
+                for t in 0..N_BUS_TREES {
+                    let [diff, c2, c3, c4] = msgs2[t];
+                    let c1 = diff + c2 + c3 + c4;
+                    round_claims[t] = q0s2[t] + ch1 * (c1 + ch1 * (c2 + ch1 * (c3 + ch1 * c4)));
+                }
+
+                round += 2;
+                let tf = std::time::Instant::now();
+                let logical_rows_in = trees[0].logical_rows;
+                let logical_rows_out = logical_rows_in / 4;
+                let finish_fold = |trees: &mut [QuaternaryLayerState; N_BUS_TREES]| {
+                    for tree in trees.iter_mut() {
+                        std::mem::swap(&mut tree.groups, &mut tree.spare);
+                        tree.values = Vec::new();
+                        tree.base_values = None;
+                        // Recycle already-faulted THP `init_groups` directly into `tree.spare`
+                        // so Round 2+3 reuses it with 0 new huge-extent allocations (`-1.47 GiB` on 2-CCD Rate 1/4!).
+                        if let Some(ig) = tree.init_groups.take()
+                            && ig.capacity() > tree.spare.capacity()
+                        {
+                            tree.spare = ig;
+                        }
+                        tree.init_base_groups = None;
+                        tree.logical_rows /= 4;
+                        tree.ones = coarsen(&tree.ones, 2);
+                    }
+                };
+                if round + 1 < round_count && logical_rows_out >= vertical::TWO_ROUND_ROWS {
+                    let eq_next2 = SplitEq::new(&point[round + 2..]);
+                    let [a, b, c] = trees.each_mut().map(QuaternaryLayerState::split);
+                    grids = vertical::fold_4to1_and_grid(
+                        [a.0, b.0, c.0],
+                        ch0,
+                        ch1,
+                        &eq_next2,
+                        logical_rows_in,
+                        [a.1, b.1, c.1],
+                    );
+                    finish_fold(&mut trees);
+                    fold_ms += tf.elapsed().as_secs_f64() * 1e3;
+                    continue;
+                } else if round < round_count
+                    && logical_rows_out >= VERTICAL_ROWS
+                    && !point[round].is_zero()
+                {
+                    let eq_next1 = SplitEq::new(&point[round + 1..]);
+                    let [a, b, c] = trees.each_mut().map(QuaternaryLayerState::split);
+                    let res = vertical::fold_4to1_and_msg4pt(
+                        [a.0, b.0, c.0],
+                        ch0,
+                        ch1,
+                        &eq_next1,
+                        logical_rows_in,
+                        point[round],
+                        &round_claims,
+                        [a.1, b.1, c.1],
+                    );
+                    finish_fold(&mut trees);
+                    pending_single = Some(res);
+                    fold_ms += tf.elapsed().as_secs_f64() * 1e3;
+                    break;
+                } else {
+                    let [a, b, c] = trees.each_mut().map(QuaternaryLayerState::split);
+                    vertical::fold_4to1_only([a.0, b.0, c.0], ch0, ch1, [a.1, b.1, c.1]);
+                    finish_fold(&mut trees);
+                    if round == round_count || logical_rows_out < VERTICAL_ROWS {
+                        for tree in &mut trees {
+                            tree.leave_groups();
+                        }
+                    }
+                    fold_ms += tf.elapsed().as_secs_f64() * 1e3;
+                    break;
+                }
+            }
+        }
+
+        let (mut messages, mut msg_q0s) = if let Some(res) = pending_single {
+            res
+        } else if round < round_count {
+            let eq = SplitEq::new(&point[round + 1..]);
+            round_messages_all(&mut trees, &eq, point[round], &round_claims)
         } else {
             ([[F128::ZERO; 4]; N_BUS_TREES], [F128::ZERO; N_BUS_TREES])
         };
         let msg0_ms = t_msg0.elapsed().as_secs_f64() * 1e3;
-        let mut grind_ms = 0.0f64;
-        let mut fold_ms = 0.0f64;
-        for round in 0..round_count {
+        while round < round_count {
             let mut coeffs = [0, 1, 2, 3].map(|coefficient| {
                 messages
                     .iter()
@@ -2333,6 +3332,7 @@ pub(crate) fn prove_products(leaves: [Leaves; N_BUS_TREES], ps: &mut ProverState
                 }
             }
             fold_ms += tf.elapsed().as_secs_f64() * 1e3;
+            round += 1;
         }
         if prof && round_count >= 12 {
             println!(
@@ -2506,5 +3506,107 @@ mod tests {
             let q1 = q0s1[t] + msgs1[t][0];
             assert_eq!(q1, next_claims[t], "tree {t}: Q(1) must equal next_claim when r=1");
         }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
+    #[test]
+    fn bus_gkr_two_rounds_matches_single_rounds() {
+        let width = vertical::TWO_ROUND_ROWS;
+        let n_elems = 4 * width;
+        let live_elems = 192 * 64;
+        let ones_rows = vec![(live_elems / 4)..(n_elems / 4)];
+        let mut ext0: Vec<F128> = (0..n_elems)
+            .map(|i| F128::new((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, (i as u64) ^ 0x55AA))
+            .collect();
+        let mut ext1: Vec<F128> = (0..n_elems)
+            .map(|i| F128::new((i as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) | 1, (i as u64).wrapping_add(31)))
+            .collect();
+        let mut base2: Vec<F64> = (0..n_elems)
+            .map(|i| F64((i as u64).wrapping_mul(0x94D0_49BB_1331_11EB) | 1))
+            .collect();
+        ext0[live_elems..].fill(F128::ONE);
+        ext1[live_elems..].fill(F128::ONE);
+        base2[live_elems..].fill(F64::ONE);
+
+        let pt: Vec<F128> = (0..12)
+            .map(|k| F128::new((k as u64 + 3) * 17, (k as u64 + 5) * 29))
+            .collect();
+        let prod_ext = |v: &[F128]| -> Vec<F128> { v.chunks_exact(4).map(|c| c[0] * c[1] * c[2] * c[3]).collect() };
+        let prod_base = |v: &[F64]| -> Vec<F128> {
+            v.chunks_exact(4).map(|c| F128::from(c[0] * c[1] * c[2] * c[3])).collect()
+        };
+        let claims = [
+            mle_eval_f128(&prod_ext(&ext0), &pt),
+            mle_eval_f128(&prod_ext(&ext1), &pt),
+            mle_eval_f128(&prod_base(&base2), &pt),
+        ];
+
+        let make_trees = || -> [QuaternaryLayerState; N_BUS_TREES] {
+            let mut g0 = vec![MaybeUninit::<Group>::uninit(); n_elems / 64];
+            let mut f0 = level(live_elems / 4);
+            pack_and_products_into(&ext0[..live_elems], &mut g0[..live_elems / 64], &mut f0, None);
+            let mut g1 = vec![MaybeUninit::<Group>::uninit(); n_elems / 64];
+            let mut f1 = level(live_elems / 4);
+            pack_and_products_into(&ext1[..live_elems], &mut g1[..live_elems / 64], &mut f1, None);
+            let mut g2 = vec![MaybeUninit::<BaseGroup>::uninit(); n_elems / 64];
+            let mut f2 = level_f64(live_elems / 4);
+            pack_and_products_f64_into(&base2[..live_elems], &mut g2[..live_elems / 64], &mut f2, None);
+            [
+                QuaternaryLayerState::new(LevelData::ExtGroups(g0, n_elems), width, ones_rows.clone(), Vec::new(), Vec::new()),
+                QuaternaryLayerState::new(LevelData::ExtGroups(g1, n_elems), width, ones_rows.clone(), Vec::new(), Vec::new()),
+                QuaternaryLayerState::new(LevelData::BaseGroups(g2, n_elems), width, ones_rows.clone(), Vec::new(), Vec::new()),
+            ]
+        };
+
+        let ch0 = F128::new(0x1122_3344, 0x5566_7788);
+        let ch1 = F128::new(0x99AA_BBCC, 0xDDEE_FF01);
+
+        let mut t_ref = make_trees();
+        let eq0 = SplitEq::new(&pt[1..]);
+        let (ref_m0, ref_q0) = round_messages_all(&mut t_ref, &eq0, pt[0], &claims);
+        let mut ref_claims1 = [F128::ZERO; N_BUS_TREES];
+        for t in 0..N_BUS_TREES {
+            let [diff, c2, c3, c4] = ref_m0[t];
+            let c1 = diff + c2 + c3 + c4;
+            ref_claims1[t] = ref_q0[t] + ch0 * (c1 + ch0 * (c2 + ch0 * (c3 + ch0 * c4)));
+        }
+        let eq1 = SplitEq::new(&pt[2..]);
+        let (ref_m1, ref_q1) = fold_and_message(&mut t_ref, ch0, &eq1, pt[1], &ref_claims1);
+        let mut ref_claims2 = [F128::ZERO; N_BUS_TREES];
+        for t in 0..N_BUS_TREES {
+            let [diff, c2, c3, c4] = ref_m1[t];
+            let c1 = diff + c2 + c3 + c4;
+            ref_claims2[t] = ref_q1[t] + ch1 * (c1 + ch1 * (c2 + ch1 * (c3 + ch1 * c4)));
+        }
+        let eq2 = SplitEq::new(&pt[3..]);
+        let (ref_m2, ref_q2) = fold_and_message(&mut t_ref, ch1, &eq2, pt[2], &ref_claims2);
+
+        let mut t_two = make_trees();
+        let eq_grid = SplitEq::new(&pt[2..]);
+        let inputs = t_two.each_ref().map(QuaternaryLayerState::input_view);
+        let grids = vertical::grid_all(inputs, &eq_grid, width);
+        for t in 0..N_BUS_TREES {
+            let (m0, q0) = grids[t].first_round(pt[1]);
+            assert_eq!((m0, q0), (ref_m0[t], ref_q0[t]), "tree {t}: round 0 mismatch");
+            let (m1, q1) = grids[t].second_round(ch0);
+            assert_eq!((m1, q1), (ref_m1[t], ref_q1[t]), "tree {t}: round 1 mismatch");
+        }
+        let [a, b, c] = t_two.each_mut().map(QuaternaryLayerState::split);
+        let (two_m2, two_q2) = vertical::fold_4to1_and_msg4pt(
+            [a.0, b.0, c.0],
+            ch0,
+            ch1,
+            &eq2,
+            width,
+            pt[2],
+            &ref_claims2,
+            [a.1, b.1, c.1],
+        );
+        assert_eq!((two_m2, two_q2), (ref_m2, ref_q2), "round 2 after fold_4to1 mismatch");
     }
 }

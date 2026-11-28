@@ -47,13 +47,13 @@ fn parse_cpu_list(spec: &str) -> Vec<usize> {
     cpus
 }
 
-/// Dynamically detect distinct L3 cache (CCD) CPU domains on Linux from
-/// `/sys/devices/system/cpu/cpu*/cache/index3/shared_cpu_list`.
+/// Dynamically detect distinct L3 cache (CCD) CPU domains on Linux, partitioned into physical
+/// cores (`Vec<Vec<usize>>` where each inner vec is a core's SMT sibling CPU IDs).
 #[cfg(target_os = "linux")]
-fn detect_ccd_cpu_lists() -> Vec<(String, Vec<usize>)> {
+fn detect_ccd_physical_cores() -> Vec<(String, Vec<Vec<usize>>)> {
     let mut domains: Vec<(String, Vec<usize>)> = Vec::new();
     let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu") else {
-        return domains;
+        return Vec::new();
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -77,12 +77,73 @@ fn detect_ccd_cpu_lists() -> Vec<(String, Vec<usize>)> {
         }
     }
     domains.sort_by_key(|(_, cpus)| cpus[0]);
+
     domains
+        .into_iter()
+        .map(|(spec, cpus)| {
+            let mut cores: Vec<Vec<usize>> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for cpu in cpus {
+                if !seen.insert(cpu) {
+                    continue;
+                }
+                let sib_path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+                let mut sibs = std::fs::read_to_string(&sib_path)
+                    .ok()
+                    .map(|s| parse_cpu_list(&s))
+                    .unwrap_or_else(|| vec![cpu]);
+                if sibs.is_empty() {
+                    sibs.push(cpu);
+                }
+                for &s in &sibs {
+                    seen.insert(s);
+                }
+                cores.push(sibs);
+            }
+            cores.sort_by_key(|c| c[0]);
+            (spec, cores)
+        })
+        .collect()
 }
 
 #[cfg(not(target_os = "linux"))]
-fn detect_ccd_cpu_lists() -> Vec<(String, Vec<usize>)> {
+fn detect_ccd_physical_cores() -> Vec<(String, Vec<Vec<usize>>)> {
     Vec::new()
+}
+
+fn format_cpu_list(cpus: &[usize]) -> String {
+    cpus.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(",")
+}
+
+/// Partition detected CCD physical cores into `n_workers` (`2`, `4`, or `8`) disjoint CCD-local
+/// CPU sets so every worker stays strictly inside one CCD's L3 cache!
+fn partition_ccd_workers(n_workers: usize, phys_only: bool) -> Option<Vec<String>> {
+    let domains = detect_ccd_physical_cores();
+    if domains.len() < 2 || n_workers < 2 || !n_workers.is_power_of_two() || n_workers > 8 {
+        return None;
+    }
+    let per_ccd = n_workers / 2;
+    let mut specs = Vec::with_capacity(n_workers);
+    for (_, cores) in domains.iter().take(2) {
+        if cores.len() < per_ccd {
+            return None;
+        }
+        let base = cores.len() / per_ccd;
+        for w in 0..per_ccd {
+            let slice = &cores[w * base..(w + 1) * base];
+            let mut cpus = Vec::new();
+            for sibs in slice {
+                if phys_only {
+                    cpus.push(sibs[0]);
+                } else {
+                    cpus.extend_from_slice(sibs);
+                }
+            }
+            cpus.sort_unstable();
+            specs.push(format_cpu_list(&cpus));
+        }
+    }
+    Some(specs)
 }
 
 /// Pin the current process to `cpus` via `sched_setaffinity` BEFORE `parallel::init()` so
@@ -166,88 +227,91 @@ fn claims_for_xmss_chunk<K: Ord + Copy, S>(chunk: &[(K, [u8; 32], S)]) -> Vec<(K
     out
 }
 
-/// Prove 8 leaves concurrently across 2 L3 CCDs (`CCD0` = leaves `0,2,4,6`, `CCD1` = leaves `1,3,5,7`),
-/// returning `(children, wall_ms, combined_peak_rss_gib, ccd0_ms, ccd1_ms, ccd_specs)`.
-fn prove_8_leaves_2ccd<K: Ord + Copy, S>(
+/// Prove 8 leaves concurrently across `n_workers` (`2`, `4`, or `8`) CCD-local pinned processes,
+/// returning `(children, wall_ms, combined_peak_rss_gib, per_worker_ms, per_worker_specs)`.
+fn prove_8_leaves_concurrent<K: Ord + Copy, S>(
     all_signers: &[(K, [u8; 32], S)],
     n_xmss: usize,
     log_inv_rate: usize,
+    n_workers: usize,
+    phys_only: bool,
     build_claims: impl Fn(&[(K, [u8; 32], S)]) -> AggregateClaims,
-) -> Option<(Vec<(AggregateClaims, AggregateProof)>, f64, f64, f64, f64, [String; 2])> {
-    let domains = detect_ccd_cpu_lists();
-    if domains.len() < 2 {
-        println!(
-            "  [2-CCD] Only {} L3 domain(s) detected; falling back to sequential leaf proving.",
-            domains.len()
-        );
-        return None;
-    }
+) -> Option<(Vec<(AggregateClaims, AggregateProof)>, f64, f64, Vec<f64>, Vec<String>)> {
+    let specs = partition_ccd_workers(n_workers, phys_only)?;
     let exe = std::env::current_exe().expect("current_exe");
     let pid = std::process::id();
-    let out_dir = std::env::temp_dir().join(format!("leanvm_2ccd_{pid}_{log_inv_rate}"));
+    let out_dir = std::env::temp_dir().join(format!("leanvm_ccd_{n_workers}_{pid}_{log_inv_rate}"));
     let _ = std::fs::remove_dir_all(&out_dir);
-    std::fs::create_dir_all(&out_dir).expect("create 2-CCD temp dir");
+    std::fs::create_dir_all(&out_dir).expect("create CCD temp dir");
 
-    let specs = [domains[0].0.clone(), domains[1].0.clone()];
-    let leaf_lists = ["0,2,4,6", "1,3,5,7"];
+    let mut leaf_lists = vec![Vec::<usize>::new(); n_workers];
+    for leaf_idx in 0..8 {
+        leaf_lists[leaf_idx % n_workers].push(leaf_idx);
+    }
 
-    let mut children_procs = Vec::with_capacity(2);
-    for ccd in 0..2 {
-        let proc = Command::new(&exe)
-            .env("CCD_WORKER", ccd.to_string())
-            .env("CCD_CPUS", &specs[ccd])
-            .env("CCD_LEAVES", leaf_lists[ccd])
+    let mut children_procs = Vec::with_capacity(n_workers);
+    for w in 0..n_workers {
+        let leaf_csv = leaf_lists[w]
+            .iter()
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut cmd = Command::new(&exe);
+        cmd.env("CCD_WORKER", w.to_string())
+            .env("CCD_CPUS", &specs[w])
+            .env("CCD_LEAVES", &leaf_csv)
             .env("CCD_OUT_DIR", &out_dir)
             .env("XMSS", n_xmss.to_string())
             .env("RATE", log_inv_rate.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .expect("spawn CCD worker");
-        children_procs.push(proc);
+            .stderr(Stdio::inherit());
+        if let Ok(v) = std::env::var("BUS_TWO_ROUNDS") {
+            cmd.env("BUS_TWO_ROUNDS", v);
+        }
+        children_procs.push(cmd.spawn().expect("spawn CCD worker"));
     }
 
-    let mut stdins = Vec::with_capacity(2);
-    let mut readers = Vec::with_capacity(2);
+    let mut stdins = Vec::with_capacity(n_workers);
+    let mut readers = Vec::with_capacity(n_workers);
     for proc in &mut children_procs {
         stdins.push(proc.stdin.take().expect("worker stdin"));
         readers.push(BufReader::new(proc.stdout.take().expect("worker stdout")));
     }
 
-    // Wait for both workers to finish warmup and report READY.
-    for (ccd, reader) in readers.iter_mut().enumerate() {
+    // Wait for all workers to finish warmup and report READY.
+    for (w, reader) in readers.iter_mut().enumerate() {
         let mut line = String::new();
         loop {
             line.clear();
             let n = reader.read_line(&mut line).expect("read READY");
-            assert!(n > 0, "CCD{ccd} worker exited before READY");
+            assert!(n > 0, "CCD worker {w} exited before READY");
             if line.trim() == "READY" {
                 break;
             }
         }
     }
 
-    // Release both CCD workers in lockstep!
+    // Release all CCD workers in lockstep!
     let t_wall = Instant::now();
     for stdin in &mut stdins {
         let _ = writeln!(stdin, "GO");
         let _ = stdin.flush();
     }
 
-    let mut ccd_ms = [0.0f64; 2];
-    let mut ccd_rss = [0.0f64; 2];
-    for (ccd, reader) in readers.iter_mut().enumerate() {
+    let mut worker_ms = vec![0.0f64; n_workers];
+    let mut worker_rss = vec![0.0f64; n_workers];
+    for (w, reader) in readers.iter_mut().enumerate() {
         let mut line = String::new();
         loop {
             line.clear();
             let n = reader.read_line(&mut line).expect("read DONE");
-            assert!(n > 0, "CCD{ccd} worker exited before DONE");
+            assert!(n > 0, "CCD worker {w} exited before DONE");
             let trimmed = line.trim();
             if let Some(rest) = trimmed.strip_prefix("DONE ") {
                 let mut parts = rest.split_whitespace();
-                ccd_ms[ccd] = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
-                ccd_rss[ccd] = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                worker_ms[w] = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                worker_rss[w] = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
                 break;
             }
         }
@@ -265,12 +329,13 @@ fn prove_8_leaves_2ccd<K: Ord + Copy, S>(
         let bytes = std::fs::read(&path).expect("read leaf proof");
         let proof = AggregateProof::from_bytes(&bytes).expect("decode AggregateProof");
         let claims = build_claims(&all_signers[i * n_xmss..(i + 1) * n_xmss]);
-        assert!(proof.verify(&claims), "2-CCD concurrent leaf {i} failed verify!");
+        assert!(proof.verify(&claims), "concurrent leaf {i} failed verify!");
         children.push((claims, proof));
     }
     let _ = std::fs::remove_dir_all(&out_dir);
 
-    Some((children, wall_ms, ccd_rss[0] + ccd_rss[1], ccd_ms[0], ccd_ms[1], specs))
+    let combined_rss: f64 = worker_rss.iter().sum();
+    Some((children, wall_ms, combined_rss, worker_ms, specs))
 }
 
 fn peak_rss_gib() -> f64 {
@@ -332,8 +397,19 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(2);
     let do_rec = std::env::var("RECURSION").ok().as_deref() == Some("1");
-    let concurrent_2ccd = std::env::var("CONCURRENT_LEAVES").ok().as_deref() == Some("2")
-        || std::env::var("CCD_PARALLEL").ok().as_deref() == Some("1");
+    let concurrent_workers: usize = std::env::var("CONCURRENT_LEAVES")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| matches!(n, 2 | 4 | 8))
+        .unwrap_or_else(|| {
+            if std::env::var("CCD_PARALLEL").ok().as_deref() == Some("1") {
+                2
+            } else {
+                0
+            }
+        });
+    let phys_only = std::env::var("CCD_PHYS_ONLY").ok().as_deref() == Some("1");
+    let concurrent_2ccd = concurrent_workers >= 2;
     let only = std::env::var("ONLY").ok();
 
     let total_signers = if do_rec || concurrent_2ccd { 8 * n_xmss } else { n_xmss };
@@ -342,24 +418,26 @@ fn main() {
 
     if concurrent_2ccd && only.as_deref() == Some("turbo") {
         println!(
-            "=== 2-CCD CONCURRENT {total_signers}-sig TREE (8 leaves + 8->1 rec, rate=1/{}) ===",
+            "=== {concurrent_workers}-WORKER CCD CONCURRENT {total_signers}-sig TREE (8 leaves + 8->1 rec, rate=1/{}, phys_only={phys_only}) ===",
             1usize << log_inv_rate
         );
-        let (children, leaves_wall_ms, combined_rss, ccd0_ms, ccd1_ms, specs) = prove_8_leaves_2ccd(
+        let (children, leaves_wall_ms, combined_rss, worker_ms, _specs) = prove_8_leaves_concurrent(
             &all_signers,
             n_xmss,
             log_inv_rate,
+            concurrent_workers,
+            phys_only,
             |chunk| AggregateClaims {
                 lean_xmss: claims_for_xmss_chunk(chunk),
                 lean_sphincs: Vec::new(),
                 da_commitment: None,
             },
         )
-        .expect("2-CCD domains required for ONLY=turbo CONCURRENT_LEAVES=2");
+        .expect("CCD domains required for ONLY=turbo CONCURRENT_LEAVES");
+        let min_w = worker_ms.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_w = worker_ms.iter().copied().fold(0.0f64, f64::max);
         println!(
-            "  [PASS] All 8 concurrent leaves verified Ok! CCD0[{}]={ccd0_ms:.1} ms | CCD1[{}]={ccd1_ms:.1} ms | 8-leaf wall={leaves_wall_ms:.1} ms ({:.1} sigs/s) | Combined PeakRSS={combined_rss:.2} GiB",
-            specs[0],
-            specs[1],
+            "  [PASS] All 8 concurrent leaves verified Ok! workers={concurrent_workers} (min={min_w:.1} ms, max={max_w:.1} ms) | 8-leaf wall={leaves_wall_ms:.1} ms ({:.1} sigs/s) | Combined PeakRSS={combined_rss:.2} GiB",
             total_signers as f64 / (leaves_wall_ms * 1e-3),
         );
         // Warmup + measure 8->1 recursion across all physical cores in parent
@@ -526,22 +604,24 @@ fn main() {
             if concurrent_2ccd { "2-CCD concurrent" } else { "sequential" },
         );
         let (children, leaf_total_ms, concurrent_rss) = if concurrent_2ccd {
-            if let Some((kids, wall_ms, comb_rss, c0, c1, specs)) = prove_8_leaves_2ccd(
+            if let Some((kids, wall_ms, comb_rss, worker_ms, _specs)) = prove_8_leaves_concurrent(
                 &all_signers,
                 n_xmss,
                 log_inv_rate,
+                concurrent_workers,
+                phys_only,
                 |chunk| AggregateClaims {
                     lean_xmss: claims_for_xmss_chunk(chunk),
                     lean_sphincs: Vec::new(),
                     da_commitment: None,
                 },
             ) {
-                // Verify 0 byte differences on concurrent leaf 0 (CCD0) against paired EF leaf 0,
-                // AND verify concurrent leaf 1 (CCD1) byte-for-byte against EF leaf 1!
+                // Verify 0 byte differences on concurrent leaf 0 (worker 0) against paired EF leaf 0,
+                // AND verify concurrent leaf 1 (worker 1) byte-for-byte against EF leaf 1!
                 assert_eq!(
                     kids[0].1.to_bytes(),
                     ef_b,
-                    "2-CCD CCD0 leaf 0 must be 0-byte-diff vs EF!"
+                    "concurrent worker 0 leaf 0 must be 0-byte-diff vs EF!"
                 );
                 let (ef1_c, ef1_p, _) = aggregate::<ExperimentalProver>(
                     &[],
@@ -556,12 +636,12 @@ fn main() {
                 assert_eq!(
                     kids[1].1.to_bytes(),
                     ef1_p.to_bytes(),
-                    "2-CCD CCD1 leaf 1 must be 0-byte-diff vs EF!"
+                    "concurrent worker 1 leaf 1 must be 0-byte-diff vs EF!"
                 );
+                let min_w = worker_ms.iter().copied().fold(f64::INFINITY, f64::min);
+                let max_w = worker_ms.iter().copied().fold(0.0f64, f64::max);
                 println!(
-                    "  [PASS] 2-CCD concurrent leaves: all 8 verify Ok, CCD0[{}]={c0:.1} ms (leaf 0: 0 byte diffs vs EF) | CCD1[{}]={c1:.1} ms (leaf 1: 0 byte diffs vs EF) | 8-leaf wall={wall_ms:.1} ms ({:.1} sigs/s) | Combined PeakRSS={comb_rss:.2} GiB",
-                    specs[0],
-                    specs[1],
+                    "  [PASS] {concurrent_workers}-worker CCD concurrent leaves: all 8 verify Ok (leaf 0 & 1: 0 byte diffs vs EF), workers=[{min_w:.1}..{max_w:.1} ms] | 8-leaf wall={wall_ms:.1} ms ({:.1} sigs/s) | Combined PeakRSS={comb_rss:.2} GiB",
                     total_signers as f64 / (wall_ms * 1e-3),
                 );
                 (kids, wall_ms, Some(comb_rss))
