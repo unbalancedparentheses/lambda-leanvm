@@ -9,12 +9,10 @@
 //!   3. `pcs.rs`: THP + zero-alloc AVX-512 `LeafHasher::Staged` `ntt_turbo` + zero-alloc AVX-512
 //!      `WritePairsScratch` & `_mm512_permutex2var_epi64` `pcs_turbo` + persistent `PcsWorkspace`!
 
-#[path = "../../../../../repos/leanVM/crates/experimental_prover/lean_vm_core/src/constraints.rs"]
 pub mod constraints;
 pub mod cpu;
 pub mod gkr;
 pub mod keccak;
-#[path = "../../../../../repos/leanVM/crates/experimental_prover/lean_vm_core/src/leaf.rs"]
 pub mod leaf;
 pub mod pcs;
 mod prover;
@@ -30,10 +28,22 @@ pub use prover::TurboLeanVmProver;
 
 pub(crate) const PAR_THRESHOLD: usize = 1 << 11;
 
+pub(crate) fn vm_profile_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PROFILE").ok().as_deref() == Some("1"))
+}
+
 macro_rules! stage {
-    ($name:literal, $f:expr) => {
-        tracing::info_span!($name).in_scope($f)
-    };
+    ($name:literal, $f:expr) => {{
+        if crate::vm_profile_enabled() {
+            let _t = std::time::Instant::now();
+            let _r = tracing::info_span!($name).in_scope($f);
+            println!("    [PROF stage] {} = {:.1} ms", $name, _t.elapsed().as_secs_f64() * 1e3);
+            _r
+        } else {
+            tracing::info_span!($name).in_scope($f)
+        }
+    }};
 }
 pub(crate) use stage;
 

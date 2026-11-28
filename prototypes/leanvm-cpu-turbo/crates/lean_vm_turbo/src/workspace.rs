@@ -1,4 +1,5 @@
-//! Persistent THP workspace for steady-state `lean_vm_turbo` proving (zero `mmap`/`munmap` across leaves!).
+//! Persistent reusable THP workspace for steady-state `lean_vm_turbo` proving (zero `mmap`/`munmap` on
+//! the long-lived witness stack, Keccak checkpoint extent, and PCS codeword/pair buffers!).
 
 use std::mem::MaybeUninit;
 use std::sync::{Mutex, MutexGuard};

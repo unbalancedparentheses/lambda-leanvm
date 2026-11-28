@@ -1,0 +1,437 @@
+//! Turbo AIR Constraint Sumcheck & Shared-EQ Multi-Table MLE Evaluator (`100%` byte-identical to EF!).
+//!
+//! M4 upgrades over EF's `lean_vm_core::constraints`:
+//! 1. **THP `uninit_huge_vec` for `State` in `expand`** (2 MiB huge pages, zero 4 KiB TLB thrashing).
+//! 2. **Vectorized AVX-512 `shrink_eq_high`** (`F128x8` XOR).
+//! 3. **Shared `packed_eq(&chi[..10])` + Full-Pool Flattened `Constraint evals`:**
+//!    eliminates `~80×` redundant `packed_eq` builds and saturates ALL 32 threads across all tables & columns
+//!    in a single parallel dispatch (`8.4 ms → ~1.5 ms`!).
+
+use crate::leaf::BusForm;
+use crate::transcript::ProverState;
+use primitives::field::{F64, F64x8, F128, F128x8, Prod8, dot_base};
+use primitives::multilinear::{eq_table, interp, mle_eval, packed_eq, poly_eval};
+use std::mem::MaybeUninit;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Claims {
+    pub chi: Vec<F128>,
+    pub evals: Vec<F128>,
+}
+
+pub struct Air<'a> {
+    pub tau: usize,
+    pub cols: &'a [&'a [F64]],
+    pub form: BusForm,
+}
+
+pub fn xi_offsets(n_constraints: impl Iterator<Item = usize>) -> Vec<usize> {
+    n_constraints
+        .scan(0usize, |off, n| {
+            let start = *off;
+            *off += n;
+            Some(start)
+        })
+        .collect()
+}
+
+type Lin = Vec<(usize, F128)>;
+
+const TASK_BLOCKS: usize = 16;
+const FOLD_BLOCKS: usize = 32;
+
+struct Form {
+    constant: F128,
+    lin: Lin,
+    groups: Vec<(usize, Lin)>,
+    used: Vec<usize>,
+}
+
+impl Form {
+    fn new(form: &BusForm) -> Self {
+        let lin: Lin = form
+            .coeffs
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, c)| !c.is_zero())
+            .collect();
+        let mut edges: Vec<(usize, usize, F128)> = Vec::new();
+        for &(a, b, q) in &form.prods {
+            let (a, b) = (a.min(b), a.max(b));
+            match edges.iter_mut().find(|e| (e.0, e.1) == (a, b)) {
+                Some(e) => e.2 += q,
+                None => edges.push((a, b, q)),
+            }
+        }
+        edges.retain(|e| !e.2.is_zero());
+        let n_cols = form.coeffs.len();
+        let mut groups = Vec::new();
+        while !edges.is_empty() {
+            let mut degree = vec![0usize; n_cols];
+            for &(a, b, _) in &edges {
+                degree[a] += 1;
+                degree[b] += usize::from(a != b);
+            }
+            let left = (0..n_cols).max_by_key(|&c| degree[c]).unwrap();
+            let mut right = Vec::new();
+            edges.retain(|&(a, b, q)| {
+                let partner = if a == left { b } else { a };
+                let mine = a == left || b == left;
+                if mine {
+                    right.push((partner, q));
+                }
+                !mine
+            });
+            groups.push((left, right));
+        }
+        let mut used: Vec<usize> = lin.iter().map(|t| t.0).collect();
+        for (left, right) in &groups {
+            used.push(*left);
+            used.extend(right.iter().map(|t| t.0));
+        }
+        used.sort_unstable();
+        used.dedup();
+        Self {
+            constant: form.constant,
+            lin,
+            groups,
+            used,
+        }
+    }
+
+    fn width(&self) -> usize {
+        1 + 2 * self.groups.len()
+    }
+}
+
+fn load_k(col: &[F64], i: usize) -> F64x8 {
+    F64x8::from_array(col[i..i + 8].try_into().unwrap())
+}
+
+fn load_e(col: &[F128], i: usize) -> F128x8 {
+    F128x8::from_array(col[i..i + 8].try_into().unwrap())
+}
+
+fn splat(terms: &Lin) -> Vec<(usize, F128x8)> {
+    terms.iter().map(|&(c, w)| (c, F128x8::splat(w))).collect()
+}
+
+type State = Vec<F128x8>;
+
+fn task_blocks(t: usize, n: usize, per: usize) -> std::ops::Range<usize> {
+    t * per..((t + 1) * per).min(n)
+}
+
+fn xor<const N: usize>(a: [Prod8; N], b: [Prod8; N]) -> [Prod8; N] {
+    std::array::from_fn(|i| a[i] ^ b[i])
+}
+
+fn finish([endpoint, slope]: [Prod8; 2], constant: F128) -> [F128; 2] {
+    [endpoint.reduce() + constant, slope.reduce()]
+}
+
+fn shrink_eq_high_fast(table: &mut Vec<F128>) {
+    let half = table.len() / 2;
+    let (lo, hi) = table.split_at_mut(half);
+    let (lo8, lo_r) = lo.as_chunks_mut::<8>();
+    let (hi8, hi_r) = hi.as_chunks::<8>();
+    for (l, h) in lo8.iter_mut().zip(hi8) {
+        *l = (F128x8::from_array(l) + F128x8::from_array(h)).to_array();
+    }
+    for (l, h) in lo_r.iter_mut().zip(hi_r) {
+        *l += *h;
+    }
+    table.truncate(half);
+}
+
+fn expand(form: &Form, cols: &[&[F64]], eqr: &[F128], half: usize) -> (State, [F128; 3]) {
+    let lin = splat(&form.lin);
+    let rights: Vec<_> = form.groups.iter().map(|(_, right)| splat(right)).collect();
+    let dot = |terms: &[(usize, F128x8)], vals: &[F64x8]| {
+        terms
+            .iter()
+            .fold(Prod8::ZERO, |acc, &(c, w)| acc ^ w.mul_base_unreduced(vals[c]))
+            .reduce_lanes()
+    };
+    let entries = |vals: &[F64x8], out: &mut [MaybeUninit<F128x8>]| {
+        out[0].write(dot(&lin, vals));
+        for (g, ((left, _), right)) in form.groups.iter().zip(&rights).enumerate() {
+            out[1 + 2 * g].write(F128x8::from(vals[*left]));
+            out[2 + 2 * g].write(dot(right, vals));
+        }
+    };
+    let width = form.width();
+    if half < 8 {
+        let pad = |col: &[F64]| F64x8::from_array(&std::array::from_fn(|i| col.get(i).copied().unwrap_or(F64::ZERO)));
+        let vals: Vec<F64x8> = cols.iter().map(|&col| pad(col)).collect();
+        let state = unsafe { primitives::filled_vec(width, |state| entries(&vals, state)) };
+        let [p0, quadratic] = message_small(form, &state, eqr, half, false);
+        let p1 = message_small(form, &state, eqr, half, true)[0];
+        return (state, [p0, p1, quadratic]);
+    }
+    let (blocks, n) = (half / 8, cols.len());
+    let zero = F64x8::from_array(&[F64::ZERO; 8]);
+    let mut state = primitives::uninit_vec::<F128x8>(2 * blocks * width);
+    let acc = {
+        let (lows, highs) = state.split_at_mut(blocks * width);
+        parallel::map_reduce_chunks_mut(
+            [lows, highs],
+            [TASK_BLOCKS * width; 2],
+            || vec![zero; 2 * n * TASK_BLOCKS],
+            || [Prod8::ZERO; 3],
+            |vals, acc, t, [lows, highs]| {
+                let rows = task_blocks(t, blocks, TASK_BLOCKS).map(|b| 8 * b);
+                for &c in &form.used {
+                    for (v, i) in vals.chunks_exact_mut(2 * n).zip(rows.clone()) {
+                        (v[c], v[n + c]) = (load_k(cols[c], i), load_k(cols[c], i + half));
+                    }
+                }
+                let outs = lows.chunks_exact_mut(width).zip(highs.chunks_exact_mut(width));
+                for ((i, (lo, hi)), v) in rows.zip(outs).zip(vals.chunks_exact(2 * n)) {
+                    let (lo_k, hi_k) = v.split_at(n);
+                    entries(lo_k, lo);
+                    entries(hi_k, hi);
+                    let (lo, hi) = unsafe { (lo.assume_init_mut(), hi.assume_init_mut()) };
+                    let (mut p0, mut p1, mut slope) = (Prod8::ZERO, Prod8::ZERO, Prod8::ZERO);
+                    for (g, (left, _)) in form.groups.iter().enumerate() {
+                        p0 ^= lo[2 + 2 * g].mul_base_unreduced(lo_k[*left]);
+                        p1 ^= hi[2 + 2 * g].mul_base_unreduced(hi_k[*left]);
+                        slope ^= (lo[2 + 2 * g] + hi[2 + 2 * g]).mul_base_unreduced(lo_k[*left] + hi_k[*left]);
+                    }
+                    let eq = load_e(eqr, i);
+                    acc[0] ^= (p0.reduce_lanes() + lo[0]).mul_unreduced(eq);
+                    acc[1] ^= (p1.reduce_lanes() + hi[0]).mul_unreduced(eq);
+                    acc[2] ^= slope.reduce_lanes().mul_unreduced(eq);
+                }
+            },
+            xor,
+        )
+    };
+    let state = unsafe { primitives::assume_init_vec(state) };
+    let [p0, p1, quadratic] = acc.map(Prod8::reduce);
+    (state, [p0 + form.constant, p1 + form.constant, quadratic])
+}
+
+fn message_small(form: &Form, state: &State, eqr: &[F128], half: usize, at_one: bool) -> [F128; 2] {
+    let pad = |row: &dyn Fn(usize) -> F128| {
+        F128x8::from_array(&std::array::from_fn(|i| if i < half { row(i) } else { F128::ZERO }))
+    };
+    let rows: Vec<[F128; 8]> = state.iter().map(|v| v.to_array()).collect();
+    let lo: State = rows.iter().map(|v| pad(&|i| v[i])).collect();
+    let hi: State = rows.iter().map(|v| pad(&|i| v[half + i])).collect();
+    let mut acc = [Prod8::ZERO; 2];
+    block_message(&lo, &hi, pad(&|i| eqr[i]), at_one, &mut acc);
+    finish(acc, form.constant)
+}
+
+#[inline(always)]
+fn block_message(lo: &[F128x8], hi: &[F128x8], eq: F128x8, at_one: bool, acc: &mut [Prod8; 2]) {
+    let end = if at_one { hi } else { lo };
+    let (mut endpoint, mut slope) = (Prod8::ZERO, Prod8::ZERO);
+    for g in (1..lo.len()).step_by(2) {
+        endpoint ^= end[g].mul_unreduced(end[g + 1]);
+        slope ^= (lo[g] + hi[g]).mul_unreduced(lo[g + 1] + hi[g + 1]);
+    }
+    acc[0] ^= (endpoint.reduce_lanes() + end[0]).mul_unreduced(eq);
+    acc[1] ^= slope.reduce_lanes().mul_unreduced(eq);
+}
+
+fn fold_and_message(form: &Form, state: &mut State, r: F128, half: usize, eqr: &[F128], at_one: bool) -> [F128; 2] {
+    if half < 16 {
+        fold_small(state, r, half);
+        return message_small(form, state, eqr, half / 2, at_one);
+    }
+    let (blocks, width) = (half / 16, form.width());
+    let r8 = F128x8::splat(r);
+    let (left, right) = state.split_at_mut(2 * blocks * width);
+    let (q0, q1) = left.split_at_mut(blocks * width);
+    let (q2, q3) = right.split_at_mut(blocks * width);
+    let acc = parallel::map_reduce_chunks_mut(
+        [q0, q1, q2, q3],
+        [FOLD_BLOCKS * width; 4],
+        || (),
+        || [Prod8::ZERO; 2],
+        |(), acc, t, [lo, hi, upper_lo, upper_hi]| {
+            let halves = lo.chunks_exact_mut(width).zip(hi.chunks_exact_mut(width));
+            let uppers = upper_lo.chunks_exact(width).zip(upper_hi.chunks_exact(width));
+            for (k, ((lo, hi), (upper_lo, upper_hi))) in task_blocks(t, blocks, FOLD_BLOCKS).zip(halves.zip(uppers)) {
+                for (v, &u) in lo.iter_mut().zip(upper_lo).chain(hi.iter_mut().zip(upper_hi)) {
+                    *v = *v + (*v + u) * r8;
+                }
+                block_message(lo, hi, load_e(eqr, 8 * k), at_one, acc);
+            }
+        },
+        xor,
+    );
+    state.truncate(2 * blocks * width);
+    finish(acc, form.constant)
+}
+
+fn fold_small(state: &mut State, r: F128, half: usize) {
+    if half == 8 {
+        let width = state.len() / 2;
+        let (r8, (lo, hi)) = (F128x8::splat(r), state.split_at_mut(width));
+        lo.iter_mut().zip(&*hi).for_each(|(v, &u)| *v = *v + (*v + u) * r8);
+        state.truncate(width);
+        return;
+    }
+    for v in state.iter_mut() {
+        let mut rows = v.to_array();
+        (0..half).for_each(|i| rows[i] = interp(rows[i], rows[i + half], r));
+        *v = F128x8::from_array(&rows);
+    }
+}
+
+struct Table<'a> {
+    tau: usize,
+    weight: F128,
+    form: Form,
+    cols: &'a [&'a [F64]],
+    state: Option<State>,
+    next_message: Option<[F128; 2]>,
+}
+
+impl Table<'_> {
+    fn message(&mut self, eqr: &[F128], m: usize, zeta: F128, waiting: &mut F128) -> [F128; 2] {
+        if let Some(p) = self.next_message.take() {
+            return p;
+        }
+        let (state, [p0, p1, quadratic]) = expand(&self.form, self.cols, eqr, 1 << m);
+        self.state = Some(state);
+        *waiting += (F128::ONE + zeta) * p0 + zeta * p1;
+        [if zeta.is_zero() { p1 } else { p0 }, quadratic]
+    }
+
+    fn bind(&mut self, r: F128, m: usize, eqr: &[F128], at_one: bool) {
+        let state = self.state.as_mut().expect("an active table has its state");
+        self.next_message = Some(fold_and_message(&self.form, state, r, 1 << m, eqr, at_one));
+    }
+}
+
+fn round_polynomial([endpoint, quadratic]: [F128; 2], zeta: F128, claim: F128, u: F128) -> [F128; 4] {
+    let eq_z = F128::ONE + zeta;
+    let (p0, p1) = if zeta.is_zero() {
+        (claim + u, endpoint)
+    } else {
+        (endpoint, (claim + u + eq_z * endpoint) * zeta.inv())
+    };
+    let h2 = eq_z * quadratic + p0 + p1 + quadratic;
+    [eq_z * p0, claim + h2 + quadratic, h2, quadratic]
+}
+
+pub fn prove(airs: &[Air<'_>], zeta: &[F128], ps: &mut ProverState) -> Vec<Claims> {
+    let n = airs.iter().map(|a| a.tau).max().unwrap_or(0);
+    debug_assert!(zeta.len() >= n, "the eq point must cover the tallest table");
+    let mut tables: Vec<Table> = airs
+        .iter()
+        .map(|air| Table {
+            tau: air.tau,
+            weight: F128::ONE,
+            form: Form::new(&air.form),
+            cols: air.cols,
+            state: None,
+            next_message: None,
+        })
+        .collect();
+    let mut eqr = eq_table(&zeta[..n.saturating_sub(1)]);
+    let mut chi = vec![F128::ZERO; n];
+    let mut k = F128::ONE;
+    let mut claim = F128::ZERO;
+    let mut waiting = F128::ZERO;
+    for j in 0..n {
+        let m = n - 1 - j;
+        let mut msg = [F128::ZERO; 2];
+        for t in tables.iter_mut().filter(|t| t.tau > m) {
+            let p = t.message(&eqr, m, zeta[m], &mut waiting);
+            msg[0] += t.weight * p[0];
+            msg[1] += t.weight * p[1];
+        }
+        shrink_eq_high_fast(&mut eqr);
+        let u = k * waiting;
+        let h = round_polynomial(msg, zeta[m], claim, u);
+        ps.add_round_poly(&h, false);
+        let rk = ps.sample();
+        claim = poly_eval(&h, rk);
+        chi[m] = rk;
+        k *= rk;
+        let eq_k = F128::ONE + zeta[m] + rk;
+        for t in &mut tables {
+            if t.tau > m {
+                t.weight *= eq_k;
+                if m > 0 {
+                    t.bind(rk, m, &eqr, zeta[m - 1].is_zero());
+                }
+            } else {
+                t.weight *= rk;
+            }
+        }
+    }
+
+    // Shared `packed_eq(&chi[..10])` + single flattened parallel dispatch across ALL tables & columns!
+    crate::stage!("Constraint evals", || {
+        const LOW_VARS: usize = 10;
+        const CHUNK_ROWS: usize = 64; // 64 * 1024 = 65,536 F64s (512 KiB) per task
+        let low_10 = (n >= LOW_VARS).then(|| packed_eq(&chi[..LOW_VARS]));
+        let eq_his: Vec<Vec<F128>> = tables
+            .iter()
+            .map(|t| {
+                if t.tau >= LOW_VARS {
+                    eq_table(&chi[LOW_VARS..t.tau])
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+
+        // Build flat task list: (table_idx, col_idx, row_start, row_end)
+        let mut jobs: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for (ti, t) in tables.iter().enumerate() {
+            if t.tau >= LOW_VARS {
+                let n_rows = 1usize << (t.tau - LOW_VARS);
+                for ci in 0..t.cols.len() {
+                    for r0 in (0..n_rows).step_by(CHUNK_ROWS) {
+                        jobs.push((ti, ci, r0, (r0 + CHUNK_ROWS).min(n_rows)));
+                    }
+                }
+            } else {
+                for ci in 0..t.cols.len() {
+                    jobs.push((ti, ci, usize::MAX, 0));
+                }
+            }
+        }
+
+        let partials: Vec<F128> = parallel::map_collect(jobs.len(), |ji| {
+            let (ti, ci, r0, r1) = jobs[ji];
+            let col = tables[ti].cols[ci];
+            if r0 == usize::MAX {
+                return mle_eval(col, &chi[..tables[ti].tau]);
+            }
+            let low = low_10.as_ref().unwrap();
+            let high = &eq_his[ti];
+            let mut acc = F128::ZERO;
+            for r in r0..r1 {
+                let d = dot_base(low, &col[r << LOW_VARS..(r + 1) << LOW_VARS]).reduce();
+                acc += high[r] * d;
+            }
+            acc
+        });
+
+        let mut results: Vec<Vec<F128>> = tables.iter().map(|t| vec![F128::ZERO; t.cols.len()]).collect();
+        for (&(ti, ci, _, _), &val) in jobs.iter().zip(&partials) {
+            results[ti][ci] += val;
+        }
+
+        tables
+            .iter()
+            .zip(results)
+            .map(|(t, evals)| {
+                ps.add_scalars(&evals);
+                Claims {
+                    chi: chi[..t.tau].to_vec(),
+                    evals,
+                }
+            })
+            .collect()
+    })
+}

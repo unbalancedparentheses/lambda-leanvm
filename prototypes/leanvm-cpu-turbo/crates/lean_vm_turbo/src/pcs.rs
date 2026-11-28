@@ -62,5 +62,7 @@ pub fn open(ps: &mut ProverState, c: Committed, q: Vec<F64>, points: &[StackClai
     let points = [points, &[c.ood]].concat();
     crate::workspace::with_workspace(|ws| {
         open_commitment_turbo_raw(ps, c.mu, q, c.prover_data, &cfg, &points, ring, &mut ws.pcs);
+        // Drop L1 codeword cache so it doesn't sit idle during `commit` + `bus` Peak RSS!
+        ws.pcs.l1_codeword_buf = None;
     });
 }

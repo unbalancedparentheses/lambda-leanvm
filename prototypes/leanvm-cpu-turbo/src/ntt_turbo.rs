@@ -23,7 +23,7 @@ use primitives::simd::{load, load_prefix, store, store_prefix, transpose8, xor};
 use primitives::stream::Stream;
 use primitives::{cast_slice, cast_slice_mut, log2_strict_usize};
 
-use crate::huge::{assume_init_vec, into_uninit_vec, take_or_alloc_huge, uninit_huge_vec};
+use crate::huge::{assume_init_vec, into_uninit_vec, take_or_alloc_huge};
 
 const L2_WORDS: usize = 1 << 17; // 1 MiB
 const L3_WORDS: usize = 1 << 18; // 2 MiB
@@ -553,7 +553,7 @@ pub fn encode_lane_major_reusing(
         let outer = plan.log_d - log_task;
         let task_len = plan.num_ntts << log_task;
         let tasks_per_half = half_words / task_len;
-        let mut buf = uninit_huge_vec::<F64>(half_words);
+        let mut buf = primitives::uninit_vec::<F64>(half_words);
         let base = SendPtr(buf.as_mut_ptr().cast::<F64>());
 
         for first_coset in (0..n_cosets).step_by(half_cosets).rev() {
@@ -774,6 +774,18 @@ pub fn encode_interleaved_thp(
     log_inv_rate: usize,
     on_rows: &(dyn Fn(usize, &[F64]) + Sync),
 ) -> TurboCodeword {
+    encode_interleaved_reusing(ntt, msg, num_ntts, log_inv_rate, on_rows, &mut None)
+}
+
+/// Same as [`encode_interleaved_thp`], reusing a pre-faulted THP buffer from `reuse` when large!
+pub fn encode_interleaved_reusing(
+    ntt: &AdditiveNttF64,
+    msg: &[F64],
+    num_ntts: usize,
+    log_inv_rate: usize,
+    on_rows: &(dyn Fn(usize, &[F64]) + Sync),
+    reuse: &mut Option<Vec<MaybeUninit<F64>>>,
+) -> TurboCodeword {
     let msg_rows = msg.len() / num_ntts;
     let log_d = log2_strict_usize(msg_rows) + log_inv_rate;
     let plan = Plan::new(log_d, num_ntts, log_inv_rate);
@@ -802,7 +814,14 @@ pub fn encode_interleaved_thp(
     }
 
     let total_words = (1usize << log_d) * num_ntts;
-    let mut buf = uninit_huge_vec::<F64>(total_words);
+    let mut buf = if let Some(mut v) = reuse.take()
+        && v.capacity() >= total_words
+    {
+        unsafe { v.set_len(total_words) };
+        v
+    } else {
+        primitives::uninit_vec::<F64>(total_words)
+    };
     let base = SendPtr(buf.as_mut_ptr().cast::<F64>());
     let mut cur_layer = plan.start;
     let mut from_msg = true;
@@ -1036,10 +1055,11 @@ pub fn codeword_rows(ntt: &AdditiveNttF64, cw: &TurboCodeword, msg: &[F64], posi
                 next += run.len();
             }
 
-            // Rebuild ONLY the queried deep sub-blocks directly from `msg`!
-            let mut built = uninit_huge_vec::<F64>(subs.len() * sub_len);
+            // Rebuild ONLY the queried deep sub-blocks directly from `msg` with non-temporal streaming stores!
+            let mut built = primitives::uninit_vec::<F64>(subs.len() * sub_len);
             let built_ptr = SendPtr(built.as_mut_ptr().cast::<F64>());
             parallel::for_each_chunk(step / BATCH, |lo, hi| {
+                let stream = Stream::new();
                 with_scratch(2 * group_len, |all| {
                     let (stage, scratch) = all.split_at_mut(group_len);
                     for t in lo..hi {
@@ -1063,9 +1083,10 @@ pub fn codeword_rows(ntt: &AdditiveNttF64, cw: &TurboCodeword, msg: &[F64], posi
                                     let sub_base = (range.start + idx) * sub_len + r * n + 8 * octet;
                                     for (k, piece) in row.chunks_exact(8).enumerate() {
                                         unsafe {
-                                            built_ptr
-                                                .add(sub_base + k * n)
-                                                .copy_from_nonoverlapping(piece.as_ptr(), 8);
+                                            stream.copy_lines(
+                                                built_ptr.add(sub_base + k * n).cast::<Line>(),
+                                                &cast_slice::<F64, Line>(piece)[0],
+                                            );
                                         }
                                     }
                                 }

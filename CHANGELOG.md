@@ -6,6 +6,14 @@ Chronological log of all verified research, engineering, hardware, and formal ve
 
 ## [Committed & Verified] — 2026-11-27
 
+### Track 1 CPU Turbo M4: Pure-Base `F64` Count Tree + 5-Point Toom-3 Bus GKR + Direct L1 `F128` Projection (`520 ms` / `2,645 sigs/s` `leanXMSS` Leaf, `4.88 s` `11,200`-Sig Tree, `827.7 ms` `1.25×` `N_LOG=20`, `0` Byte Diffs!)
+- Upgraded [`prototypes/leanvm-cpu-turbo/`](prototypes/leanvm-cpu-turbo/) (`crates/lean_vm_turbo/src/{gkr,leaf,constraints}.rs`, `src/{pcs_turbo,ntt_turbo}.rs`) + [`notes/track1-cpu-turbo-m4-bus-air-pcs.md`](notes/track1-cpu-turbo-m4-bus-air-pcs.md) (`0` compiler warnings, `repos/leanVM` untouched).
+- **100% BYTE-FOR-BYTE IDENTICAL (`0` byte diffs across ALL 8 workloads):**
+  - **Rate 1/2 `1,400`-sig `leanXMSS` leaf (`289,096 B`):** **`520.0 ms` `cpu::prove`** (`529.3 ms` = **`2,644.8 sigs/s`**), **`-510 MiB` lower Peak RSS (`3.59 GiB` vs EF `4.10 GiB`)**; **full `11,200`-sig `8→1` tree (`320,184 B`): `4.877 s` (`2,296.7 sigs/s`)** (`8→1` merge `555.6 ms`, `-35 ms` vs M3)!
+  - **Rate 1/4 `1,400`-sig `leanXMSS` leaf (`208,436 B`):** **`619.8 ms` `cpu::prove`** (`-55.2 ms` faster than EF idle `675.0 ms`); `8→1` merge **`488.2 ms` (`cpu::prove = 469.4 ms`)**.
+  - **Standalone `KECCAK_N_LOG=14/16/18/20`:** `21.2 ms` (`1.41×`), `55.6 ms` (`1.37×`), `217.3 ms` (`1.28×`), **`827.7 ms` (`1.267M perms/s`, `1.25×`)**.
+  - Powered by pure-`F64` count tree (`50%` less Bus RAM, `1.83×` fewer CLMULs), 5-point Toom-3 Bus GKR (`bus = 108.5 ms`), direct L1-hot `F128` projection (`-48 MiB` thread scratch, `pcs_open = 99.1 ms`), shared-EQ multi-table constraints, and persistent-only THP.
+
 ### Track 2 M12: Single-Commit Direct `leanXMSS` — Beats Live EF `leanVM` on `1,400` Sigs (`658 ms`, `1.06 GiB` RAM = `3.1×` Less RAM!) & Sub-1 MiB (`978 KiB`) 128b PQ-Wrapped `11,200` Sigs in `5.32 s` (`4.98 GiB` RAM!)
 - Upgraded [`prototypes/keccak-warp-v1/`](prototypes/keccak-warp-v1/) + [`notes/track2-milestone12-single-commit-direct-cpu.md`](notes/track2-milestone12-single-commit-direct-cpu.md) (**30/30 unit tests PASS**, `0` warnings, full 5-mode 100b/128b negative tamper suite, distributed `WARP-8` preserved 100% intact).
 - **Single-Batch `1,400` `leanXMSS` Sigs (`b=18, mu=24`, FULL 100b & 128b QROM, `BEEP m=2`):**

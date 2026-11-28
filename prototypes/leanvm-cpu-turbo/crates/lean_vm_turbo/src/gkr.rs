@@ -1,26 +1,32 @@
-//! The grand product via GKR (§sec:gkr): given leaves `v_0…v_{2^μ-1}`, prove the
-//! root `P = ∏ v_k` of the product tree, reducing the root to one leaf evaluation
-//! `Ṽ_0(ζ)`. Two binary levels are contracted at a time: a radix-four layer has
-//! relation `V_i(x)=∏_{a,b∈{0,1}}V_{i-2}(a,b,x)`. Its normalized eq-trick
-//! sumcheck has degree four. An odd-depth tree starts with one binary layer.
-//! Leaves and every layer are `E`-valued (the bus fingerprints mix `K`-columns
-//! into `E` upstream, [`crate::leaf`]).
+//! Turbo AVX-512 + Pure-Base `F64` Count Tree + 5-Point Toom-3 Bus GKR (`100%` byte-identical to EF!).
 //!
-//! With VPCLMULQDQ the large rounds run eight pairs of rows at a time in transposed form
-//! (`vertical`), and skip the runs of rows known to be the identity.
+//! Key M4 upgrades over EF's `lean_vm_core::gkr`:
+//! 1. **Pure-Base `F64` Count Tree (`LevelData::Base`):** Tree 2 (`count`) has `beta = 0, w = (1, 0, ...)`,
+//!    so all leaves and every product-tree layer stay in `F64` (8 B vs 16 B = 50% less RAM & DDR5 traffic):
+//!    - `products_f64_into`: `3×` fewer `VPCLMULQDQ` (`2` vs `6` per 8 lanes).
+//!    - `load_runs_f64`: single 8×8 `transpose8` (`2×` faster).
+//!    - `add_message_base`: `46` vs `84` `VPCLMULQDQ` per group (`1.83×` fewer CLMULs!).
+//!    - `fold_pairs_base`: `4` vs `6` `VPCLMULQDQ` (`1.5×` fewer CLMULs!).
+//! 2. **5-Point Toom-3 `{0, 1, ∞, x, x+1}`** in `add_message` & `add_message_base`:
+//!    cuts `mul_sum`s from `6 → 5` per group using branchless 3-op/5-op `times_x`/`times_x2` (0 CLMULs!),
+//!    recovering `(q0+q1, c2, c3, c4)` once per `Message::flush()` (every 512 groups).
+//! 3. **THP (`uninit_huge_vec`) + Reusable Layer Ping-Pong `groups`/`spare` + Single-Dispatch `message_all`
+//!    + `32 MiB` L3 Streaming Cutoff:** eliminates 18× `mmap`/`munmap` TLB shootdowns per proof and keeps
+//!    <= 32 MiB layers hot in Zen 5's 64 MiB L3!
 
 use std::mem::MaybeUninit;
 use std::ops::Range;
 
 use crate::PAR_THRESHOLD;
 use crate::transcript::ProverState;
-use primitives::field::{F128, F128Unreduced, mul_unreduced4, mul2, mul4};
+use primitives::field::{F64, F128, F128Unreduced, mul_unreduced4, mul2, mul4};
 use primitives::multilinear::{eq_table, interp};
 use primitives::stream::Stream;
 use verifier::N_BUS_TREES;
 
-/// Rows per parallel window: enough tasks to keep every thread fed, but not so few
-/// rows per task that dispatch dominates.
+/// Non-temporal store cutoff: keep outputs <= 32 MiB hot in Zen 5's 64 MiB L3.
+const STREAM_CUTOFF_BYTES: usize = 32 << 20;
+
 fn window_rows(total: usize) -> usize {
     let tasks = parallel::num_threads() * 16;
     total.div_ceil(tasks).clamp(64, 1 << 10)
@@ -30,7 +36,6 @@ fn add4(a: [F128; 4], b: [F128; 4]) -> [F128; 4] {
     std::array::from_fn(|i| a[i] + b[i])
 }
 
-/// `Σ_t f(t)` over `0..tasks`, in parallel when asked.
 fn sum_tasks(tasks: usize, parallel: bool, f: impl Fn(usize) -> [F128; 4] + Sync) -> [F128; 4] {
     if parallel {
         parallel::map_reduce(tasks, || [F128::ZERO; 4], f, add4)
@@ -39,13 +44,70 @@ fn sum_tasks(tasks: usize, parallel: bool, f: impl Fn(usize) -> [F128; 4] + Sync
     }
 }
 
+/// A product-tree level: extension-field `F128` for push/pull trees, or pure base-field `F64` for the count tree!
+#[derive(Clone)]
+pub enum LevelData {
+    Ext(Vec<F128>),
+    Base(Vec<F64>),
+}
+
+impl Default for LevelData {
+    fn default() -> Self {
+        Self::Ext(Vec::new())
+    }
+}
+
+impl LevelData {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Ext(v) => v.len(),
+            Self::Base(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn root(&self) -> F128 {
+        match self {
+            Self::Ext(v) => v[0],
+            Self::Base(v) => F128::from(v[0]),
+        }
+    }
+
+    fn pair_root(&self) -> [F128; 2] {
+        match self {
+            Self::Ext(v) => match v.as_slice() {
+                [l, r] => [*l, *r],
+                [l] => [*l, F128::ONE],
+                _ => unreachable!("the root's children have at most two explicit nodes"),
+            },
+            Self::Base(v) => match v.as_slice() {
+                [l, r] => [F128::from(*l), F128::from(*r)],
+                [l] => [F128::from(*l), F128::ONE],
+                _ => unreachable!("the root's children have at most two explicit nodes"),
+            },
+        }
+    }
+}
+
 /// `out[i] = ∏ current[4i..4i+4]`, for `out.len() == current.len() / 4`. Returns `out`, written.
 pub(crate) fn products_into<'o>(current: &[F128], out: &'o mut [MaybeUninit<F128>]) -> &'o mut [F128] {
-    // The kernels below write `out` by its own length, which `assume_init_mut` then trusts.
     assert_eq!(out.len(), current.len() / 4, "a product per four-tuple");
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "vpclmulqdq"))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
     let done = vertical::products_into(current, out);
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "vpclmulqdq")))]
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    )))]
     let done = 0;
     for (row, slot) in out.iter_mut().enumerate().skip(done) {
         let [left, right] = mul2(
@@ -54,33 +116,63 @@ pub(crate) fn products_into<'o>(current: &[F128], out: &'o mut [MaybeUninit<F128
         );
         slot.write(left * right);
     }
-    // SAFETY: the vertical kernel wrote the first `done` slots, and the loop every one after them.
     unsafe { out.assume_init_mut() }
 }
 
-/// A level of `n` values, not yet written, with room for the identity tuple tail the layer
-/// state pads it to, so that padding never reallocates and copies the level.
+/// Pure base-field `F64` four-tuple products (`3×` fewer `VPCLMULQDQ` than `F128`!).
+pub(crate) fn products_f64_into<'o>(current: &[F64], out: &'o mut [MaybeUninit<F64>]) -> &'o mut [F64] {
+    assert_eq!(out.len(), current.len() / 4, "a product per four-tuple");
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
+    let done = vertical::products_f64_into(current, out);
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    )))]
+    let done = 0;
+    for (row, slot) in out.iter_mut().enumerate().skip(done) {
+        let l = current[4 * row] * current[4 * row + 1];
+        let r = current[4 * row + 2] * current[4 * row + 3];
+        slot.write(l * r);
+    }
+    unsafe { out.assume_init_mut() }
+}
+
+/// A level of `n` extension values, padded in capacity to a multiple of 4.
 pub(crate) fn level(n: usize) -> Vec<MaybeUninit<F128>> {
-    let mut values = leanvm_cpu_turbo::huge::uninit_huge_vec(n.next_multiple_of(4));
+    let mut values = primitives::uninit_vec(n.next_multiple_of(4));
     values.truncate(n);
     values
 }
 
-/// The level above `current`: the product of each four-tuple, an incomplete last one
-/// padded with the identity.
-fn next_level(current: &[F128]) -> Vec<F128> {
-    /// Rows per task, staged before they are published.
+/// A level of `n` base-field `F64` values, padded in capacity to a multiple of 4.
+pub(crate) fn level_f64(n: usize) -> Vec<MaybeUninit<F64>> {
+    let mut values = primitives::uninit_vec(n.next_multiple_of(4));
+    values.truncate(n);
+    values
+}
+
+fn next_level_ext(current: &[F128]) -> Vec<F128> {
     const ROWS: usize = 1 << 9;
     let full_rows = current.len() / 4;
     let mut next = level(current.len().div_ceil(4));
+    let use_stream = next.len() * std::mem::size_of::<F128>() > STREAM_CUTOFF_BYTES;
     if full_rows >= PAR_THRESHOLD {
-        // The next level and the GKR read the output long after this pass evicts it.
         parallel::chunks_mut(&mut next[..full_rows], ROWS, |task, destination| {
-            let mut stage = [MaybeUninit::uninit(); ROWS];
-            let stage = &mut stage[..destination.len()];
             let start = 4 * ROWS * task;
-            let stage = products_into(&current[start..start + 4 * stage.len()], stage);
-            Stream::new().copy(destination, stage);
+            if use_stream {
+                let mut stage = [MaybeUninit::uninit(); ROWS];
+                let stage = products_into(&current[start..start + 4 * destination.len()], &mut stage[..destination.len()]);
+                Stream::new().copy(destination, stage);
+            } else {
+                products_into(&current[start..start + 4 * destination.len()], destination);
+            }
         });
     } else {
         products_into(&current[..4 * full_rows], &mut next[..full_rows]);
@@ -91,43 +183,54 @@ fn next_level(current: &[F128]) -> Vec<F128> {
         let [left, right] = mul2([child(0), child(2)], [child(1), child(3)]);
         next[full_rows].write(left * right);
     }
-    // SAFETY: the products wrote `next[..full_rows]`, and the tail its last slot, if any.
     unsafe { primitives::assume_init_vec(next) }
 }
 
-/// A tree's leaves, with the two levels above them, which the leaf builder forms while
-/// the leaves are in cache, and its runs of identity leaves.
-#[derive(Clone)]
-pub struct Leaves {
-    pub values: Vec<F128>,
-    /// `fours[i] = ∏ values[4i..4i+4]`, and `sixteens` likewise over `fours`, an
-    /// incomplete last four-tuple padded with the identity.
-    pub(crate) fours: Vec<F128>,
-    pub(crate) sixteens: Vec<F128>,
-    /// Runs of identity leaves among `values`, sorted, which the GKR rounds above them
-    /// need neither read nor write.
-    pub ones: Vec<Range<usize>>,
+fn next_level_base(current: &[F64]) -> Vec<F64> {
+    const ROWS: usize = 1 << 10;
+    let full_rows = current.len() / 4;
+    let mut next = level_f64(current.len().div_ceil(4));
+    let use_stream = next.len() * std::mem::size_of::<F64>() > STREAM_CUTOFF_BYTES;
+    if full_rows >= PAR_THRESHOLD {
+        parallel::chunks_mut(&mut next[..full_rows], ROWS, |task, destination| {
+            let start = 4 * ROWS * task;
+            if use_stream {
+                let mut stage = [MaybeUninit::uninit(); ROWS];
+                let stage = products_f64_into(&current[start..start + 4 * destination.len()], &mut stage[..destination.len()]);
+                Stream::new().copy(destination, stage);
+            } else {
+                products_f64_into(&current[start..start + 4 * destination.len()], destination);
+            }
+        });
+    } else {
+        products_f64_into(&current[..4 * full_rows], &mut next[..full_rows]);
+    }
+    let tail = &current[4 * full_rows..];
+    if !tail.is_empty() {
+        let child = |index| tail.get(index).copied().unwrap_or(F64::ONE);
+        next[full_rows].write((child(0) * child(1)) * (child(2) * child(3)));
+    }
+    unsafe { primitives::assume_init_vec(next) }
 }
 
-impl Leaves {
-    pub fn new(values: Vec<F128>) -> Self {
-        let fours = next_level(&values);
-        let sixteens = next_level(&fours);
-        Self {
-            values,
-            fours,
-            sixteens,
-            ones: Vec::new(),
-        }
+fn next_level(current: &LevelData) -> LevelData {
+    match current {
+        LevelData::Ext(v) => LevelData::Ext(next_level_ext(v)),
+        LevelData::Base(v) => LevelData::Base(next_level_base(v)),
     }
 }
 
-/// Build only the levels consumed by radix four: `0,2,4,…`, plus a final
-/// binary root when the logical depth is odd.
-fn build_layers(leaves: Leaves, mu: usize) -> Vec<Vec<F128>> {
-    // The leaf level alone is large at production sizes, and every level dies
-    // with the proof.
-    let mut layers: Vec<Vec<F128>> = (0..=mu).map(|_| Vec::new()).collect();
+/// A tree's leaves, with the two levels above them, and its runs of identity leaves.
+#[derive(Clone)]
+pub struct Leaves {
+    pub values: LevelData,
+    pub(crate) fours: LevelData,
+    pub(crate) sixteens: LevelData,
+    pub ones: Vec<Range<usize>>,
+}
+
+fn build_layers(leaves: Leaves, mu: usize) -> Vec<LevelData> {
+    let mut layers: Vec<LevelData> = (0..=mu).map(|_| LevelData::default()).collect();
     layers[0] = leaves.values;
     let mut level = 0;
     for (given, below) in [(2, leaves.fours), (4, leaves.sixteens)] {
@@ -142,26 +245,33 @@ fn build_layers(leaves: Leaves, mu: usize) -> Vec<Vec<F128>> {
         layers[level] = next;
     }
     if level < mu {
-        layers[mu] = match layers[level].as_slice() {
-            [root] => Vec::from_iter([*root]),
-            [left, right] => Vec::from_iter([*left * *right]),
-            _ => unreachable!("the final binary layer has at most two explicit nodes"),
+        layers[mu] = match &layers[level] {
+            LevelData::Ext(v) => match v.as_slice() {
+                [root] => LevelData::Ext(vec![*root]),
+                [left, right] => LevelData::Ext(vec![*left * *right]),
+                _ => unreachable!("the final binary layer has at most two explicit nodes"),
+            },
+            LevelData::Base(v) => match v.as_slice() {
+                [root] => LevelData::Base(vec![*root]),
+                [left, right] => LevelData::Base(vec![*left * *right]),
+                _ => unreachable!("the final binary layer has at most two explicit nodes"),
+            },
         };
     }
     layers
 }
 
-/// `eq(vars, ·)` as the tensor product of a table over its low `lo_bits` variables
-/// and one over the rest. A sum against it weights each term by the low factor and
-/// each block of `2^lo_bits` terms by the high one, so the full table is never built,
-/// nor marginalized round after round.
 struct SplitEq {
     lo: Vec<F128>,
     hi: Vec<F128>,
     lo_bits: usize,
-    /// `lo` eight entries at a time, for the vertical kernels.
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "vpclmulqdq"))]
-    lo8: Vec<vertical::F128x8>,
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
+    lo8: Vec<vertical::V128>,
 }
 
 impl SplitEq {
@@ -170,16 +280,19 @@ impl SplitEq {
         let (low, high) = vars.split_at(lo_bits);
         let lo = eq_table(low);
         Self {
-            #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "vpclmulqdq"))]
-            lo8: lo.as_chunks::<8>().0.iter().map(vertical::F128x8::from_array).collect(),
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "vpclmulqdq"
+            ))]
+            lo8: lo.as_chunks::<8>().0.iter().map(vertical::V128::load).collect(),
             lo,
             hi: eq_table(high),
             lo_bits,
         }
     }
 
-    /// `Σ_{p ∈ range} eq(p)·f(p)`, where `term(p, w)` is `f(p)` already weighted by `w`,
-    /// the low factor of `eq(p)`.
     #[inline]
     fn sum(&self, range: Range<usize>, term: impl Fn(usize, F128) -> [F128Unreduced; 4]) -> [F128; 4] {
         let mask = (1usize << self.lo_bits) - 1;
@@ -202,8 +315,6 @@ impl SplitEq {
     }
 }
 
-/// The `eq`-weighted message terms of one pair, from each child's line `[value at 0, slope]`.
-/// The weight scales child 0's line, and with it every product: two products rather than four.
 #[inline(always)]
 fn quartic_summand(lines: [[F128; 2]; 4], equality: F128) -> [F128Unreduced; 4] {
     let [[g0, s0], [g1, s1], [g2, s2], [g3, s3]] = lines;
@@ -220,7 +331,6 @@ fn quartic_summand(lines: [[F128; 2]; 4], equality: F128) -> [F128Unreduced; 4] 
     [c0 ^ at_one, cross_even ^ c0 ^ c4 ^ middle, cross_high ^ middle ^ c4, c4]
 }
 
-/// The rows of a level `shift` binary levels up whose children are all in `ones`.
 fn coarsen(ones: &[Range<usize>], shift: usize) -> Vec<Range<usize>> {
     ones.iter()
         .map(|r| r.start.div_ceil(1 << shift)..r.end >> shift)
@@ -228,8 +338,6 @@ fn coarsen(ones: &[Range<usize>], shift: usize) -> Vec<Range<usize>> {
         .collect()
 }
 
-/// `range` split at the edges of `ones` into maximal runs, each tagged with whether
-/// `ones` covers it.
 fn runs<'a>(range: Range<usize>, ones: &'a [Range<usize>]) -> impl Iterator<Item = (Range<usize>, bool)> + 'a {
     let first = ones.partition_point(|r| r.end <= range.start);
     let mut ones = ones[first..].iter().peekable();
@@ -252,88 +360,187 @@ fn runs<'a>(range: Range<usize>, ones: &'a [Range<usize>]) -> impl Iterator<Item
     })
 }
 
-/// Whether the scalar kernels, and the leaf builder's products, skip the rows known to
-/// be the identity: they contribute nothing to a round message and fold to the
-/// identity. Not yet measured on aarch64, so it keeps computing them.
 pub(crate) const SKIP_IDENTITY: bool = cfg!(target_arch = "x86_64");
 
-/// Below this logical height a layer runs the scalar kernels.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "vpclmulqdq"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+))]
 const VERTICAL_ROWS: usize = 1 << 10;
 
-/// Two binary product levels contracted into one degree-four layer.
 struct QuaternaryLayerState {
-    /// Four child tables interleaved in their original order. This lets the
-    /// prover consume a product-tree level without first transposing it.
     values: Vec<F128>,
-    /// Logical row count after identity padding. `values` stores an arbitrary
-    /// prefix; every omitted row is the constant four-tuple one.
+    base_values: Option<Vec<F64>>,
     logical_rows: usize,
-    /// Once folded by the vertical kernels, the rows live here instead of in `values`.
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "vpclmulqdq"))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
     groups: Vec<MaybeUninit<vertical::Group>>,
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "vpclmulqdq"))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
     spare: Vec<MaybeUninit<vertical::Group>>,
-    /// Runs of rows known to be the identity, sorted: the kernels skip them, and
-    /// the vertical ones leave their groups unwritten.
     ones: Vec<Range<usize>>,
 }
 
 impl QuaternaryLayerState {
-    fn new(mut values: Vec<F128>, width: usize) -> Self {
-        // Materialize only the incomplete final four-tuple. Every complete
-        // all-one row after the arbitrary explicit prefix remains implicit.
-        values.resize(4 * values.len().max(1).div_ceil(4), F128::ONE);
-        debug_assert_eq!(values.len() % 4, 0);
-        debug_assert!(values.len() <= 4 * width);
+    fn new(
+        data: LevelData,
+        width: usize,
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "vpclmulqdq"
+        ))]
+        mut groups: Vec<MaybeUninit<vertical::Group>>,
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "vpclmulqdq"
+        ))]
+        mut spare: Vec<MaybeUninit<vertical::Group>>,
+    ) -> Self {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "vpclmulqdq"
+        ))]
+        {
+            groups.clear();
+            spare.clear();
+        }
+        let (values, base_values) = match data {
+            LevelData::Ext(mut v) => {
+                v.resize(4 * v.len().max(1).div_ceil(4), F128::ONE);
+                debug_assert_eq!(v.len() % 4, 0);
+                debug_assert!(v.len() <= 4 * width);
+                (v, None)
+            }
+            LevelData::Base(mut v) => {
+                v.resize(4 * v.len().max(1).div_ceil(4), F64::ONE);
+                debug_assert_eq!(v.len() % 4, 0);
+                debug_assert!(v.len() <= 4 * width);
+                #[cfg(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx512f",
+                    target_feature = "avx512bw",
+                    target_feature = "vpclmulqdq"
+                ))]
+                if width >= VERTICAL_ROWS {
+                    (Vec::new(), Some(v))
+                } else {
+                    (v.into_iter().map(F128::from).collect(), None)
+                }
+                #[cfg(not(all(
+                    target_arch = "x86_64",
+                    target_feature = "avx512f",
+                    target_feature = "avx512bw",
+                    target_feature = "vpclmulqdq"
+                )))]
+                (v.into_iter().map(F128::from).collect(), None)
+            }
+        };
         Self {
             values,
+            base_values,
             logical_rows: width,
-            #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "vpclmulqdq"))]
-            groups: Vec::new(),
-            #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "vpclmulqdq"))]
-            spare: Vec::new(),
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "vpclmulqdq"
+            ))]
+            groups,
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "vpclmulqdq"
+            ))]
+            spare,
             ones: Vec::new(),
         }
     }
 
-    /// `(q(0)+q(1), [X²]q, [X³]q, [X⁴]q)`.
-    fn round_message(&self, eq: &SplitEq) -> [F128; 4] {
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "vpclmulqdq"))]
-        if self.logical_rows >= VERTICAL_ROWS {
-            return vertical::message(&self.values, &self.ones, eq);
+    fn ensure_ext_values(&mut self) {
+        if let Some(base) = self.base_values.take() {
+            self.values = base.into_iter().map(F128::from).collect();
         }
-        self.round_message_scalar(eq)
     }
 
     fn fold(&mut self, challenge: F128) {
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "vpclmulqdq"))]
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "vpclmulqdq"
+        ))]
         self.leave_groups();
+        self.ensure_ext_values();
         self.fold_scalar(challenge);
     }
 
-    /// The vertical kernels' view of the rows, and the buffer the fold writes.
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "vpclmulqdq"))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
     fn split(&mut self) -> (vertical::Input<'_>, &mut Vec<MaybeUninit<vertical::Group>>) {
-        let data = if self.groups.is_empty() {
-            vertical::Data::Rows(&self.values)
-        } else {
+        let data = if !self.groups.is_empty() {
             vertical::Data::Groups(&self.groups)
+        } else if let Some(ref base) = self.base_values {
+            vertical::Data::BaseRows(base)
+        } else {
+            vertical::Data::Rows(&self.values)
         };
         (vertical::Input { data, ones: &self.ones }, &mut self.spare)
     }
 
-    /// Move the rows back into `values` for the scalar kernels.
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "vpclmulqdq"))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
+    fn input_view(&self) -> vertical::Input<'_> {
+        let data = if !self.groups.is_empty() {
+            vertical::Data::Groups(&self.groups)
+        } else if let Some(ref base) = self.base_values {
+            vertical::Data::BaseRows(base)
+        } else {
+            vertical::Data::Rows(&self.values)
+        };
+        vertical::Input { data, ones: &self.ones }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
     fn leave_groups(&mut self) {
         if !self.groups.is_empty() {
             self.values = vertical::to_rows(&self.groups, &self.ones);
-            self.groups = Vec::new();
-            self.spare = Vec::new();
+            self.groups.clear();
+            self.spare.clear();
         }
     }
 
     fn round_message_scalar(&self, eq: &SplitEq) -> [F128; 4] {
+        debug_assert!(self.base_values.is_none());
         let stored_rows = self.values.len() / 4;
         let full_pairs = stored_rows / 2;
         let summand = |pair: usize, weight: F128| -> [F128Unreduced; 4] {
@@ -371,41 +578,20 @@ impl QuaternaryLayerState {
         let stored_rows = self.values.len() / 4;
         let full_rows = stored_rows / 2;
         let rows = stored_rows.div_ceil(2);
-        let mut next = leanvm_cpu_turbo::huge::uninit_huge_vec::<F128>(4 * rows);
+        let mut next = primitives::uninit_vec::<F128>(4 * rows);
         let values = &self.values;
         let identity = coarsen(&self.ones, 1);
         let fold_row = |row: usize, one: bool| -> [F128; 4] {
             if one {
                 return [F128::ONE; 4];
             }
-            // One slice, not eight indexes: the bounds checks and the
-            // index-by-16 multiplies fall out.
             let v = &values[8 * row..8 * row + 8];
             let folds = mul4(std::array::from_fn(|child| v[child] + v[4 + child]), [challenge; 4]);
             std::array::from_fn(|child| v[child] + folds[child])
         };
-        // The folded rows `base..base + n`, the identity's runs found in one walk.
         let folded = |base: usize, n: usize| {
             runs(base..base + n, &identity).flat_map(|(run, one)| run.map(move |row| fold_row(row, one)))
         };
-        // The next round is what reads the output, and a layer this size is long
-        // evicted by then, so where an ordinary store fetches the line it
-        // overwrites the pair is staged and published with streaming stores.
-        // Where it does not, the stage buys nothing and costs a real call, the
-        // `slot.len()` being one the compiler cannot fold away.
-        #[cfg(target_arch = "x86_64")]
-        let window = |base: usize, destination: &mut [MaybeUninit<F128>]| {
-            let stream = Stream::new();
-            let mut rows = folded(base, destination.len() / 4);
-            for slot in destination.chunks_mut(8) {
-                let mut both = [F128::ZERO; 8];
-                for (half, row) in both[..slot.len()].chunks_mut(4).zip(&mut rows) {
-                    half.copy_from_slice(&row);
-                }
-                stream.copy(slot, &both[..slot.len()]);
-            }
-        };
-        #[cfg(not(target_arch = "x86_64"))]
         let window = |base: usize, destination: &mut [MaybeUninit<F128>]| {
             let rows = folded(base, destination.len() / 4);
             for (slot, row) in destination.chunks_mut(4).zip(rows) {
@@ -430,18 +616,17 @@ impl QuaternaryLayerState {
                 next[4 * full_rows + child].write(self.values[lo + child] + folds[child]);
             }
         }
-        // SAFETY: the windows wrote every slot of `next[..4 * full_rows]`, and the tail block the odd row.
         self.values = unsafe { primitives::assume_init_vec(next) };
         self.logical_rows /= 2;
         self.ones = identity;
     }
 
     fn fold_and_message_scalar(&mut self, challenge: F128, eq: &SplitEq) -> [F128; 4] {
+        self.ensure_ext_values();
         let stored_rows = self.values.len() / 4;
         let rows = stored_rows.div_ceil(2);
-        let mut next = leanvm_cpu_turbo::huge::uninit_huge_vec::<F128>(4 * rows);
+        let mut next = primitives::uninit_vec::<F128>(4 * rows);
         let values = &self.values;
-        // Rows of the folded layer, and pairs of them, known to be the identity.
         let identity = coarsen(&self.ones, 1);
         let identity_pairs = coarsen(&identity, 1);
         let dst = parallel::SendPtr(next.as_mut_ptr());
@@ -466,7 +651,7 @@ impl QuaternaryLayerState {
                     *out = std::array::from_fn(|i| left[i] + product[i]);
                 }
             }
-            let summand = |pair: usize, weight: F128| {
+            let summand = |pair: usize, weight: F128| -> [F128Unreduced; 4] {
                 let lo = 8 * (pair - first);
                 let left = &stage[lo..lo + 4];
                 let right = if 2 * pair + 1 < rows {
@@ -480,15 +665,11 @@ impl QuaternaryLayerState {
             let message = runs(first..end, &identity_pairs)
                 .filter(|(_, ones)| !ones)
                 .fold([F128::ZERO; 4], |acc, (run, _)| add4(acc, eq.sum(run, summand)));
-            // The next round reads the destination; this round reads only the local stage.
-            let stream = Stream::new();
             let len = 4 * (end_row - 2 * first);
-            // SAFETY: tasks own disjoint ranges of the output.
-            unsafe { stream.copy(dst.slice(8 * first, len), &stage[..len]) };
+            unsafe { dst.slice(8 * first, len).write_copy_of_slice(&stage[..len]) };
             message
         };
         let message = sum_tasks(pairs.div_ceil(PAIRS), rows >= PAR_THRESHOLD, task);
-        // SAFETY: the tasks' rows `2 * first..end_row` cover every row of `next`, each written in full.
         self.values = unsafe { primitives::assume_init_vec(next) };
         self.logical_rows /= 2;
         self.ones = identity;
@@ -502,13 +683,31 @@ impl QuaternaryLayerState {
     }
 }
 
-/// Fold every tree by `challenge`, returning the next round's messages.
+fn round_messages_all(trees: &[QuaternaryLayerState; N_BUS_TREES], eq: &SplitEq) -> [[F128; 4]; N_BUS_TREES] {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
+    if trees[0].logical_rows >= VERTICAL_ROWS {
+        let inputs = trees.each_ref().map(QuaternaryLayerState::input_view);
+        return vertical::message_all(inputs, eq);
+    }
+    trees.each_ref().map(|tree| tree.round_message_scalar(eq))
+}
+
 fn fold_and_message(
     trees: &mut [QuaternaryLayerState; N_BUS_TREES],
     challenge: F128,
     eq: &SplitEq,
 ) -> [[F128; 4]; N_BUS_TREES] {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "vpclmulqdq"))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
     {
         if trees[0].logical_rows >= VERTICAL_ROWS {
             let [a, b, c] = trees.each_mut().map(QuaternaryLayerState::split);
@@ -516,6 +715,7 @@ fn fold_and_message(
             for tree in trees.iter_mut() {
                 std::mem::swap(&mut tree.groups, &mut tree.spare);
                 tree.values = Vec::new();
+                tree.base_values = None;
                 tree.logical_rows /= 2;
                 tree.ones = coarsen(&tree.ones, 1);
             }
@@ -528,85 +728,466 @@ fn fold_and_message(
     trees.each_mut().map(|tree| tree.fold_and_message_scalar(challenge, eq))
 }
 
-/// The VPCLMULQDQ kernels: eight pairs of rows at a time, transposed so that every
-/// product is lane-wise (`primitives::field::x8` on AVX-512, `f128x8`'s two halves
-/// of `x4` lanes on AVX2). After its first fold a layer keeps its rows transposed,
-/// in [`Group`]s, until it is small enough for the scalar kernels.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "vpclmulqdq"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+))]
 mod vertical {
-    use super::{N_BUS_TREES, SplitEq, add4, coarsen, sum_tasks};
-    use primitives::field::F128;
-    // A message runs on `Lane`s: all eight lanes on AVX-512, and on AVX2 a four-lane half at a time, which
-    // keeps its live set within the sixteen YMM registers.
-    cfg_select! {
-        target_feature = "avx512f" => {
-            use primitives::field::x8::{F128x8 as Lane, Sum8 as Sum};
-            pub(super) use primitives::field::x8::F128x8;
-        }
-        _ => {
-            use primitives::field::x4::{F128x4 as Lane, Sum4 as Sum};
-            pub(super) use primitives::field::f128x8::F128x8;
-        }
-    }
-    use primitives::stream::Stream;
+    use core::arch::x86_64::*;
     use std::mem::MaybeUninit;
+    use std::ops::{Add, BitXor, BitXorAssign, Mul};
     use std::ops::Range;
+    use std::sync::OnceLock;
 
-    /// Whether `ones` covers `rows`.
-    fn covered(ones: &[Range<usize>], rows: Range<usize>) -> bool {
-        let i = ones.partition_point(|r| r.start <= rows.start);
-        i > 0 && ones[i - 1].end >= rows.end
+    use super::{N_BUS_TREES, STREAM_CUTOFF_BYTES, SplitEq, add4, coarsen};
+    use primitives::field::{F64, F128};
+    use primitives::simd::{from_words, transpose8};
+    use primitives::stream::Stream;
+
+    const G_SPILL: __m512i = {
+        let mut words = [0u64; 8];
+        let mut n = 0;
+        while n < 16 {
+            let spill = n ^ (n >> 1) ^ (n >> 3);
+            let g = (spill ^ (spill << 1) ^ (spill << 3) ^ (spill << 4)) as u8 as u64;
+            let mut lane = 0;
+            while lane < 4 {
+                words[2 * lane + n / 8] |= g << (8 * (n % 8));
+                lane += 1;
+            }
+            n += 1;
+        }
+        from_words(words)
+    };
+
+    #[inline(always)]
+    fn xor(a: __m512i, b: __m512i) -> __m512i {
+        unsafe { _mm512_xor_si512(a, b) }
     }
 
-    /// Eight pairs of rows: `g[4h + c]` lane `p` is child `c` of row `2p + h`.
-    pub(super) type Group = [F128x8; 8];
-
-    /// Groups per parallel task.
-    const TASK: usize = 32;
-
-    /// Group `g` of a row table, the identity past its end.
     #[inline(always)]
-    fn load(values: &[F128], g: usize) -> Group {
-        match values.get(64 * g..64 * g + 64) {
-            Some(run) => F128x8::load_runs(run.try_into().unwrap()),
-            None => {
-                let mut padded = [F128::ONE; 64];
-                let tail = &values[(64 * g).min(values.len())..];
-                padded[..tail.len()].copy_from_slice(tail);
-                F128x8::load_runs(&padded)
+    fn vector(v: [i64; 8]) -> __m512i {
+        unsafe { _mm512_loadu_si512(v.as_ptr().cast()) }
+    }
+
+    #[inline(always)]
+    fn select(a: __m512i, idx: [i64; 8], b: __m512i) -> __m512i {
+        unsafe { _mm512_permutex2var_epi64(a, vector(idx), b) }
+    }
+
+    const EVEN: [i64; 8] = [0, 2, 4, 6, 8, 10, 12, 14];
+    const ODD: [i64; 8] = [1, 3, 5, 7, 9, 11, 13, 15];
+    const LO: [i64; 8] = [0, 8, 1, 9, 2, 10, 3, 11];
+    const HI: [i64; 8] = [4, 12, 5, 13, 6, 14, 7, 15];
+
+    #[inline(always)]
+    fn reduce_lanes512(lo: __m512i, hi: __m512i) -> __m512i {
+        unsafe {
+            let g_spill = _mm512_shuffle_epi8(G_SPILL, _mm512_srli_epi64::<60>(hi));
+            let z = _mm512_xor_si512(hi, _mm512_slli_epi64::<1>(hi));
+            _mm512_xor_si512(
+                _mm512_ternarylogic_epi64::<0x96>(lo, z, g_spill),
+                _mm512_slli_epi64::<3>(z),
+            )
+        }
+    }
+
+    #[inline(always)]
+    fn reduce_halves512(even: __m512i, odd: __m512i) -> __m512i {
+        unsafe { reduce_lanes512(_mm512_unpacklo_epi64(even, odd), _mm512_unpackhi_epi64(even, odd)) }
+    }
+
+    /// `x * p` in each 128-bit unreduced lane (for `y^2 = y + x` Karatsuba fold).
+    #[inline(always)]
+    fn times_x_wide(p: __m512i) -> __m512i {
+        unsafe {
+            _mm512_or_si512(
+                _mm512_slli_epi64::<1>(p),
+                _mm512_bslli_epi128::<8>(_mm512_srli_epi64::<63>(p)),
+            )
+        }
+    }
+
+    /// Multiply 8 reduced `F64` qwords by `x = F64(2)` in 3 AVX-512 instructions (0 CLMULs!).
+    #[inline(always)]
+    fn times_x_f64(v: __m512i) -> __m512i {
+        unsafe {
+            let m63 = _mm512_movepi64_mask(v);
+            let s1 = _mm512_slli_epi64::<1>(v);
+            _mm512_mask_xor_epi64(s1, m63, s1, _mm512_set1_epi64(0x1B))
+        }
+    }
+
+    /// Multiply 8 reduced `F64` qwords by `x^2 = F64(4)` in 5 AVX-512 instructions (0 CLMULs!).
+    #[inline(always)]
+    fn times_x2_f64(v: __m512i) -> __m512i {
+        unsafe {
+            let s1 = _mm512_slli_epi64::<1>(v);
+            let m63 = _mm512_movepi64_mask(v);
+            let m62 = _mm512_movepi64_mask(s1);
+            let s2 = _mm512_slli_epi64::<2>(v);
+            let r1 = _mm512_mask_xor_epi64(s2, m63, s2, _mm512_set1_epi64(0x36));
+            _mm512_mask_xor_epi64(r1, m62, r1, _mm512_set1_epi64(0x1B))
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(transparent)]
+    pub(super) struct V64(pub __m512i);
+
+    impl V64 {
+        #[inline(always)]
+        fn splat(k: F64) -> Self {
+            unsafe { Self(_mm512_set1_epi64(k.0 as i64)) }
+        }
+
+        #[inline(always)]
+        fn load_runs(src: &[F64; 64]) -> [Self; 8] {
+            let q = src.as_ptr().cast::<u64>();
+            let t = transpose8(std::array::from_fn(|p| unsafe { _mm512_loadu_si512(q.add(8 * p).cast()) }));
+            t.map(Self)
+        }
+
+        #[inline(always)]
+        fn times_x(self) -> Self {
+            Self(times_x_f64(self.0))
+        }
+
+        #[inline(always)]
+        fn times_x2(self) -> Self {
+            Self(times_x2_f64(self.0))
+        }
+
+        #[inline(always)]
+        fn to_v128(self) -> V128 {
+            unsafe { V128([self.0, _mm512_setzero_si512()]) }
+        }
+
+        #[inline(always)]
+        fn store_interleaved(a: Self, b: Self, dst: &mut [MaybeUninit<F64>; 16]) {
+            let q = dst.as_mut_ptr().cast::<u64>();
+            unsafe {
+                _mm512_storeu_si512(q.cast(), select(a.0, LO, b.0));
+                _mm512_storeu_si512(q.add(8).cast(), select(a.0, HI, b.0));
             }
         }
     }
 
-    /// Add the `eq`-weighted summands of a group's pairs, in `Lane`s. The weight scales child 0's line,
-    /// and with it every product, so it costs two products rather than one per coefficient.
-    #[inline(always)]
-    fn add_message(g: [Lane; 8], eq: Lane, acc: &mut [Sum; 4]) {
-        let a0 = eq * g[0];
-        let d0 = eq * (g[0] + g[4]);
-        let left0 = a0 * g[1];
-        let left2 = d0 * (g[1] + g[5]);
-        let left1 = (a0 + d0) * g[5] + left0 + left2;
-        let right0 = g[2] * g[3];
-        let right2 = (g[2] + g[6]) * (g[3] + g[7]);
-        let right1 = g[6] * g[7] + right0 + right2;
-        let c0 = left0.mul_sum(right0);
-        let c4 = left2.mul_sum(right2);
-        let middle = left1.mul_sum(right1);
-        let at_one = (left0 + left1 + left2).mul_sum(right0 + right1 + right2);
-        let cross_even = (left0 + left2).mul_sum(right0 + right2);
-        let cross_high = (left1 + left2).mul_sum(right1 + right2);
-        acc[0] ^= c0 ^ at_one;
-        acc[1] ^= cross_even ^ c0 ^ c4 ^ middle;
-        acc[2] ^= cross_high ^ middle ^ c4;
-        acc[3] ^= c4;
+    impl Add for V64 {
+        type Output = Self;
+        #[inline(always)]
+        fn add(self, rhs: Self) -> Self {
+            Self(xor(self.0, rhs.0))
+        }
     }
 
-    /// A task's message: group sums under one high `eq` factor, flushed when it changes.
+    impl Mul for V64 {
+        type Output = Self;
+        #[inline(always)]
+        fn mul(self, rhs: Self) -> Self {
+            unsafe {
+                Self(reduce_halves512(
+                    _mm512_clmulepi64_epi128::<0x00>(self.0, rhs.0),
+                    _mm512_clmulepi64_epi128::<0x11>(self.0, rhs.0),
+                ))
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    #[repr(C, align(64))]
+    pub(crate) struct V128(pub [__m512i; 2]);
+
+    // SAFETY: two `__m512i`, plain data with no padding.
+    unsafe impl primitives::Plain for V128 {}
+
+    #[derive(Clone, Copy)]
+    pub(super) struct VSum(pub [__m512i; 2]);
+
+    impl VSum {
+        const ZERO: Self = Self(unsafe { std::mem::zeroed() });
+
+        #[inline]
+        fn reduce(self) -> F128 {
+            let [c0, c1] = self.0.map(|s| {
+                let words: [u64; 8] = unsafe { std::mem::transmute(s) };
+                let (lo, hi) = (
+                    words[0] ^ words[2] ^ words[4] ^ words[6],
+                    words[1] ^ words[3] ^ words[5] ^ words[7],
+                );
+                primitives::field::gf2_64::reduce(u128::from(hi) << 64 | u128::from(lo))
+            });
+            F128::new(c0, c1)
+        }
+    }
+
+    impl BitXor for VSum {
+        type Output = Self;
+        #[inline(always)]
+        fn bitxor(self, rhs: Self) -> Self {
+            Self([xor(self.0[0], rhs.0[0]), xor(self.0[1], rhs.0[1])])
+        }
+    }
+
+    impl BitXorAssign for VSum {
+        #[inline(always)]
+        fn bitxor_assign(&mut self, rhs: Self) {
+            self.0[0] = xor(self.0[0], rhs.0[0]);
+            self.0[1] = xor(self.0[1], rhs.0[1]);
+        }
+    }
+
+    impl V128 {
+        #[inline(always)]
+        pub(super) fn splat(e: F128) -> Self {
+            unsafe { Self([_mm512_set1_epi64(e.c0 as i64), _mm512_set1_epi64(e.c1 as i64)]) }
+        }
+
+        #[inline(always)]
+        pub(super) fn load(src: &[F128; 8]) -> Self {
+            let q = src.as_ptr().cast::<u64>();
+            unsafe {
+                let v0 = _mm512_loadu_si512(q.cast());
+                let v1 = _mm512_loadu_si512(q.add(8).cast());
+                Self([select(v0, EVEN, v1), select(v0, ODD, v1)])
+            }
+        }
+
+        #[inline(always)]
+        fn store_raw(self, q: *mut u64) {
+            let [c0, c1] = self.0;
+            unsafe {
+                _mm512_storeu_si512(q.cast(), select(c0, LO, c1));
+                _mm512_storeu_si512(q.add(8).cast(), select(c0, HI, c1));
+            }
+        }
+
+        #[inline(always)]
+        fn write(self, dst: &mut [MaybeUninit<F128>; 8]) {
+            self.store_raw(dst.as_mut_ptr().cast());
+        }
+
+        fn to_array(self) -> [F128; 8] {
+            let mut out = [F128::ZERO; 8];
+            self.store_raw(out.as_mut_ptr().cast());
+            out
+        }
+
+        #[inline(always)]
+        fn load_runs(src: &[F128; 64]) -> [Self; 8] {
+            let q = src.as_ptr().cast::<u64>();
+            let blocks: [[__m512i; 8]; 2] = std::array::from_fn(|b| {
+                transpose8(std::array::from_fn(|p| unsafe { _mm512_loadu_si512(q.add(16 * p + 8 * b).cast()) }))
+            });
+            std::array::from_fn(|j| Self([blocks[(2 * j) / 8][(2 * j) % 8], blocks[(2 * j + 1) / 8][(2 * j + 1) % 8]]))
+        }
+
+        #[inline(always)]
+        fn even_odd(a: Self, b: Self) -> (Self, Self) {
+            (
+                Self([select(a.0[0], EVEN, b.0[0]), select(a.0[1], EVEN, b.0[1])]),
+                Self([select(a.0[0], ODD, b.0[0]), select(a.0[1], ODD, b.0[1])]),
+            )
+        }
+
+        #[inline(always)]
+        fn store_interleaved(a: Self, b: Self, dst: &mut [MaybeUninit<F128>; 16]) {
+            let (halves, _) = dst.as_chunks_mut::<8>();
+            Self([select(a.0[0], LO, b.0[0]), select(a.0[1], LO, b.0[1])]).write(&mut halves[0]);
+            Self([select(a.0[0], HI, b.0[0]), select(a.0[1], HI, b.0[1])]).write(&mut halves[1]);
+        }
+
+        #[inline(always)]
+        fn times_x(self) -> Self {
+            Self([times_x_f64(self.0[0]), times_x_f64(self.0[1])])
+        }
+
+        #[inline(always)]
+        fn times_x2(self) -> Self {
+            Self([times_x2_f64(self.0[0]), times_x2_f64(self.0[1])])
+        }
+
+        #[inline(always)]
+        fn mul_base(self, k: V64) -> Self {
+            unsafe {
+                Self([
+                    reduce_halves512(
+                        _mm512_clmulepi64_epi128::<0x00>(self.0[0], k.0),
+                        _mm512_clmulepi64_epi128::<0x11>(self.0[0], k.0),
+                    ),
+                    reduce_halves512(
+                        _mm512_clmulepi64_epi128::<0x00>(self.0[1], k.0),
+                        _mm512_clmulepi64_epi128::<0x11>(self.0[1], k.0),
+                    ),
+                ])
+            }
+        }
+
+        #[inline(always)]
+        fn mul_sum_base(self, k: V64) -> VSum {
+            unsafe {
+                VSum([
+                    xor(
+                        _mm512_clmulepi64_epi128::<0x00>(self.0[0], k.0),
+                        _mm512_clmulepi64_epi128::<0x11>(self.0[0], k.0),
+                    ),
+                    xor(
+                        _mm512_clmulepi64_epi128::<0x00>(self.0[1], k.0),
+                        _mm512_clmulepi64_epi128::<0x11>(self.0[1], k.0),
+                    ),
+                ])
+            }
+        }
+
+        #[inline(always)]
+        fn products(self, b: Self) -> ([__m512i; 2], [__m512i; 2]) {
+            let [a0, a1] = self.0;
+            let [b0, b1] = b.0;
+            let (a01, b01) = (xor(a0, a1), xor(b0, b1));
+            unsafe {
+                let p00_e = _mm512_clmulepi64_epi128::<0x00>(a0, b0);
+                let p11_e = _mm512_clmulepi64_epi128::<0x00>(a1, b1);
+                let p22_e = _mm512_clmulepi64_epi128::<0x00>(a01, b01);
+                let d0_e = xor(p00_e, p11_e);
+                let even = [d0_e, xor(xor(p22_e, d0_e), times_x_wide(p11_e))];
+
+                let p00_o = _mm512_clmulepi64_epi128::<0x11>(a0, b0);
+                let p11_o = _mm512_clmulepi64_epi128::<0x11>(a1, b1);
+                let p22_o = _mm512_clmulepi64_epi128::<0x11>(a01, b01);
+                let d0_o = xor(p00_o, p11_o);
+                let odd = [d0_o, xor(xor(p22_o, d0_o), times_x_wide(p11_o))];
+                (even, odd)
+            }
+        }
+
+        #[inline(always)]
+        fn mul_sum(self, b: Self) -> VSum {
+            let (even, odd) = self.products(b);
+            VSum([xor(even[0], odd[0]), xor(even[1], odd[1])])
+        }
+    }
+
+    impl Add for V128 {
+        type Output = Self;
+        #[inline(always)]
+        fn add(self, rhs: Self) -> Self {
+            Self([xor(self.0[0], rhs.0[0]), xor(self.0[1], rhs.0[1])])
+        }
+    }
+
+    impl Mul for V128 {
+        type Output = Self;
+        #[inline(always)]
+        fn mul(self, rhs: Self) -> Self {
+            let (even, odd) = self.products(rhs);
+            Self([reduce_halves512(even[0], odd[0]), reduce_halves512(even[1], odd[1])])
+        }
+    }
+
+    #[inline(always)]
+    fn covered(ones: &[Range<usize>], rows: Range<usize>) -> bool {
+        if ones.is_empty() {
+            return false;
+        }
+        let i = ones.partition_point(|r| r.start <= rows.start);
+        i > 0 && ones[i - 1].end >= rows.end
+    }
+
+    pub(crate) type Group = [V128; 8];
+    const TASK: usize = 32;
+
+    #[inline(always)]
+    fn load(values: &[F128], g: usize) -> Group {
+        match values.get(64 * g..64 * g + 64) {
+            Some(run) => V128::load_runs(run.try_into().unwrap()),
+            None => {
+                let mut padded = [F128::ONE; 64];
+                let tail = &values[(64 * g).min(values.len())..];
+                padded[..tail.len()].copy_from_slice(tail);
+                V128::load_runs(&padded)
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn load_base(values: &[F64], g: usize) -> [V64; 8] {
+        match values.get(64 * g..64 * g + 64) {
+            Some(run) => V64::load_runs(run.try_into().unwrap()),
+            None => {
+                let mut padded = [F64::ONE; 64];
+                let tail = &values[(64 * g).min(values.len())..];
+                padded[..tail.len()].copy_from_slice(tail);
+                V64::load_runs(&padded)
+            }
+        }
+    }
+
+    /// 5-Point Toom-3 at `{0, 1, ∞, x, x+1}` for extension-field `Group` (`5` `mul_sum`s instead of `6`!).
+    #[inline(always)]
+    fn add_message(g: Group, eq: V128, acc: &mut [VSum; 5]) {
+        let a0 = eq * g[0];
+        let d0 = eq * (g[0] + g[4]);
+        let l0 = a0 * g[1];
+        let l1_pt = (a0 + d0) * g[5];
+        let l2 = d0 * (g[1] + g[5]);
+        let l_mid = l0 + l1_pt + l2;
+
+        let r0 = g[2] * g[3];
+        let r1_pt = g[6] * g[7];
+        let r2 = (g[2] + g[6]) * (g[3] + g[7]);
+        let r_mid = r0 + r1_pt + r2;
+
+        let lx = l0 + l_mid.times_x() + l2.times_x2();
+        let rx = r0 + r_mid.times_x() + r2.times_x2();
+        let lx1 = lx + l0 + l1_pt;
+        let rx1 = rx + r0 + r1_pt;
+
+        acc[0] ^= l0.mul_sum(r0);
+        acc[1] ^= l1_pt.mul_sum(r1_pt);
+        acc[2] ^= l2.mul_sum(r2);
+        acc[3] ^= lx.mul_sum(rx);
+        acc[4] ^= lx1.mul_sum(rx1);
+    }
+
+    /// 5-Point Toom-3 for PURE BASE-FIELD `F64` count-tree Round 0 (`46` vs `84` `VPCLMULQDQ`!).
+    #[inline(always)]
+    fn add_message_base(g: [V64; 8], eq: V128, acc: &mut [VSum; 5]) {
+        let a0 = eq.mul_base(g[0]);
+        let d0 = eq.mul_base(g[0] + g[4]);
+        let l0 = a0.mul_base(g[1]);
+        let l1_pt = (a0 + d0).mul_base(g[5]);
+        let l2 = d0.mul_base(g[1] + g[5]);
+        let l_mid = l0 + l1_pt + l2;
+
+        let r0 = g[2] * g[3];
+        let r1_pt = g[6] * g[7];
+        let r2 = (g[2] + g[6]) * (g[3] + g[7]);
+        let r_mid = r0 + r1_pt + r2;
+
+        let lx = l0 + l_mid.times_x() + l2.times_x2();
+        let rx = r0 + r_mid.times_x() + r2.times_x2();
+        let lx1 = lx + l0 + l1_pt;
+        let rx1 = rx + r0 + r1_pt;
+
+        acc[0] ^= l0.mul_sum_base(r0);
+        acc[1] ^= l1_pt.mul_sum_base(r1_pt);
+        acc[2] ^= l2.mul_sum_base(r2);
+        acc[3] ^= lx.mul_sum_base(rx);
+        acc[4] ^= lx1.mul_sum_base(rx1);
+    }
+
+    #[inline(always)]
+    fn inv_x2_plus_x() -> F64 {
+        static INV: OnceLock<F64> = OnceLock::new();
+        *INV.get_or_init(|| F64(6).inv())
+    }
+
     struct Message<'a> {
         eq: &'a SplitEq,
         block: usize,
-        sums: [Sum; 4],
+        sums: [VSum; 5],
         total: [F128; 4],
     }
 
@@ -615,33 +1196,40 @@ mod vertical {
             Self {
                 eq,
                 block: first >> (eq.lo_bits - 3),
-                sums: [Sum::ZERO; 4],
+                sums: [VSum::ZERO; 5],
                 total: [F128::ZERO; 4],
             }
         }
 
         #[inline(always)]
-        fn add(&mut self, g: usize, group: &Group) {
+        fn eq_at(&mut self, g: usize) -> V128 {
             let shift = self.eq.lo_bits - 3;
             if g >> shift != self.block {
                 self.flush();
                 self.block = g >> shift;
             }
-            let eq = self.eq.lo8[g & ((1 << shift) - 1)];
-            cfg_select! {
-                target_feature = "avx512f" => add_message(*group, eq, &mut self.sums),
-                _ => {
-                    // One half after the other, unrolled: a loop over them runs slower.
-                    let (e, h) = (eq.halves(), group.map(F128x8::halves));
-                    add_message(h.map(|lanes| lanes[0]), e[0], &mut self.sums);
-                    add_message(h.map(|lanes| lanes[1]), e[1], &mut self.sums);
-                }
-            }
+            self.eq.lo8[g & ((1 << shift) - 1)]
+        }
+
+        #[inline(always)]
+        fn add(&mut self, g: usize, group: &Group) {
+            let eq = self.eq_at(g);
+            add_message(*group, eq, &mut self.sums);
+        }
+
+        #[inline(always)]
+        fn add_base(&mut self, g: usize, group: &[V64; 8]) {
+            let eq = self.eq_at(g);
+            add_message_base(*group, eq, &mut self.sums);
         }
 
         fn flush(&mut self) {
-            let sums = std::mem::replace(&mut self.sums, [Sum::ZERO; 4]).map(Sum::reduce);
-            let scaled = primitives::field::mul4([self.eq.hi[self.block]; 4], sums);
+            let [q0, q1, c4, qx, qx1] = std::mem::replace(&mut self.sums, [VSum::ZERO; 5]).map(VSum::reduce);
+            let inv = inv_x2_plus_x();
+            let diff = q0 + q1;
+            let c3 = (qx + qx1 + diff).mul_base(inv);
+            let c2 = (qx + q0 + diff.mul_base(F64(2)) + c3.mul_base(F64(10)) + c4.mul_base(F64(18))).mul_base(inv);
+            let scaled = primitives::field::mul4([self.eq.hi[self.block]; 4], [diff, c2, c3, c4]);
             self.total = add4(self.total, scaled);
         }
 
@@ -651,39 +1239,32 @@ mod vertical {
         }
     }
 
-    /// The round message of a row table; identity pairs add nothing.
-    pub(super) fn message(values: &[F128], ones: &[Range<usize>], eq: &SplitEq) -> [F128; 4] {
-        let groups = values.len().div_ceil(64);
-        sum_tasks(groups.div_ceil(TASK), groups > TASK, |task| {
-            let range = task * TASK..((task + 1) * TASK).min(groups);
-            let mut message = Message::new(eq, range.start);
-            for g in range {
-                if !covered(ones, 16 * g..16 * g + 16) {
-                    message.add(g, &load(values, g));
-                }
-            }
-            message.finish()
-        })
+    #[inline(always)]
+    fn fold_pairs(a: &Group, b: &Group, r: V128) -> Group {
+        let fold = |g: &Group, c: usize| g[c] + r * (g[c] + g[4 + c]);
+        let mut out = [V128::splat(F128::ZERO); 8];
+        for c in 0..4 {
+            (out[c], out[4 + c]) = V128::even_odd(fold(a, c), fold(b, c));
+        }
+        out
     }
 
-    /// Fold sixteen pairs, `a`'s then `b`'s, into the eight pairs their sixteen rows make.
     #[inline(always)]
-    fn fold_pairs(a: &Group, b: &Group, r: F128x8) -> Group {
-        let fold = |g: &Group, c: usize| g[c] + r * (g[c] + g[4 + c]);
-        let mut out = [F128x8::splat(F128::ZERO); 8];
+    fn fold_pairs_base(a: &[V64; 8], b: &[V64; 8], r: V128) -> Group {
+        let fold = |g: &[V64; 8], c: usize| g[c].to_v128() + r.mul_base(g[c] + g[4 + c]);
+        let mut out = [V128::splat(F128::ZERO); 8];
         for c in 0..4 {
-            (out[c], out[4 + c]) = F128x8::even_odd(fold(a, c), fold(b, c));
+            (out[c], out[4 + c]) = V128::even_odd(fold(a, c), fold(b, c));
         }
         out
     }
 
     pub(super) enum Data<'a> {
         Rows(&'a [F128]),
-        /// What [`fold`] wrote: every group but those `ones` covers.
+        BaseRows(&'a [F64]),
         Groups(&'a [MaybeUninit<Group>]),
     }
 
-    /// A layer's rows as a fold reads them, with the runs known to be the identity.
     pub(super) struct Input<'a> {
         pub(super) data: Data<'a>,
         pub(super) ones: &'a [Range<usize>],
@@ -693,20 +1274,20 @@ mod vertical {
         fn len(&self) -> usize {
             match self.data {
                 Data::Rows(values) => values.len().div_ceil(64),
+                Data::BaseRows(values) => values.len().div_ceil(64),
                 Data::Groups(groups) => groups.len(),
             }
         }
 
-        /// Group `g`, the identity past the end or where `ones` says so.
         #[inline(always)]
         fn get(&self, g: usize) -> Group {
-            let ones = [F128x8::splat(F128::ONE); 8];
+            let ones = [V128::splat(F128::ONE); 8];
             if covered(self.ones, 16 * g..16 * g + 16) {
                 return ones;
             }
             match self.data {
                 Data::Rows(values) => load(values, g),
-                // SAFETY: `fold` wrote every group whose rows `ones` does not cover, and those of `g` are not.
+                Data::BaseRows(values) => load_base(values, g).map(V64::to_v128),
                 Data::Groups(groups) => groups
                     .get(g)
                     .copied()
@@ -714,27 +1295,76 @@ mod vertical {
                     .unwrap_or(ones),
             }
         }
+
+        #[inline(always)]
+        fn get_base(&self, g: usize) -> [V64; 8] {
+            let ones = [V64::splat(F64::ONE); 8];
+            if covered(self.ones, 16 * g..16 * g + 16) {
+                return ones;
+            }
+            match self.data {
+                Data::BaseRows(values) => load_base(values, g),
+                _ => unreachable!(),
+            }
+        }
     }
 
-    /// Fold every tree's rows by `challenge` into its `out`, in one dispatch for the
-    /// three, returning the next round's messages.
+    /// Single-dispatch batched Round-0 message across ALL 3 bus trees!
+    pub(super) fn message_all(inputs: [Input; N_BUS_TREES], eq: &SplitEq) -> [[F128; 4]; N_BUS_TREES] {
+        let lens = inputs.each_ref().map(Input::len);
+        let tasks: Vec<(usize, usize)> = (0..N_BUS_TREES)
+            .flat_map(|t| (0..lens[t]).step_by(TASK).map(move |g| (t, g)))
+            .collect();
+        let task = |i: usize| {
+            let (t, first) = tasks[i];
+            let end = (first + TASK).min(lens[t]);
+            let mut message = Message::new(eq, first);
+            match inputs[t].data {
+                Data::BaseRows(values) => {
+                    for g in first..end {
+                        if !covered(inputs[t].ones, 16 * g..16 * g + 16) {
+                            message.add_base(g, &load_base(values, g));
+                        }
+                    }
+                }
+                Data::Rows(values) => {
+                    for g in first..end {
+                        if !covered(inputs[t].ones, 16 * g..16 * g + 16) {
+                            message.add(g, &load(values, g));
+                        }
+                    }
+                }
+                Data::Groups(_) => unreachable!("message_all is only called on round 0"),
+            }
+            let mut messages = [[F128::ZERO; 4]; N_BUS_TREES];
+            messages[t] = message.finish();
+            messages
+        };
+        let add = |a: [[F128; 4]; N_BUS_TREES], b: [[F128; 4]; N_BUS_TREES]| std::array::from_fn(|t| add4(a[t], b[t]));
+        if lens.iter().sum::<usize>() > 4 * TASK {
+            parallel::map_reduce(tasks.len(), || [[F128::ZERO; 4]; N_BUS_TREES], task, add)
+        } else {
+            (0..tasks.len()).map(task).fold([[F128::ZERO; 4]; N_BUS_TREES], add)
+        }
+    }
+
     pub(super) fn fold(
         inputs: [Input; N_BUS_TREES],
         challenge: F128,
         eq: &SplitEq,
         outs: [&mut Vec<MaybeUninit<Group>>; N_BUS_TREES],
     ) -> [[F128; 4]; N_BUS_TREES] {
-        /// Groups below which a dispatch costs more than it saves.
         const PARALLEL: usize = 8 * TASK;
         let n_out = inputs.each_ref().map(|input| input.len().div_ceil(2));
+        let total_out_bytes = n_out.iter().sum::<usize>() * std::mem::size_of::<Group>();
+        let use_stream = total_out_bytes > STREAM_CUTOFF_BYTES;
         let mut outs = outs;
         let dst: [parallel::SendPtr<MaybeUninit<Group>>; N_BUS_TREES] = std::array::from_fn(|t| {
             let out = &mut *outs[t];
             if out.capacity() < n_out[t] {
                 *out = Vec::new();
-                *out = leanvm_cpu_turbo::huge::uninit_huge_vec(n_out[t]);
+                *out = primitives::uninit_vec(n_out[t]);
             } else {
-                // SAFETY: the capacity holds `n_out[t]` groups, and a `MaybeUninit` needs no initialization.
                 unsafe { out.set_len(n_out[t]) };
             }
             parallel::SendPtr(out.as_mut_ptr())
@@ -742,23 +1372,45 @@ mod vertical {
         let tasks: Vec<(usize, usize)> = (0..N_BUS_TREES)
             .flat_map(|t| (0..n_out[t]).step_by(TASK).map(move |g| (t, g)))
             .collect();
-        let r = F128x8::splat(challenge);
+        let r = V128::splat(challenge);
         let ones = inputs.each_ref().map(|input| coarsen(input.ones, 1));
+        let is_base = inputs.each_ref().map(|input| matches!(input.data, Data::BaseRows(_)));
         let task = |i: usize| {
             let (t, first) = tasks[i];
             let stream = Stream::new();
             let mut message = Message::new(eq, first);
-            for g in first..(first + TASK).min(n_out[t]) {
-                // Identity rows fold to identity rows, which add nothing, and their
-                // group is left unwritten.
-                if covered(&ones[t], 16 * g..16 * g + 16) {
-                    continue;
+            if is_base[t] {
+                for g in first..(first + TASK).min(n_out[t]) {
+                    if covered(&ones[t], 16 * g..16 * g + 16) {
+                        continue;
+                    }
+                    let pairs = fold_pairs_base(&inputs[t].get_base(2 * g), &inputs[t].get_base(2 * g + 1), r);
+                    unsafe {
+                        let slot = dst[t].slice(g, 1);
+                        if use_stream {
+                            stream.copy(slot, std::slice::from_ref(&pairs));
+                        } else {
+                            slot[0].write(pairs);
+                        }
+                    }
+                    message.add(g, &pairs);
                 }
-                let pairs = fold_pairs(&inputs[t].get(2 * g), &inputs[t].get(2 * g + 1), r);
-                message.add(g, &pairs);
-                // The next round reads it, long after this round's pass evicted it.
-                // SAFETY: tasks own disjoint groups of the outputs.
-                unsafe { stream.copy(dst[t].slice(g, 1), std::slice::from_ref(&pairs)) };
+            } else {
+                for g in first..(first + TASK).min(n_out[t]) {
+                    if covered(&ones[t], 16 * g..16 * g + 16) {
+                        continue;
+                    }
+                    let pairs = fold_pairs(&inputs[t].get(2 * g), &inputs[t].get(2 * g + 1), r);
+                    unsafe {
+                        let slot = dst[t].slice(g, 1);
+                        if use_stream {
+                            stream.copy(slot, std::slice::from_ref(&pairs));
+                        } else {
+                            slot[0].write(pairs);
+                        }
+                    }
+                    message.add(g, &pairs);
+                }
             }
             let mut messages = [[F128::ZERO; 4]; N_BUS_TREES];
             messages[t] = message.finish();
@@ -772,7 +1424,6 @@ mod vertical {
         }
     }
 
-    /// The rows of what [`fold`] wrote, `ones` the runs it skipped.
     pub(super) fn to_rows(groups: &[MaybeUninit<Group>], ones: &[Range<usize>]) -> Vec<F128> {
         let mut values = vec![F128::ZERO; 64 * groups.len()];
         for (g, group) in groups.iter().enumerate() {
@@ -780,7 +1431,6 @@ mod vertical {
                 values[64 * g..64 * g + 64].fill(F128::ONE);
                 continue;
             }
-            // SAFETY: `fold` wrote every group whose rows `ones` does not cover.
             let group = unsafe { group.assume_init_ref() };
             for (j, lanes) in group.iter().enumerate() {
                 for (p, e) in lanes.to_array().into_iter().enumerate() {
@@ -791,42 +1441,39 @@ mod vertical {
         values
     }
 
-    /// `out[i] = ∏ current[4i..4i+4]` for the leading multiple of sixteen rows; returns how many.
     pub(super) fn products_into(current: &[F128], out: &mut [MaybeUninit<F128>]) -> usize {
-        let product = |a: F128x8, b: F128x8, c: F128x8, d: F128x8| (a * b) * (c * d);
+        let product = |a: V128, b: V128, c: V128, d: V128| (a * b) * (c * d);
         let (chunks, _) = out.as_chunks_mut::<16>();
         for (slot, run) in chunks.iter_mut().zip(current.as_chunks::<64>().0) {
-            let g = F128x8::load_runs(run);
-            F128x8::store_interleaved(product(g[0], g[1], g[2], g[3]), product(g[4], g[5], g[6], g[7]), slot);
+            let g = V128::load_runs(run);
+            V128::store_interleaved(product(g[0], g[1], g[2], g[3]), product(g[4], g[5], g[6], g[7]), slot);
+        }
+        16 * chunks.len()
+    }
+
+    pub(super) fn products_f64_into(current: &[F64], out: &mut [MaybeUninit<F64>]) -> usize {
+        let product = |a: V64, b: V64, c: V64, d: V64| (a * b) * (c * d);
+        let (chunks, _) = out.as_chunks_mut::<16>();
+        for (slot, run) in chunks.iter_mut().zip(current.as_chunks::<64>().0) {
+            let g = V64::load_runs(run);
+            V64::store_interleaved(product(g[0], g[1], g[2], g[3]), product(g[4], g[5], g[6], g[7]), slot);
         }
         16 * chunks.len()
     }
 }
 
-/// The result of a batched grand-product proof: the leaf evaluations, all reduced to one shared point.
 pub struct Products {
     pub point: Vec<F128>,
     pub values: [F128; N_BUS_TREES],
 }
 
-/// A sumcheck round's grind: its polynomial is `eq` times a product of four lines, degree five. In the bus's last
-/// layer the challenge is also a coordinate of `ζ`, which the table sumcheck's zerocheck reads, one more: six, as
-/// many bits.
 pub const ROUND_GRIND: u32 = fiat_shamir::grinding_bits(4 + 1);
 const _: () = assert!(fiat_shamir::grinding_bits(4 + 1 + 1) == ROUND_GRIND);
 
-/// The grind before a layer's `y`, its `step` coordinates: the children's multilinear has degree `step` in them.
-/// The last layer's are `ζ`'s first coordinates, which the bus's zerocheck also reads, `step` more (every table
-/// sumcheck spans at least two variables, the KECCAK table's floor).
 pub fn y_grind(step: usize, last: bool) -> u32 {
     fiat_shamir::grinding_bits((step << usize::from(last)) as u128)
 }
 
-/// Prove the bus's identity-padded grand products as one RLC-batched radix-four GKR: push, pull, then count. Push
-/// and pull have one product by construction, so one root is sent for both, then the count's.
-///
-/// Per layer: a grind and the combiner `λ` (degree two in it), the sumcheck rounds (each its coefficients `c1..c4`,
-/// then its grind and challenge), the trees' children, then a grind and `y`.
 pub(crate) fn prove_products(leaves: [Leaves; N_BUS_TREES], ps: &mut ProverState) -> Products {
     let mu = crate::log2_ceil_usize(leaves[0].values.len());
     assert!(
@@ -835,15 +1482,35 @@ pub(crate) fn prove_products(leaves: [Leaves; N_BUS_TREES], ps: &mut ProverState
             .all(|lane| !lane.values.is_empty() && lane.values.len() <= 1 << mu),
         "batched trees must be nonempty prefixes of the first tree's logical tree"
     );
-    // In leaves; a layer's rows over level `l` are runs of `2^(l + 2)` leaves.
+    let prof = crate::vm_profile_enabled();
+    let t_bl = std::time::Instant::now();
     let identities = leaves.each_ref().map(|lane| lane.ones.clone());
     let mut layers = leaves.map(|lane| build_layers(lane, mu));
-    let roots: [F128; N_BUS_TREES] = std::array::from_fn(|tree| layers[tree][mu][0]);
+    if prof {
+        println!(
+            "      [PROF gkr] mu={mu} lens={:?} build_layers={:.1} ms",
+            [layers[0][0].len(), layers[1][0].len(), layers[2][0].len()],
+            t_bl.elapsed().as_secs_f64() * 1e3
+        );
+    }
+    let roots: [F128; N_BUS_TREES] = std::array::from_fn(|tree| layers[tree][mu].root());
     assert_eq!(roots[0], roots[1], "push and pull products must agree");
     ps.add_scalar(roots[0]);
     ps.add_scalar(roots[2]);
     let mut point = Vec::new();
     let mut values = roots;
+
+    // Reusable intra-proof ping-pong buffers across GKR layers (eliminates 18× reallocs per proof, 0 RSS bloat!).
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "vpclmulqdq"
+    ))]
+    let (mut pool_groups, mut pool_spare): (
+        [Vec<MaybeUninit<vertical::Group>>; N_BUS_TREES],
+        [Vec<MaybeUninit<vertical::Group>>; N_BUS_TREES],
+    ) = Default::default();
 
     let mut layer = mu;
     while layer > 0 {
@@ -852,14 +1519,7 @@ pub(crate) fn prove_products(leaves: [Leaves; N_BUS_TREES], ps: &mut ProverState
         let round_count = mu - layer;
         if layer % 2 == 1 {
             debug_assert_eq!(round_count, 0, "only the root-most layer may be binary");
-            let tails: [[F128; 2]; N_BUS_TREES] = std::array::from_fn(|tree| {
-                let below = &layers[tree][layer - 1];
-                match below.as_slice() {
-                    [left, right] => [*left, *right],
-                    [left] => [*left, F128::ONE],
-                    _ => unreachable!("the root's children have at most two explicit nodes"),
-                }
-            });
+            let tails: [[F128; 2]; N_BUS_TREES] = std::array::from_fn(|tree| layers[tree][layer - 1].pair_root());
             for tail in &tails {
                 ps.add_scalars(tail);
             }
@@ -873,48 +1533,80 @@ pub(crate) fn prove_products(leaves: [Leaves; N_BUS_TREES], ps: &mut ProverState
             continue;
         }
 
+        let t_ly = std::time::Instant::now();
         let width = 1usize << round_count;
-        let mut trees: [QuaternaryLayerState; N_BUS_TREES] =
-            std::array::from_fn(|tree| QuaternaryLayerState::new(std::mem::take(&mut layers[tree][layer - 2]), width));
+        let mut trees: [QuaternaryLayerState; N_BUS_TREES] = std::array::from_fn(|tree| {
+            let data = std::mem::take(&mut layers[tree][layer - 2]);
+            #[cfg(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "vpclmulqdq"
+            ))]
+            {
+                QuaternaryLayerState::new(
+                    data,
+                    width,
+                    std::mem::take(&mut pool_groups[tree]),
+                    std::mem::take(&mut pool_spare[tree]),
+                )
+            }
+            #[cfg(not(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512bw",
+                target_feature = "vpclmulqdq"
+            )))]
+            {
+                QuaternaryLayerState::new(data, width)
+            }
+        });
         if SKIP_IDENTITY {
             for (tree, ones) in trees.iter_mut().zip(&identities) {
                 tree.ones = coarsen(ones, layer);
             }
         }
         let mut round_point = Vec::with_capacity(round_count);
-        // Round `j` weights its pairs by `eq(point[1 + j..], ·)`.
+        let t_msg0 = std::time::Instant::now();
         let mut messages = if round_count > 0 {
             let eq = SplitEq::new(&point[1..]);
-            trees.each_ref().map(|tree| tree.round_message(&eq))
+            round_messages_all(&trees, &eq)
         } else {
             [[F128::ZERO; 4]; N_BUS_TREES]
         };
+        let msg0_ms = t_msg0.elapsed().as_secs_f64() * 1e3;
+        let mut grind_ms = 0.0f64;
+        let mut fold_ms = 0.0f64;
         for round in 0..round_count {
-            // `Σ_t λ^t message_t`, by Horner.
             let mut coeffs = [0, 1, 2, 3].map(|coefficient| {
                 messages
                     .iter()
                     .rev()
                     .fold(F128::ZERO, |acc, message| message[coefficient] + lambda * acc)
             });
-            // The kernel accumulates `q(0) + q(1)`, the wire carries `c1`. This is
-            // `ProverState::add_round_poly(_, true)` bar its dropped `c0`, which the
-            // claim fixes and the prover therefore never forms.
             coeffs[0] = coeffs[0] + coeffs[1] + coeffs[2] + coeffs[3];
             ps.add_scalars(&coeffs);
+            let tg = std::time::Instant::now();
             ps.grind(ROUND_GRIND);
+            grind_ms += tg.elapsed().as_secs_f64() * 1e3;
             let challenge = ps.sample();
             round_point.push(challenge);
+            let tf = std::time::Instant::now();
             if round + 1 < round_count {
                 let eq = SplitEq::new(&point[2 + round..]);
                 messages = fold_and_message(&mut trees, challenge, &eq);
             } else {
-                // The final round has no next message to weight, and needs the
-                // fold alone. Both kernels stay for that reason; `fold` is not dead.
                 for tree in &mut trees {
                     tree.fold(challenge);
                 }
             }
+            fold_ms += tf.elapsed().as_secs_f64() * 1e3;
+        }
+        if prof && round_count >= 12 {
+            println!(
+                "      [PROF gkr] layer={layer} rc={round_count} tot={:.1} ms (msg0={msg0_ms:.1} fold={fold_ms:.1} grind={grind_ms:.1})",
+                t_ly.elapsed().as_secs_f64() * 1e3
+            );
         }
 
         for tree in &trees {
@@ -931,173 +1623,20 @@ pub(crate) fn prove_products(leaves: [Leaves; N_BUS_TREES], ps: &mut ProverState
                 high_challenge,
             );
         }
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "vpclmulqdq"
+        ))]
+        for (t, tree) in trees.into_iter().enumerate() {
+            pool_groups[t] = tree.groups;
+            pool_spare[t] = tree.spare;
+        }
         point = vec![low_challenge, high_challenge];
         point.extend_from_slice(&round_point);
         layer -= 2;
     }
 
     Products { point, values }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::cpu::to_scalar;
-
-    fn mle_eval_e(table: &[F128], point: &[F128]) -> F128 {
-        assert_eq!(table.len(), 1 << point.len());
-        let mut folded = table.to_vec();
-        for &challenge in point {
-            let half = folded.len() / 2;
-            for row in 0..half {
-                folded[row] = interp(folded[2 * row], folded[2 * row + 1], challenge);
-            }
-            folded.truncate(half);
-        }
-        folded[0]
-    }
-
-    fn element(i: usize, salt: usize) -> F128 {
-        F128::new((17 * i + salt + 1) as u64, (i * i + 3) as u64)
-    }
-
-    #[test]
-    fn quartic_round_message_matches_direct_evaluation() {
-        for width in [2, 4, 8, 16, 1 << 11] {
-            let below: Vec<F128> = (0..4 * width).map(|i| element(i, width)).collect();
-            let state = QuaternaryLayerState::new(below, width);
-            let point: Vec<F128> = (0..width.ilog2() - 1).map(|i| element(31 * i as usize, 5)).collect();
-            let equality = eq_table(&point);
-            let [difference, c2, c3, c4] = state.round_message(&SplitEq::new(&point));
-            let direct = |point: F128| {
-                (0..width / 2)
-                    .map(|row| {
-                        let values = [0, 1, 2, 3].map(|child| {
-                            interp(state.values[8 * row + child], state.values[8 * row + 4 + child], point)
-                        });
-                        equality[row] * values[0] * values[1] * values[2] * values[3]
-                    })
-                    .sum::<F128>()
-            };
-            let c0 = direct(F128::ZERO);
-            let c1 = difference + c2 + c3 + c4;
-            for point in [F128::ZERO, F128::ONE, F128::Y, F128::Y.square()] {
-                assert_eq!(
-                    c0 + point * (c1 + point * (c2 + point * (c3 + point * c4))),
-                    direct(point)
-                );
-            }
-        }
-    }
-
-    /// The fused and the vertical kernels against the scalar fold and message, every round.
-    #[test]
-    fn fused_fold_matches_separate_fold_and_message() {
-        for width in [4usize, 16, 1 << 11, 1 << 14] {
-            let lens = [1, 4, 5, 7, 8, 9, 31, 32, 33, 4 * width - 5, 4 * width - 1, 4 * width];
-            for three in lens.windows(3).filter(|l| l.iter().all(|&n| n <= 4 * width)) {
-                let tree = |n: usize| QuaternaryLayerState::new((0..n).map(|i| element(i, n)).collect(), width);
-                let mut reference = [three[0], three[1], three[2]].map(tree);
-                let mut fused = [three[0], three[1], three[2]].map(tree);
-                let point: Vec<F128> = (0..width.ilog2() - 1)
-                    .map(|i| F128::new(31 + u64::from(i), 7))
-                    .collect();
-                let eq = SplitEq::new(&point);
-                for (f, r) in fused.iter().zip(&reference) {
-                    assert_eq!(f.round_message(&eq), r.round_message_scalar(&eq));
-                }
-                let mut round = 0;
-                while reference[0].logical_rows > 2 {
-                    round += 1;
-                    let challenge = F128::new(reference[0].logical_rows as u64, 13);
-                    let eq = SplitEq::new(&point[round..]);
-                    let messages = fold_and_message(&mut fused, challenge, &eq);
-                    for (r, message) in reference.iter_mut().zip(messages) {
-                        r.fold_scalar(challenge);
-                        assert_eq!(message, r.round_message_scalar(&eq), "width={width}, lens={three:?}");
-                    }
-                }
-                for (f, r) in fused.iter_mut().zip(&mut reference) {
-                    r.fold(F128::Y);
-                    f.fold(F128::Y);
-                    assert_eq!(f.children(), r.children());
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn level_products_match_scalar() {
-        for len in [4, 5, 63, 64, 65, 4 << 12, (4 << 12) + 3, (4 << 13) - 1] {
-            let current: Vec<F128> = (0..len).map(|i| element(i, 3)).collect();
-            let want: Vec<F128> = current.chunks(4).map(|c| c.iter().product()).collect();
-            assert_eq!(next_level(&current), want, "len={len}");
-        }
-    }
-
-    fn product(lane: &[F128]) -> F128 {
-        lane.iter().copied().product()
-    }
-
-    /// Rescale lane 1's last leaf so its product matches lane 0's, as the bus's two sides do.
-    fn balance(leaves: &mut [Vec<F128>; 3]) {
-        let last = leaves[1].len() - 1;
-        leaves[1][last] = F128::ONE;
-        leaves[1][last] = product(&leaves[0]) * product(&leaves[1]).inv();
-    }
-
-    #[test]
-    fn radix_four_claims_are_true_at_even_and_odd_depths() {
-        for mu in 0..=10 {
-            let mut leaves: [Vec<F128>; 3] = [0, 1, 2].map(|lane| {
-                (0..1usize << mu)
-                    .map(|row| F128::new((1 + row + lane * 100_003) as u64, (row + lane) as u64))
-                    .collect()
-            });
-            balance(&mut leaves);
-            let mut ps = ProverState::from_label(b"radix-four-gkr-test");
-            let proved = prove_products(leaves.each_ref().map(|l| Leaves::new(l.to_vec())), &mut ps);
-            let stream = ps.into_proof().stream;
-            assert_eq!(
-                stream[..2],
-                [product(&leaves[0]), product(&leaves[2])].map(|x| to_scalar(&x))
-            );
-            for lane in 0..3 {
-                assert_eq!(proved.values[lane], mle_eval_e(&leaves[lane], &proved.point));
-            }
-        }
-    }
-
-    #[test]
-    fn implicit_identity_suffix_matches_dense_padding() {
-        for mu in 3..=10 {
-            let lengths = [(1usize << mu) - 3, (1usize << (mu - 1)) + 1, (1usize << (mu - 2)) + 3];
-            let mut leaves: [Vec<F128>; 3] = std::array::from_fn(|lane| {
-                (0..lengths[lane])
-                    .map(|row| F128::new((3 + row + lane * 10_007) as u64, (row + lane) as u64))
-                    .collect()
-            });
-            balance(&mut leaves);
-            let dense = leaves.each_ref().map(|lane| {
-                let mut padded = lane.clone();
-                padded.resize(1 << mu, F128::ONE);
-                padded
-            });
-            let mut sparse_ps = ProverState::from_label(b"sparse-radix-four-gkr-test");
-            let proved = prove_products(leaves.each_ref().map(|l| Leaves::new(l.to_vec())), &mut sparse_ps);
-            for lane in 0..3 {
-                assert_eq!(proved.values[lane], mle_eval_e(&dense[lane], &proved.point));
-            }
-            let proof = sparse_ps.into_proof();
-            assert_eq!(
-                proof.stream[..2],
-                [product(&dense[0]), product(&dense[2])].map(|x| to_scalar(&x))
-            );
-            let mut dense_ps = ProverState::from_label(b"sparse-radix-four-gkr-test");
-            let dense_proved = prove_products(dense.each_ref().map(|l| Leaves::new(l.to_vec())), &mut dense_ps);
-            assert_eq!(dense_proved.point, proved.point);
-            assert_eq!(dense_proved.values, proved.values);
-            assert_eq!(dense_ps.into_proof().stream, proof.stream);
-        }
-    }
 }

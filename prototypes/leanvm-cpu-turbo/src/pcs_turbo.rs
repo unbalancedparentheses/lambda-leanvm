@@ -36,9 +36,9 @@ use verifier::{
     BATCH_GRINDING_BITS, FOLD_GRINDING_BITS, INITIAL_FOLDING_FACTOR, OOD_GRINDING_BITS, QUERY_GRINDING_BITS,
 };
 
-use crate::huge::{assume_init_vec, into_uninit_vec, take_or_alloc_huge, uninit_huge_vec};
+use crate::huge::{assume_init_vec, into_uninit_vec, take_or_alloc_huge};
 use crate::ntt_turbo::{
-    TurboCodeword, TurboCutTree, TurboMerkleBuilder, codeword_rows, encode_interleaved_thp, encode_lane_major_reusing,
+    TurboCodeword, TurboCutTree, TurboMerkleBuilder, codeword_rows, encode_interleaved_reusing, encode_lane_major_reusing,
     transpose_butterfly_lanes,
 };
 
@@ -46,9 +46,8 @@ const DEGREE_E: usize = 128;
 const PACKING_WIDTH: usize = 64;
 const MAP_CHALLENGES: usize = 16;
 const LOW_VARS: usize = 10;
-const SWEEP: usize = 32;
+const SWEEP: usize = 8;
 const HEAD: usize = 8;
-const SLOTS: usize = 6;
 const ROUND_CHUNK: usize = 2048;
 const PAR_THRESHOLD: usize = 4096;
 const FOLD_STAGE: usize = 256;
@@ -71,6 +70,7 @@ fn profile_enabled() -> bool {
 #[derive(Default)]
 pub struct PcsWorkspace {
     pub codeword_buf: Option<Vec<MaybeUninit<F64>>>,
+    pub l1_codeword_buf: Option<Vec<MaybeUninit<F64>>>,
     pub stack_buf: Option<Vec<MaybeUninit<F64>>>,
     pub pair_f: [Option<Vec<MaybeUninit<F128>>>; 2],
     pub pair_g: [Option<Vec<MaybeUninit<F128>>>; 2],
@@ -270,22 +270,100 @@ fn point_factors(point: &[F128], offset: usize, bits: usize) -> Vec<Factor> {
         .collect()
 }
 
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct TurboWeights8 {
+    lo: [u64; 8],
+    hi: [u64; 8],
+}
+
+impl TurboWeights8 {
+    fn new(w: &[F128; 8]) -> Self {
+        let mut out = Self { lo: [0; 8], hi: [0; 8] };
+        for j in 0..4 {
+            let (e, o) = (w[2 * j], w[2 * j + 1]);
+            out.lo[2 * j] = e.c0;
+            out.lo[2 * j + 1] = e.c1;
+            out.hi[2 * j] = o.c0;
+            out.hi[2 * j + 1] = o.c1;
+        }
+        out
+    }
+}
+
+#[inline(always)]
+fn fold_acc512_to_f128(acc: [__m512i; 2]) -> F128 {
+    unsafe {
+        let reduce_lane = |a: __m512i| -> u64 {
+            let half = _mm256_xor_si256(_mm512_castsi512_si256(a), _mm512_extracti64x4_epi64::<1>(a));
+            let q = _mm_xor_si128(_mm256_castsi256_si128(half), _mm256_extracti128_si256::<1>(half));
+            let limbs: [u64; 2] = std::mem::transmute(q);
+            primitives::field::gf2_64::reduce((limbs[1] as u128) << 64 | limbs[0] as u128)
+        };
+        F128::new(reduce_lane(acc[0]), reduce_lane(acc[1]))
+    }
+}
+
+/// Compute `sum_i w_i * vals[i]` directly on `&[F128]` in L1d — loading `TurboWeights8` ONCE
+/// for both `c0` and `c1` limbs with ZERO intermediate limb buffer writes/reads!
+#[inline]
+fn dot_base_f128(w: &[TurboWeights8], vals: &[F128]) -> F128 {
+    debug_assert_eq!(vals.len(), 8 * w.len());
+    unsafe {
+        let idx_lo = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+        let idx_hi = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+        let mut acc_lo = [_mm512_setzero_si512(); 2];
+        let mut acc_hi = [_mm512_setzero_si512(); 2];
+        let src = vals.as_ptr().cast::<u64>();
+        for (b, wb) in w.iter().enumerate() {
+            let wlo = _mm512_load_si512(wb.lo.as_ptr().cast());
+            let whi = _mm512_load_si512(wb.hi.as_ptr().cast());
+            let v0 = _mm512_loadu_si512(src.add(16 * b).cast());
+            let v1 = _mm512_loadu_si512(src.add(16 * b + 8).cast());
+            let klo = _mm512_permutex2var_epi64(v0, idx_lo, v1);
+            let khi = _mm512_permutex2var_epi64(v0, idx_hi, v1);
+
+            let e0 = _mm512_clmulepi64_epi128::<0x00>(wlo, klo);
+            let e1 = _mm512_clmulepi64_epi128::<0x01>(wlo, klo);
+            let o0 = _mm512_clmulepi64_epi128::<0x10>(whi, klo);
+            let o1 = _mm512_clmulepi64_epi128::<0x11>(whi, klo);
+            acc_lo[0] = _mm512_xor_si512(acc_lo[0], _mm512_xor_si512(e0, o0));
+            acc_lo[1] = _mm512_xor_si512(acc_lo[1], _mm512_xor_si512(e1, o1));
+
+            let f0 = _mm512_clmulepi64_epi128::<0x00>(wlo, khi);
+            let f1 = _mm512_clmulepi64_epi128::<0x01>(wlo, khi);
+            let g0 = _mm512_clmulepi64_epi128::<0x10>(whi, khi);
+            let g1 = _mm512_clmulepi64_epi128::<0x11>(whi, khi);
+            acc_hi[0] = _mm512_xor_si512(acc_hi[0], _mm512_xor_si512(f0, g0));
+            acc_hi[1] = _mm512_xor_si512(acc_hi[1], _mm512_xor_si512(f1, g1));
+        }
+        fold_acc512_to_f128(acc_lo) + F128::Y * fold_acc512_to_f128(acc_hi)
+    }
+}
+
 struct Low {
     table: Vec<F128x8>,
     packed: Vec<Weights8>,
+    turbo: Vec<TurboWeights8>,
 }
 
 impl Low {
     fn new(factors: &[Factor]) -> Self {
         let t = table(factors);
         let packed = t.as_chunks::<8>().0.iter().map(Weights8::new).collect();
+        let turbo = t.as_chunks::<8>().0.iter().map(TurboWeights8::new).collect();
         let table = t.as_chunks::<8>().0.iter().map(F128x8::from_array).collect();
-        Self { table, packed }
+        Self { table, packed, turbo }
     }
 
     #[inline]
     fn dot(&self, block: &[F64]) -> F128 {
         dot_base(&self.packed, block).reduce()
+    }
+
+    #[inline]
+    fn dot_f128(&self, block: &[F128]) -> F128 {
+        dot_base_f128(&self.turbo, block)
     }
 }
 
@@ -443,6 +521,183 @@ impl Projection {
     }
 }
 
+/// Direct L1-hot `F128` projection state: stores a single `F128` per `(pattern, block)` instead of
+/// separate `(c0, c1)` limb buffers, and only unpacks a single `16 KiB` block for active `Ring`s!
+struct ProjectionF128 {
+    blocks: std::ops::Range<usize>,
+    q: Vec<F128>,
+    sigmas_lo: Vec<F128>,
+    sigmas_hi: Vec<F128>,
+    dots: Vec<Option<F128>>,
+    folds_lo: Vec<Option<[F128; BF_ROWS]>>,
+    folds_hi: Vec<Option<[F128; BF_ROWS]>>,
+    masses: Vec<F128>,
+}
+
+impl ProjectionF128 {
+    fn new(live: &Live, blocks: std::ops::Range<usize>) -> Self {
+        Self {
+            q: vec![F128::ZERO; blocks.len() * live.patterns.len()],
+            sigmas_lo: vec![F128::ZERO; BF_ROWS * live.rings.len()],
+            sigmas_hi: vec![F128::ZERO; BF_ROWS * live.rings.len()],
+            dots: vec![None; live.patterns.len()],
+            folds_lo: vec![None; live.rings.len()],
+            folds_hi: vec![None; live.rings.len()],
+            masses: vec![F128::ZERO; live.rings.len()],
+            blocks,
+        }
+    }
+
+    #[inline]
+    fn flush_both_rings(&mut self) {
+        for (((fold_lo, fold_hi), mass), (sig_lo, sig_hi)) in self
+            .folds_lo
+            .iter_mut()
+            .zip(&mut self.folds_hi)
+            .zip(&mut self.masses)
+            .zip(
+                self.sigmas_lo
+                    .as_chunks_mut::<BF_ROWS>()
+                    .0
+                    .iter_mut()
+                    .zip(self.sigmas_hi.as_chunks_mut::<BF_ROWS>().0.iter_mut()),
+            )
+        {
+            if let (Some(flo), Some(fhi)) = (fold_lo.take(), fold_hi.take()) {
+                let m8 = F128x8::splat(*mass);
+                for (s, v) in sig_lo.as_chunks_mut::<8>().0.iter_mut().zip(flo.as_chunks::<8>().0) {
+                    xor_into8(s, &(F128x8::from_array(v) * m8).to_array());
+                }
+                for (s, v) in sig_hi.as_chunks_mut::<8>().0.iter_mut().zip(fhi.as_chunks::<8>().0) {
+                    xor_into8(s, &(F128x8::from_array(v) * m8).to_array());
+                }
+            }
+            *mass = F128::ZERO;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn feed_block(
+        &mut self,
+        terms: &Terms,
+        live: &Live,
+        b: usize,
+        vals: &[F128],
+        is_repeat: bool,
+        lo_tmp: &mut Vec<F64>,
+        hi_tmp: &mut Vec<F64>,
+    ) {
+        let range = self.blocks.len();
+        let rel = b - self.blocks.start;
+        for (p, (pattern, dot)) in live.patterns.iter().zip(&mut self.dots).enumerate() {
+            if !is_repeat {
+                *dot = None;
+            }
+            if pattern.active[b] {
+                self.q[p * range + rel] = *dot.get_or_insert_with(|| pattern.low.dot_f128(vals));
+            }
+        }
+        if !live.rings.is_empty() {
+            match terms.low_vars {
+                6 => self.feed_rings::<8>(live, b, vals, is_repeat, lo_tmp, hi_tmp),
+                7 => self.feed_rings::<16>(live, b, vals, is_repeat, lo_tmp, hi_tmp),
+                8 => self.feed_rings::<32>(live, b, vals, is_repeat, lo_tmp, hi_tmp),
+                9 => self.feed_rings::<64>(live, b, vals, is_repeat, lo_tmp, hi_tmp),
+                _ => self.feed_rings::<128>(live, b, vals, is_repeat, lo_tmp, hi_tmp),
+            }
+        }
+    }
+
+    fn feed_rings<const CHUNKS: usize>(
+        &mut self,
+        live: &Live,
+        b: usize,
+        vals: &[F128],
+        is_repeat: bool,
+        lo_tmp: &mut Vec<F64>,
+        hi_tmp: &mut Vec<F64>,
+    ) {
+        if !is_repeat {
+            self.flush_both_rings();
+        }
+        let mut unpacked = false;
+        let mut cols_lo = [[0u8; BF_ROWS]; CHUNKS];
+        let mut cols_hi = [[0u8; BF_ROWS]; CHUNKS];
+        for (((ring, fold_lo), fold_hi), mass) in live
+            .rings
+            .iter()
+            .zip(&mut self.folds_lo)
+            .zip(&mut self.folds_hi)
+            .zip(&mut self.masses)
+        {
+            let e_hi = ring.e_hi[b];
+            if e_hi == F128::ZERO {
+                continue;
+            }
+            *mass += e_hi;
+            if fold_lo.is_none() {
+                if !unpacked {
+                    if lo_tmp.len() < vals.len() {
+                        lo_tmp.resize(vals.len(), F64::ZERO);
+                        hi_tmp.resize(vals.len(), F64::ZERO);
+                    }
+                    unpack_f128_limbs_avx512(vals, &mut lo_tmp[..vals.len()], &mut hi_tmp[..vals.len()]);
+                    for (col, group) in cols_lo.iter_mut().zip(lo_tmp[..vals.len()].as_chunks::<8>().0) {
+                        bit_transpose_64bytes(&primitives::cast_slice::<F64, [u8; 64]>(group)[0], col);
+                    }
+                    for (col, group) in cols_hi.iter_mut().zip(hi_tmp[..vals.len()].as_chunks::<8>().0) {
+                        bit_transpose_64bytes(&primitives::cast_slice::<F64, [u8; 64]>(group)[0], col);
+                    }
+                    unpacked = true;
+                }
+                let mut flo = [F128::ZERO; BF_ROWS];
+                let mut fhi = [F128::ZERO; BF_ROWS];
+                ring.fold.fold_columns(&cols_lo, &mut flo);
+                ring.fold.fold_columns(&cols_hi, &mut fhi);
+                *fold_lo = Some(flo);
+                *fold_hi = Some(fhi);
+            }
+        }
+    }
+
+    fn finish(mut self, terms: &Terms, live: &Live, row: &mut [F128]) {
+        if !live.rings.is_empty() {
+            self.flush_both_rings();
+        }
+        let mine = &self.blocks;
+        for (pattern, q) in live.patterns.iter().zip(self.q.chunks_exact(mine.len())) {
+            for &c in &pattern.claims {
+                let range = terms.ranges[c].start.max(mine.start)..terms.ranges[c].end.min(mine.end);
+                if range.is_empty() {
+                    continue;
+                }
+                let gamma = &terms.gamma(c)[range.clone()];
+                let q = &q[range.start - mine.start..range.end - mine.start];
+                let ((g8, g_r), (q8, q_r)) = (gamma.as_chunks::<8>(), q.as_chunks::<8>());
+                let sum = g8.iter().zip(q8).fold(Acc8::ZERO, |mut acc, (g, q)| {
+                    acc ^= msg_lone8_ext(g, q);
+                    acc
+                });
+                row[c] += g_r.iter().zip(q_r).fold(sum.reduce(), |sum, (&g, &q)| sum + g * q);
+            }
+        }
+        for ((ring, sig_lo), sig_hi) in live
+            .rings
+            .iter()
+            .zip(self.sigmas_lo.as_chunks::<BF_ROWS>().0.iter())
+            .zip(self.sigmas_hi.as_chunks::<BF_ROWS>().0.iter())
+        {
+            for ((slot, klo), khi) in row[ring.first..]
+                .iter_mut()
+                .zip(transpose_s_hat(sig_lo))
+                .zip(transpose_s_hat(sig_hi))
+            {
+                *slot += F128::new(klo.0, khi.0);
+            }
+        }
+    }
+}
+
 impl Terms {
     fn n_claims(&self) -> usize {
         self.ranges.len()
@@ -527,6 +782,59 @@ impl Terms {
         rows
     }
 
+    /// Direct L1-hot `F128` projection for `write_pairs`: projects point patterns directly on `&[F128]`
+    /// via `dot_base_f128` (loading `TurboWeights8` ONCE per block, ZERO `limbs` unpack!), and only
+    /// unpacks a single `16 KiB` L1-hot block when a `Ring` claim is actually active (`e_hi[b] != 0`).
+    fn project_rows_f128<'m>(
+        &self,
+        n_lanes: usize,
+        slots: usize,
+        live: impl Fn(usize, usize) -> &'m [bool] + Sync,
+        task: impl Fn(usize, std::ops::Range<usize>, &mut dyn FnMut(usize, usize, &[F128], bool)) + Sync,
+    ) -> Vec<F128> {
+        let n_terms = self.n_terms();
+        let n_blocks = 1usize << (self.lane_vars - self.low_vars);
+        let want = (8 * parallel::num_threads()).div_ceil(n_lanes.max(1));
+        let per = (n_blocks / want.next_power_of_two()).max(SWEEP.min(n_blocks));
+        let n_ranges = n_blocks.div_ceil(per);
+        let parts = parallel::map_collect(n_lanes * n_ranges, |t| {
+            let (lane, k) = (t / n_ranges, t % n_ranges);
+            let blocks = k * per..((k + 1) * per).min(n_blocks);
+            let lives: Vec<Live> = (0..slots).map(|slot| self.live(live(lane, slot))).collect();
+            let mut projections: Vec<Option<ProjectionF128>> = (0..slots).map(|_| None).collect();
+            let mut lo_tmp = Vec::new();
+            let mut hi_tmp = Vec::new();
+            task(lane, blocks.clone(), &mut |slot, b, vals, is_repeat| {
+                let live = &lives[slot];
+                if live.patterns.is_empty() && live.rings.is_empty() {
+                    return;
+                }
+                projections[slot]
+                    .get_or_insert_with(|| ProjectionF128::new(live, blocks.clone()))
+                    .feed_block(self, live, b, vals, is_repeat, &mut lo_tmp, &mut hi_tmp);
+            });
+            projections
+                .into_iter()
+                .zip(&lives)
+                .map(|(p, l)| {
+                    p.map(|p| {
+                        let mut row = vec![F128::ZERO; n_terms];
+                        p.finish(self, l, &mut row);
+                        row
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut rows = vec![F128::ZERO; n_lanes * slots * n_terms];
+        for (t, part) in parts.iter().enumerate() {
+            let lane_rows = rows[t / n_ranges * slots * n_terms..].chunks_exact_mut(n_terms);
+            for (rows, row) in lane_rows.zip(part).filter_map(|(r, p)| Some((r, p.as_ref()?))) {
+                rows.iter_mut().zip(row).for_each(|(r, &p)| *r += p);
+            }
+        }
+        rows
+    }
+
     fn lift(&self, a: &[F128]) -> Vec<F128> {
         let block = 1usize << self.low_vars;
         let rings: Vec<_> = self
@@ -546,14 +854,14 @@ impl Terms {
             })
             .collect();
         let n_patterns = self.patterns.len();
-        let mut gs = uninit_huge_vec::<F128>((1 << (self.lane_vars - self.low_vars)) * n_patterns);
+        let mut gs = primitives::uninit_vec::<F128>((1 << (self.lane_vars - self.low_vars)) * n_patterns);
         parallel::chunks_mut(&mut gs, n_patterns.max(1), |h, row| {
             for (g, pattern) in row.iter_mut().zip(&self.patterns) {
                 g.write(pattern.claims.iter().map(|&c| a[c] * self.gamma(c)[h]).sum());
             }
         });
         let gs = unsafe { assume_init_vec(gs) };
-        let mut b = uninit_huge_vec::<F128>(1 << self.lane_vars);
+        let mut b = primitives::uninit_vec::<F128>(1 << self.lane_vars);
         parallel::chunks_mut(&mut b, block, |h, out| {
             let live = || {
                 self.patterns
@@ -892,7 +1200,6 @@ struct WritePairsScratch {
     sb: Vec<MaybeUninit<F128>>,
     xf: Vec<F128>,
     zeros: Vec<F128>,
-    limbs: [[Vec<F64>; 2]; 3],
 }
 
 impl WritePairsScratch {
@@ -902,11 +1209,10 @@ impl WritePairsScratch {
             sb: Vec::new(),
             xf: Vec::new(),
             zeros: Vec::new(),
-            limbs: std::array::from_fn(|_| [Vec::new(), Vec::new()]),
         }
     }
 
-    fn prepare(&mut self, block: usize, limb_len: usize, active: [bool; 3], need_zeros: bool) {
+    fn prepare(&mut self, block: usize, need_zeros: bool) {
         if self.sa.len() < block {
             self.sa.resize(block, MaybeUninit::uninit());
             self.sb.resize(block, MaybeUninit::uninit());
@@ -914,12 +1220,6 @@ impl WritePairsScratch {
         }
         if need_zeros && self.zeros.len() < block {
             self.zeros.resize(block, F128::ZERO);
-        }
-        for (i, &on) in active.iter().enumerate() {
-            if on && self.limbs[i][0].len() < limb_len {
-                self.limbs[i][0].resize(limb_len, F64::ZERO);
-                self.limbs[i][1].resize(limb_len, F64::ZERO);
-            }
         }
     }
 }
@@ -1045,18 +1345,19 @@ impl LaneRoundsTurbo {
         );
         let use_stream = 2 * n_pairs * len * std::mem::size_of::<F128>() > (32 << 20);
         let (fp, gp) = (parallel::SendPtr(f.as_mut_ptr()), parallel::SendPtr(g.as_mut_ptr()));
+        const F128_SLOTS: usize = 3;
         let live = |m: usize, slot: usize| match slot {
-            0 | 1 => &needs[m * nt..][..nt],
-            _ => &fresh[(2 * m + (slot - 2) / 2) * nt..][..nt],
+            0 => &needs[m * nt..][..nt],
+            1 => &fresh[2 * m * nt..][..nt],
+            _ => &fresh[(2 * m + 1) * nt..][..nt],
         };
-        let rows = terms.project_rows(n_pairs, SLOTS, live, |m, blocks, feed| {
+        let rows = terms.project_rows_f128(n_pairs, F128_SLOTS, live, |m, blocks, feed| {
             let stream = Stream::new();
-            let active = [0, 2, 4].map(|slot| live(m, slot).contains(&true));
+            let active = [0, 1, 2].map(|slot| live(m, slot).contains(&true));
             let need_zeros = 2 * m + 1 >= count;
             TLS_WRITE_PAIRS.with(|cell| {
                 let mut sc = cell.borrow_mut();
-                sc.prepare(block, SWEEP << low, active, need_zeros);
-                let mut tags = [false; SWEEP];
+                sc.prepare(block, need_zeros);
                 let stacked = 2 * m * group..((2 * m + 1) * group).min(self.n_stack);
                 let repeats = |b: usize| {
                     head <= HEAD
@@ -1065,58 +1366,42 @@ impl LaneRoundsTurbo {
                             .all(|l| terms.lane_repeats(l, b..b + 1).first() == Some(&true))
                 };
                 let mut last: Option<(F128, [F128; HEAD])> = None;
-                for start in blocks.clone().step_by(SWEEP) {
-                    let sweep = start..(start + SWEEP).min(blocks.end);
-                    for (k, b) in sweep.clone().enumerate() {
-                        let first = b << low;
-                        let WritePairsScratch { sa, sb, xf, zeros, limbs } = &mut *sc;
-                        let pa = folded.block(2 * m, first, &mut sa[..block]);
-                        let pb: &[F128] = if need_zeros {
-                            &zeros[..block]
+                for b in blocks {
+                    let first = b << low;
+                    let WritePairsScratch { sa, sb, xf, zeros } = &mut *sc;
+                    let pa = folded.block(2 * m, first, &mut sa[..block]);
+                    let pb: &[F128] = if need_zeros {
+                        &zeros[..block]
+                    } else {
+                        folded.block(2 * m + 1, first, &mut sb[..block])
+                    };
+                    unsafe {
+                        let fd = fp.slice(m * len + first, block);
+                        let gd = gp.slice(m * len + first, block);
+                        if use_stream {
+                            stream.copy(fd, pa);
+                            stream.copy(gd, pb);
                         } else {
-                            folded.block(2 * m + 1, first, &mut sb[..block])
-                        };
-                        unsafe {
-                            let fd = fp.slice(m * len + first, block);
-                            let gd = gp.slice(m * len + first, block);
-                            if use_stream {
-                                stream.copy(fd, pa);
-                                stream.copy(gd, pb);
-                            } else {
-                                fd.write_copy_of_slice(pa);
-                                gd.write_copy_of_slice(pb);
-                            }
-                        }
-                        let out_fn = |c: usize| match last {
-                            Some((before, _)) if c + 1 == first => before,
-                            _ => folded.at(2 * m, c),
-                        };
-                        mul_x_block(pa, first, out_fn, &mut xf[..block]);
-                        let words: [F128; HEAD] = xf[..HEAD].try_into().unwrap();
-                        tags[k] = last.is_some_and(|(_, w)| w == words) && repeats(b);
-                        last = Some((pa[block - 1], words));
-                        let off = k << low;
-                        if active[0] {
-                            let [lo, hi] = &mut limbs[0];
-                            unpack_f128_limbs_avx512(&xf[..block], &mut lo[off..], &mut hi[off..]);
-                        }
-                        if active[1] {
-                            let [lo, hi] = &mut limbs[1];
-                            unpack_f128_limbs_avx512(pa, &mut lo[off..], &mut hi[off..]);
-                        }
-                        if active[2] {
-                            let [lo, hi] = &mut limbs[2];
-                            unpack_f128_limbs_avx512(pb, &mut lo[off..], &mut hi[off..]);
+                            fd.write_copy_of_slice(pa);
+                            gd.write_copy_of_slice(pb);
                         }
                     }
-                    let words = sweep.len() << low;
-                    for (idx, &on) in active.iter().enumerate() {
-                        if on {
-                            let slot = 2 * idx;
-                            let t = if slot == 0 { &tags[..sweep.len()] } else { &[] };
-                            feed(slot, start, &sc.limbs[idx][0][..words], t);
-                            feed(slot + 1, start, &sc.limbs[idx][1][..words], t);
-                        }
+                    let out_fn = |c: usize| match last {
+                        Some((before, _)) if c + 1 == first => before,
+                        _ => folded.at(2 * m, c),
+                    };
+                    mul_x_block(pa, first, out_fn, &mut xf[..block]);
+                    let words: [F128; HEAD] = xf[..HEAD].try_into().unwrap();
+                    let is_rep = last.is_some_and(|(_, w)| w == words) && repeats(b);
+                    last = Some((pa[block - 1], words));
+                    if active[0] {
+                        feed(0, b, &xf[..block], is_rep);
+                    }
+                    if active[1] {
+                        feed(1, b, pa, false);
+                    }
+                    if active[2] {
+                        feed(2, b, pb, false);
                     }
                 }
             });
@@ -1128,15 +1413,14 @@ impl LaneRoundsTurbo {
             }
         }
         let (f, g) = unsafe { (assume_init_vec(f), assume_init_vec(g)) };
-        let join = |m: usize, slot: usize, t: usize| {
-            rows[(m * SLOTS + slot) * nt + t] + F128::Y * rows[(m * SLOTS + slot + 1) * nt + t]
-        };
-        let pxf = (0..n_pairs * nt).map(|i| join(i / nt, 0, i % nt)).collect();
+        let pxf = (0..n_pairs * nt)
+            .map(|i| rows[(i / nt * F128_SLOTS) * nt + (i % nt)])
+            .collect();
         let own = (0..fresh.len())
             .filter(|&i| fresh[i])
             .map(|i| {
                 let (l, t) = (i / nt, i % nt);
-                (i, join(l / 2, 2 + 2 * (l % 2), t))
+                (i, rows[(l / 2 * F128_SLOTS + 1 + (l % 2)) * nt + t])
             })
             .collect();
         (Pairs::Stored { f, g, len }, pxf, own)
@@ -1146,16 +1430,10 @@ impl LaneRoundsTurbo {
         let (nt, n_pairs) = (self.n_terms, self.n_lanes.div_ceil(2));
         self.round += 1;
         let weighs = |l: usize, t: usize| self.a.get(l * nt + t).is_some_and(|a| !a.is_zero());
-        let ring = |t: usize| t >= self.terms.n_claims();
-        let weighed: Vec<bool> = (0..nt).map(|t| (0..self.a.len() / nt).any(|l| weighs(l, t))).collect();
         let needs: Vec<bool> = (0..n_pairs * nt)
             .map(|i| {
                 let (m, t) = (i / nt, i % nt);
-                if ring(t) {
-                    weighs(2 * m, t) || weighs(2 * m + 1, t)
-                } else {
-                    weighed[t]
-                }
+                weighs(2 * m, t) || weighs(2 * m + 1, t)
             })
             .collect();
         let (pairs, pxf) = match self.folded.take() {
@@ -1164,7 +1442,7 @@ impl LaneRoundsTurbo {
                 let fresh: Vec<bool> = (0..2 * n_pairs * nt)
                     .map(|i| {
                         let (l, t) = (i / nt, i % nt);
-                        l < self.n_lanes && ring(t) && needs[l / 2 * nt + t] && !weighs(l, t)
+                        l < self.n_lanes && needs[l / 2 * nt + t] && !weighs(l, t)
                     })
                     .collect();
                 let ping = self.round & 1;
@@ -1247,7 +1525,7 @@ impl LaneRoundsTurbo {
         let folded = self.view(&pairs, ch);
         let (len, lb) = (folded.len(), self.lane_block);
         let cols = (1usize << 13).min(lb);
-        let mut lane = uninit_huge_vec::<F128>(len);
+        let mut lane = primitives::uninit_vec::<F128>(len);
         {
             let (low, high) = lane.split_at_mut(lb);
             parallel::chunks_mut(low, cols, |t, out| {
@@ -1357,7 +1635,7 @@ impl Dense {
         let alpha8 = F128x8::splat(alpha);
         let beta8 = F128x8::splat(beta);
         let f = &self.f;
-        let mut next = uninit_huge_vec::<F128>((n_cols + 1) * pairs);
+        let mut next = primitives::uninit_vec::<F128>((n_cols + 1) * pairs);
         parallel::chunks_mut(&mut next, per * pairs, |t, out| {
             let first = t * per;
             let out = mul_x_strided(f, s, 2, first, out);
@@ -1394,7 +1672,7 @@ impl Dense {
         });
         let next = unsafe { assume_init_vec(next) };
         let w = &self.w;
-        let mut next_w = uninit_huge_vec::<F128>(w.len() / 2);
+        let mut next_w = primitives::uninit_vec::<F128>(w.len() / 2);
         parallel::chunks_mut(&mut next_w, ROUND_CHUNK, |i, out| {
             let at = 2 * i * ROUND_CHUNK..2 * (i * ROUND_CHUNK + out.len());
             fold_adjacent(out, &w[at], alpha);
@@ -1558,7 +1836,13 @@ impl LigeroWitness {
     }
 }
 
-fn ligero_commit_ext(poly: &[F128], log_msg_cols: usize, log_num_interleaved: usize, log_inv_rate: usize) -> LigeroWitness {
+fn ligero_commit_ext(
+    poly: &[F128],
+    log_msg_cols: usize,
+    log_num_interleaved: usize,
+    log_inv_rate: usize,
+    reuse: &mut Option<Vec<MaybeUninit<F64>>>,
+) -> LigeroWitness {
     let ntt = AdditiveNttF64::standard(log_msg_cols + log_inv_rate);
     let msg_cols = 1usize << log_msg_cols;
     let num_interleaved = 1usize << log_num_interleaved;
@@ -1567,7 +1851,7 @@ fn ligero_commit_ext(poly: &[F128], log_msg_cols: usize, log_num_interleaved: us
     let builder = TurboMerkleBuilder::new(block_len, row_words, row_words);
     let on_rows = |row, rows: &[F64]| builder.absorb(row, rows);
     let poly_f64: &[F64] = unsafe { std::slice::from_raw_parts(poly.as_ptr().cast(), 2 * poly.len()) };
-    let codeword = encode_interleaved_thp(&ntt, poly_f64, row_words, log_inv_rate, &on_rows);
+    let codeword = encode_interleaved_reusing(&ntt, poly_f64, row_words, log_inv_rate, &on_rows, reuse);
     let tree = builder.finish();
     LigeroWitness {
         ntt,
@@ -1712,7 +1996,7 @@ fn induce_basis_auto(log_msg_cols: usize, log_inv_rate: usize, queries: &[usize]
     for &(p, _) in &nonzeros {
         occupied[p >> log_window] = true;
     }
-    let mut stage = uninit_huge_vec::<F128>(1 << log_d);
+    let mut stage = primitives::uninit_vec::<F128>(1 << log_d);
     let stage_ptr = parallel::SendPtr(stage.as_mut_ptr());
     parallel::for_each_chunk(occupied.len(), |first, end| {
         let mut data = vec![F128::ZERO; window];
@@ -1774,7 +2058,7 @@ fn induce_basis_auto(log_msg_cols: usize, log_inv_rate: usize, queries: &[usize]
         }
     }
 
-    let mut kept = uninit_huge_vec::<F128>(n_keep);
+    let mut kept = primitives::uninit_vec::<F128>(n_keep);
     let kept_ptr = parallel::SendPtr(kept.as_mut_ptr().cast::<F128>());
     parallel::for_each_chunk(window / strip, |first, end| {
         let (mut sum, mut tile) = (vec![F128::ZERO; rows * strip], vec![F128::ZERO; rows * strip]);
@@ -2104,7 +2388,9 @@ pub fn open_commitment_turbo_raw(
         let tc = Instant::now();
         let p_high = p.split_off(1 << mu);
         let k_next = level_shapes.ks[level + 1];
-        let wtns_next = ligero_commit_ext(&p, mu - k_next, k_next, config.log_inv_rates[level + 1]);
+        let mut no_reuse = None;
+        let reuse = if level == 0 { &mut ws.l1_codeword_buf } else { &mut no_reuse };
+        let wtns_next = ligero_commit_ext(&p, mu - k_next, k_next, config.log_inv_rates[level + 1], reuse);
         ps.add_root(&wtns_next.root());
         ps.add_scalars(&p_high);
         t_commit += tc.elapsed().as_secs_f64() * 1e3;
@@ -2169,8 +2455,14 @@ pub fn open_commitment_turbo_raw(
                 rows
             }
             None => {
-                let (rows, paths) = wtns_prev.as_ref().unwrap().open(&queries);
+                let prev = wtns_prev.take().unwrap();
+                let (rows, paths) = prev.open(&queries);
                 ps.hint_merkle(paths);
+                if level == 1 {
+                    if let Some(buf) = prev.codeword.into_uninit_buf() {
+                        ws.l1_codeword_buf = Some(buf);
+                    }
+                }
                 rows
             }
         };
