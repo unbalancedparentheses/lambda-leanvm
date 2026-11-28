@@ -1587,6 +1587,8 @@ thread_local! {
         core::cell::RefCell::new(AdvanceScratch::new());
     static TLS_LOCAL4: core::cell::RefCell<Vec<E256x4>> =
         core::cell::RefCell::new(vec![E256x4::ZERO; 4 * ROW_CHUNKS]);
+    static TLS_KY_QUAD: core::cell::RefCell<Vec<E256x4>> =
+        core::cell::RefCell::new(vec![E256x4::ZERO; 4 * 80]);
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
@@ -2093,8 +2095,142 @@ mod skip_gfni_256 {
             Self { mats }
         }
 
+        /// Paired 2-halves evaluator: shares all `44 × 32 = 1,408` `vpbroadcastq` matrix loads across
+        /// BOTH `half = 0` and `half = 1` (16 ZMM accs = 8 outputs × 2 halves -> 0 register spills!).
+        #[inline(always)]
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe fn eval_both_halves_65(
+            &self,
+            plo0: &[__m512i; 22],
+            phi0: &[__m512i; 22],
+            llo0: &[u8; 22],
+            lhi0: &[u8; 22],
+            plo1: &[__m512i; 22],
+            phi1: &[__m512i; 22],
+            llo1: &[u8; 22],
+            lhi1: &[u8; 22],
+            out16_0: &mut [E256x4; 16],
+            out16_1: &mut [E256x4; 16],
+        ) -> (E256, E256) {
+            unsafe {
+                let zero = _mm512_setzero_si512();
+                let mut out_p0 = [zero; 32];
+                let mut out_p1 = [zero; 32];
+                for q in 0..4 {
+                    let o0 = q * 8;
+                    let mut acc0 = [zero; 8];
+                    let mut acc1 = [zero; 8];
+                    for t in (0..22).step_by(2) {
+                        let (a0, a1) = (plo0[t], plo0[t + 1]);
+                        let (b0, b1) = (plo1[t], plo1[t + 1]);
+                        let (m0, m1) = (&self.mats[t], &self.mats[t + 1]);
+                        for o in 0..8 {
+                            let mv0 = splat(m0[o0 + o]);
+                            let mv1 = splat(m1[o0 + o]);
+                            let g00 = _mm512_gf2p8affine_epi64_epi8::<0>(a0, mv0);
+                            let g01 = _mm512_gf2p8affine_epi64_epi8::<0>(a1, mv1);
+                            acc0[o] = _mm512_ternarylogic_epi64::<0x96>(acc0[o], g00, g01);
+                            let g10 = _mm512_gf2p8affine_epi64_epi8::<0>(b0, mv0);
+                            let g11 = _mm512_gf2p8affine_epi64_epi8::<0>(b1, mv1);
+                            acc1[o] = _mm512_ternarylogic_epi64::<0x96>(acc1[o], g10, g11);
+                        }
+                    }
+                    for t in (0..22).step_by(2) {
+                        let (a0, a1) = (phi0[t], phi0[t + 1]);
+                        let (b0, b1) = (phi1[t], phi1[t + 1]);
+                        let (m0, m1) = (&self.mats[22 + t], &self.mats[22 + t + 1]);
+                        for o in 0..8 {
+                            let mv0 = splat(m0[o0 + o]);
+                            let mv1 = splat(m1[o0 + o]);
+                            let g00 = _mm512_gf2p8affine_epi64_epi8::<0>(a0, mv0);
+                            let g01 = _mm512_gf2p8affine_epi64_epi8::<0>(a1, mv1);
+                            acc0[o] = _mm512_ternarylogic_epi64::<0x96>(acc0[o], g00, g01);
+                            let g10 = _mm512_gf2p8affine_epi64_epi8::<0>(b0, mv0);
+                            let g11 = _mm512_gf2p8affine_epi64_epi8::<0>(b1, mv1);
+                            acc1[o] = _mm512_ternarylogic_epi64::<0x96>(acc1[o], g10, g11);
+                        }
+                    }
+                    for o in 0..8 {
+                        out_p0[o0 + o] = acc0[o];
+                        out_p1[o0 + o] = acc1[o];
+                    }
+                }
+                let idx_0123 = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
+                let idx_4567 = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
+                for (out_planes, out16) in [(&out_p0, out16_0), (&out_p1, out16_1)] {
+                    let mut w = [[zero; 8]; 4];
+                    for q in 0..4 {
+                        let grp: [__m512i; 8] = core::array::from_fn(|k| out_planes[8 * q + k]);
+                        w[q] = byte_planes_to_words_512(&grp);
+                    }
+                    for r in 0..8 {
+                        let lo01 = _mm512_unpacklo_epi64(w[0][r], w[1][r]);
+                        let hi01 = _mm512_unpackhi_epi64(w[0][r], w[1][r]);
+                        let lo23 = _mm512_unpacklo_epi64(w[2][r], w[3][r]);
+                        let hi23 = _mm512_unpackhi_epi64(w[2][r], w[3][r]);
+                        _mm512_storeu_si512(
+                            out16[2 * r].c0.as_mut_ptr().cast(),
+                            _mm512_permutex2var_epi64(lo01, idx_0123, hi01),
+                        );
+                        _mm512_storeu_si512(
+                            out16[2 * r].c1.as_mut_ptr().cast(),
+                            _mm512_permutex2var_epi64(lo23, idx_0123, hi23),
+                        );
+                        _mm512_storeu_si512(
+                            out16[2 * r + 1].c0.as_mut_ptr().cast(),
+                            _mm512_permutex2var_epi64(lo01, idx_4567, hi01),
+                        );
+                        _mm512_storeu_si512(
+                            out16[2 * r + 1].c1.as_mut_ptr().cast(),
+                            _mm512_permutex2var_epi64(lo23, idx_4567, hi23),
+                        );
+                    }
+                }
+                let eval_last = |last_lo: &[u8; 22], last_hi: &[u8; 22]| -> E256 {
+                    let mut acc_last = [zero; 4];
+                    for t in 0..22 {
+                        let b = last_lo[t];
+                        if b != 0 {
+                            let bv = _mm512_set1_epi8(b as i8);
+                            let mp = self.mats[t].as_ptr();
+                            for q in 0..4 {
+                                let mv = _mm512_loadu_si512(mp.add(8 * q).cast());
+                                acc_last[q] = _mm512_xor_si512(
+                                    acc_last[q],
+                                    _mm512_gf2p8affine_epi64_epi8::<0>(bv, mv),
+                                );
+                            }
+                        }
+                    }
+                    for t in 0..22 {
+                        let b = last_hi[t];
+                        if b != 0 {
+                            let bv = _mm512_set1_epi8(b as i8);
+                            let mp = self.mats[22 + t].as_ptr();
+                            for q in 0..4 {
+                                let mv = _mm512_loadu_si512(mp.add(8 * q).cast());
+                                acc_last[q] = _mm512_xor_si512(
+                                    acc_last[q],
+                                    _mm512_gf2p8affine_epi64_epi8::<0>(bv, mv),
+                                );
+                            }
+                        }
+                    }
+                    let mut out_bytes = [0u8; 32];
+                    for q in 0..4 {
+                        let v8 = _mm512_cvtepi64_epi8(acc_last[q]);
+                        let w64 = _mm_cvtsi128_si64(v8) as u64;
+                        out_bytes[8 * q..8 * (q + 1)].copy_from_slice(&w64.to_le_bytes());
+                    }
+                    E256::from_le_bytes(&out_bytes)
+                };
+                (eval_last(llo0, lhi0), eval_last(llo1, lhi1))
+            }
+        }
+
         /// Evaluate all 65 slots `(0..64 -> 16 E256x4 chunks, slot 64 -> 1 E256)` directly from
         /// the 44 native byte-planes `(lo[0..22], hi[0..22])` and slot-64 bytes `(lo64, hi64)`!
+        #[allow(dead_code)]
         #[inline(always)]
         pub unsafe fn eval_half_65(
             &self,
@@ -2327,7 +2463,10 @@ mod skip_gfni_256 {
                 if sw.active_rows.is_empty() {
                     return;
                 }
-                let mut out16 = [E256x4::ZERO; 16];
+                let mut plo_both = [[z0; 22]; 2];
+                let mut phi_both = [[z0; 22]; 2];
+                let mut llo_both = [[0u8; 22]; 2];
+                let mut lhi_both = [[0u8; 22]; 2];
                 for half in 0..2 {
                     for m in 0..RESIDUES {
                         self.acc_lo[m] = [z0; HALF_SLOTS];
@@ -2391,14 +2530,32 @@ mod skip_gfni_256 {
                     }
                     let (planes_lo, last_lo) = Self::reconstruct_half_planes(&self.acc_lo);
                     let (planes_hi, last_hi) = Self::reconstruct_half_planes(&self.acc_hi);
-                    let v_last = ev.eval_half_65(&planes_lo, &planes_hi, &last_lo, &last_hi, &mut out16);
-                    let eq_h = eq_halves[half];
-                    let eq4 = E256x4::splat(eq_h);
-                    for c in 0..16 {
-                        acc4[c].mul_acc(eq4, out16[c]);
-                    }
-                    *acc_last += eq_h * v_last;
+                    plo_both[half] = planes_lo;
+                    phi_both[half] = planes_hi;
+                    llo_both[half] = last_lo;
+                    lhi_both[half] = last_hi;
                 }
+                let mut out16_0 = [E256x4::ZERO; 16];
+                let mut out16_1 = [E256x4::ZERO; 16];
+                let (v_last0, v_last1) = ev.eval_both_halves_65(
+                    &plo_both[0],
+                    &phi_both[0],
+                    &llo_both[0],
+                    &lhi_both[0],
+                    &plo_both[1],
+                    &phi_both[1],
+                    &llo_both[1],
+                    &lhi_both[1],
+                    &mut out16_0,
+                    &mut out16_1,
+                );
+                let eq4_0 = E256x4::splat(eq_halves[0]);
+                let eq4_1 = E256x4::splat(eq_halves[1]);
+                for c in 0..16 {
+                    acc4[c].mul_acc(eq4_0, out16_0[c]);
+                    acc4[c].mul_acc(eq4_1, out16_1[c]);
+                }
+                *acc_last += eq_halves[0] * v_last0 + eq_halves[1] * v_last1;
             }
         }
 
@@ -2927,6 +3084,188 @@ pub(crate) fn apply_gfni_32x32_64_x2(
         }
         store_planes(&out0, row0);
         store_planes(&out1, row1);
+    }
+}
+
+/// Exact inverse of `byte_planes_to_words_512`: converts 8 ZMMs `w[0..8]` (where `w[r]` holds
+/// the 8 contiguous `u64` words of elements `8*r..8*r+7`) into 8 ZMM byte planes `[b0..b7]`
+/// (where byte `i in 0..64` of `b[k]` is byte `k` of element `i`)! Pure AVX-512BW, 0 memory ops!
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw"
+))]
+#[inline(always)]
+unsafe fn words_to_byte_planes_512(
+    w: &[core::arch::x86_64::__m512i; 8],
+) -> [core::arch::x86_64::__m512i; 8] {
+    use core::arch::x86_64::*;
+    unsafe {
+        let lo = transpose_lanes_512([w[0], w[2], w[4], w[6]]);
+        let hi = transpose_lanes_512([w[1], w[3], w[5], w[7]]);
+        // Within each 128-bit lane `L`, `u[k]` holds `[e_{2k}, e_{2k+1}]` of lane `L`.
+        let u = [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]];
+        let l01 = _mm512_unpacklo_epi8(u[0], u[1]);
+        let h01 = _mm512_unpackhi_epi8(u[0], u[1]);
+        let l23 = _mm512_unpacklo_epi8(u[2], u[3]);
+        let h23 = _mm512_unpackhi_epi8(u[2], u[3]);
+        let l45 = _mm512_unpacklo_epi8(u[4], u[5]);
+        let h45 = _mm512_unpackhi_epi8(u[4], u[5]);
+        let l67 = _mm512_unpacklo_epi8(u[6], u[7]);
+        let h67 = _mm512_unpackhi_epi8(u[6], u[7]);
+
+        let a0 = _mm512_unpacklo_epi8(l01, h01);
+        let a1 = _mm512_unpackhi_epi8(l01, h01);
+        let b0 = _mm512_unpacklo_epi8(l23, h23);
+        let b1 = _mm512_unpackhi_epi8(l23, h23);
+        let c0 = _mm512_unpacklo_epi8(l45, h45);
+        let c1 = _mm512_unpackhi_epi8(l45, h45);
+        let d0 = _mm512_unpacklo_epi8(l67, h67);
+        let d1 = _mm512_unpackhi_epi8(l67, h67);
+
+        let ab0 = _mm512_unpacklo_epi32(a0, b0);
+        let ab1 = _mm512_unpackhi_epi32(a0, b0);
+        let cd0 = _mm512_unpacklo_epi32(c0, d0);
+        let cd1 = _mm512_unpackhi_epi32(c0, d0);
+
+        let ab2 = _mm512_unpacklo_epi32(a1, b1);
+        let ab3 = _mm512_unpackhi_epi32(a1, b1);
+        let cd2 = _mm512_unpacklo_epi32(c1, d1);
+        let cd3 = _mm512_unpackhi_epi32(c1, d1);
+
+        [
+            _mm512_unpacklo_epi64(ab0, cd0),
+            _mm512_unpackhi_epi64(ab0, cd0),
+            _mm512_unpacklo_epi64(ab1, cd1),
+            _mm512_unpackhi_epi64(ab1, cd1),
+            _mm512_unpacklo_epi64(ab2, cd2),
+            _mm512_unpackhi_epi64(ab2, cd2),
+            _mm512_unpacklo_epi64(ab3, cd3),
+            _mm512_unpackhi_epi64(ab3, cd3),
+        ]
+    }
+}
+
+/// Direct-SoA paired 2-row `32x32` AVX-512 `GFNI` linear map directly on `[E256x4; 16]`
+/// (zero `transpose_bytes16x16_256` & zero AoS<->SoA round-trips across 6.29M L0 WHIR rows!).
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "gfni"
+))]
+pub(crate) fn apply_gfni_32x32_64_x2_soa(
+    mats: &[[u64; 32]; 32],
+    row0: &mut [E256x4; 16],
+    row1: &mut [E256x4; 16],
+) {
+    use core::arch::x86_64::*;
+    unsafe {
+        let idx_even = _mm512_set_epi64(14, 12, 10, 8, 6, 4, 2, 0);
+        let idx_odd = _mm512_set_epi64(15, 13, 11, 9, 7, 5, 3, 1);
+        let idx_0123 = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
+        let idx_4567 = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
+        let zero = _mm512_setzero_si512();
+
+        #[inline(always)]
+        unsafe fn load_soa_planes(
+            row: &[E256x4; 16],
+            idx_even: __m512i,
+            idx_odd: __m512i,
+        ) -> [__m512i; 32] {
+            unsafe {
+                let z = _mm512_setzero_si512();
+                let mut w = [[z; 8]; 4];
+                for r in 0..8 {
+                    let va_c0 = _mm512_loadu_si512(row[2 * r].c0.as_ptr().cast());
+                    let va_c1 = _mm512_loadu_si512(row[2 * r].c1.as_ptr().cast());
+                    let vb_c0 = _mm512_loadu_si512(row[2 * r + 1].c0.as_ptr().cast());
+                    let vb_c1 = _mm512_loadu_si512(row[2 * r + 1].c1.as_ptr().cast());
+                    w[0][r] = _mm512_permutex2var_epi64(va_c0, idx_even, vb_c0);
+                    w[1][r] = _mm512_permutex2var_epi64(va_c0, idx_odd, vb_c0);
+                    w[2][r] = _mm512_permutex2var_epi64(va_c1, idx_even, vb_c1);
+                    w[3][r] = _mm512_permutex2var_epi64(va_c1, idx_odd, vb_c1);
+                }
+                let mut planes = [z; 32];
+                for q in 0..4 {
+                    let bp = words_to_byte_planes_512(&w[q]);
+                    for k in 0..8 {
+                        planes[8 * q + k] = bp[k];
+                    }
+                }
+                planes
+            }
+        }
+
+        #[inline(always)]
+        unsafe fn store_soa_planes(
+            out_planes: &[__m512i; 32],
+            row: &mut [E256x4; 16],
+            idx_0123: __m512i,
+            idx_4567: __m512i,
+        ) {
+            unsafe {
+                let z = _mm512_setzero_si512();
+                let mut w = [[z; 8]; 4];
+                for q in 0..4 {
+                    let grp: [__m512i; 8] = core::array::from_fn(|k| out_planes[8 * q + k]);
+                    w[q] = byte_planes_to_words_512(&grp);
+                }
+                for r in 0..8 {
+                    let lo01 = _mm512_unpacklo_epi64(w[0][r], w[1][r]);
+                    let hi01 = _mm512_unpackhi_epi64(w[0][r], w[1][r]);
+                    let lo23 = _mm512_unpacklo_epi64(w[2][r], w[3][r]);
+                    let hi23 = _mm512_unpackhi_epi64(w[2][r], w[3][r]);
+                    _mm512_storeu_si512(
+                        row[2 * r].c0.as_mut_ptr().cast(),
+                        _mm512_permutex2var_epi64(lo01, idx_0123, hi01),
+                    );
+                    _mm512_storeu_si512(
+                        row[2 * r].c1.as_mut_ptr().cast(),
+                        _mm512_permutex2var_epi64(lo23, idx_0123, hi23),
+                    );
+                    _mm512_storeu_si512(
+                        row[2 * r + 1].c0.as_mut_ptr().cast(),
+                        _mm512_permutex2var_epi64(lo01, idx_4567, hi01),
+                    );
+                    _mm512_storeu_si512(
+                        row[2 * r + 1].c1.as_mut_ptr().cast(),
+                        _mm512_permutex2var_epi64(lo23, idx_4567, hi23),
+                    );
+                }
+            }
+        }
+
+        let in0 = load_soa_planes(row0, idx_even, idx_odd);
+        let in1 = load_soa_planes(row1, idx_even, idx_odd);
+        let mut out0 = [zero; 32];
+        let mut out1 = [zero; 32];
+        for q in 0..4 {
+            let o0 = 8 * q;
+            let mut acc0 = [zero; 8];
+            let mut acc1 = [zero; 8];
+            for t in (0..32).step_by(2) {
+                let (x00, x01) = (in0[t], in0[t + 1]);
+                let (x10, x11) = (in1[t], in1[t + 1]);
+                let (m0, m1) = (&mats[t], &mats[t + 1]);
+                for o in 0..8 {
+                    let mv0 = _mm512_set1_epi64(m0[o0 + o] as i64);
+                    let mv1 = _mm512_set1_epi64(m1[o0 + o] as i64);
+                    let g00 = _mm512_gf2p8affine_epi64_epi8::<0>(x00, mv0);
+                    let g01 = _mm512_gf2p8affine_epi64_epi8::<0>(x01, mv1);
+                    acc0[o] = _mm512_ternarylogic_epi64::<0x96>(acc0[o], g00, g01);
+                    let g10 = _mm512_gf2p8affine_epi64_epi8::<0>(x10, mv0);
+                    let g11 = _mm512_gf2p8affine_epi64_epi8::<0>(x11, mv1);
+                    acc1[o] = _mm512_ternarylogic_epi64::<0x96>(acc1[o], g10, g11);
+                }
+            }
+            for o in 0..8 {
+                out0[o0 + o] = acc0[o];
+                out1[o0 + o] = acc1[o];
+            }
+        }
+        store_soa_planes(&out0, row0, idx_0123, idx_4567);
+        store_soa_planes(&out1, row1, idx_0123, idx_4567);
     }
 }
 
@@ -3583,7 +3922,7 @@ pub fn eq_table_lsb(pt: &[E256]) -> Vec<E256> {
 #[inline(always)]
 fn fold_row_2(dst: &mut [E256x4], r0: &[E256x4], r1: &[E256x4], chal: E256) {
     let c4 = E256x4::splat(chal);
-    for c in 0..ROW_CHUNKS {
+    for c in 0..dst.len() {
         let a = r0[c];
         dst[c] = a.mul_acc(a.add(r1[c]), c4);
     }
@@ -3594,7 +3933,7 @@ fn fold_row_4(dst: &mut [E256x4], r: [&[E256x4]; 4], eq_hi: [E256; 3]) {
     let e1 = E256x4::splat(eq_hi[0]);
     let e2 = E256x4::splat(eq_hi[1]);
     let e3 = E256x4::splat(eq_hi[2]);
-    for c in 0..ROW_CHUNKS {
+    for c in 0..dst.len() {
         let a = r[0][c];
         let mut acc = E256x4Acc::zero();
         acc.mul_acc(a.add(r[1][c]), e1);
@@ -3926,51 +4265,128 @@ pub fn prove_layer_hc2(
                         let seg = task / n_quads_seg;
                         let q_idx = task % n_quads_seg;
                         let seg_src_base = seg * rows_per_seg;
-                        TLS_LOCAL4.with(|l4_cell| {
-                            let mut local4 = l4_cell.borrow_mut();
-                            for k in 0..4 {
-                                let out_row = &mut local4[k * ROW_CHUNKS..(k + 1) * ROW_CHUNKS];
-                                let in_base = seg_src_base + (4 * q_idx + k) * factor;
-                                if factor == 2 {
-                                    let r0 = &src[in_base * ROW_CHUNKS..(in_base + 1) * ROW_CHUNKS];
-                                    let r1 = &src[(in_base + 1) * ROW_CHUNKS..(in_base + 2) * ROW_CHUNKS];
-                                    fold_row_2(out_row, r0, r1, bound[0]);
-                                } else {
-                                    let rs = core::array::from_fn(|m| {
-                                        &src[(in_base + m) * ROW_CHUNKS..(in_base + m + 1) * ROW_CHUNKS]
-                                    });
-                                    fold_row_4(out_row, rs, [eq_fold[1], eq_fold[2], eq_fold[3]]);
+                        let rnd = get_round(seg);
+                        let qs = if rnd.alpha4.is_some() {
+                            // `ky`-tiled L1d-resident `pass_fold`: `4 * 80 * 128 B = 40.96 KiB < 48 KiB` L1d!
+                            // Zero L2 evictions between `fold_row_{2,4}`, `quad_sums`, and `dst` write-out!
+                            TLS_KY_QUAD.with(|ky_cell| {
+                                let mut ky_quad = ky_cell.borrow_mut();
+                                let mut s0 = E256x4Acc::zero();
+                                let mut s1 = E256x4Acc::zero();
+                                let mut s2 = E256x4Acc::zero();
+                                let mut s3 = E256x4Acc::zero();
+                                let mut s4 = E256x4Acc::zero();
+                                let mut s5 = E256x4Acc::zero();
+                                let mut s6 = E256x4Acc::zero();
+                                let mut s7 = E256x4Acc::zero();
+                                let dst_row_base = seg * next_rows_per_seg + 4 * q_idx;
+                                for ky in 0..5 {
+                                    let base = 80 * ky;
+                                    for k in 0..4 {
+                                        let out_row = &mut ky_quad[k * 80..(k + 1) * 80];
+                                        let in_base = seg_src_base + (4 * q_idx + k) * factor;
+                                        if factor == 2 {
+                                            let r0 = &src[in_base * ROW_CHUNKS + base..in_base * ROW_CHUNKS + base + 80];
+                                            let r1 = &src[(in_base + 1) * ROW_CHUNKS + base..(in_base + 1) * ROW_CHUNKS + base + 80];
+                                            fold_row_2(out_row, r0, r1, bound[0]);
+                                        } else {
+                                            let rs = core::array::from_fn(|m| {
+                                                let off = (in_base + m) * ROW_CHUNKS + base;
+                                                &src[off..off + 80]
+                                            });
+                                            fold_row_4(out_row, rs, [eq_fold[1], eq_fold[2], eq_fold[3]]);
+                                        }
+                                    }
+                                    let r_refs = [
+                                        &ky_quad[0..80],
+                                        &ky_quad[80..160],
+                                        &ky_quad[160..240],
+                                        &ky_quad[240..320],
+                                    ];
+                                    let tl = &rnd.tlin4[base..base + 80];
+                                    RoundE256::acc_cyclic_fq(r_refs[0], r_refs[1], tl, 0, &mut s0, &mut s1);
+                                    RoundE256::acc_cyclic_fq(r_refs[2], r_refs[3], tl, 0, &mut s2, &mut s3);
+                                    RoundE256::acc_cyclic_fq(r_refs[1], r_refs[3], tl, 0, &mut s4, &mut s6);
+                                    RoundE256::acc_cyclic_q02_q0123(r_refs, 0, &mut s5, &mut s7);
+                                    unsafe {
+                                        for k in 0..4 {
+                                            let dst_off = (dst_row_base + k) * ROW_CHUNKS + base;
+                                            let src_p = ky_quad.as_ptr().add(k * 80);
+                                            if next_rows_per_seg >= 512 {
+                                                stream_copy_u64(
+                                                    ptr_dst.as_ptr().add(dst_off).cast::<u64>(),
+                                                    src_p.cast::<u64>(),
+                                                    80 * 16,
+                                                );
+                                            } else {
+                                                core::ptr::copy_nonoverlapping(
+                                                    src_p,
+                                                    ptr_dst.as_ptr().add(dst_off),
+                                                    80,
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
-                            }
-                            let r_refs = [
-                                &local4[0..ROW_CHUNKS],
-                                &local4[ROW_CHUNKS..2 * ROW_CHUNKS],
-                                &local4[2 * ROW_CHUNKS..3 * ROW_CHUNKS],
-                                &local4[3 * ROW_CHUNKS..4 * ROW_CHUNKS],
-                            ];
-                            let qs = get_round(seg).quad_sums(r_refs);
-                            let seg_w = if seg == 0 { seg0_w } else { seg1_w };
-                            let eq_w = seg_w * eq_quads_base[q_idx];
-                            for k in 0..8 {
-                                acc[k] += eq_w * qs[k];
-                            }
-                            let dst_off = (seg * next_rows_per_seg + 4 * q_idx) * ROW_CHUNKS;
-                            unsafe {
-                                if next_rows_per_seg >= 512 {
-                                    stream_copy_u64(
-                                        ptr_dst.as_ptr().add(dst_off).cast::<u64>(),
-                                        local4.as_ptr().cast::<u64>(),
-                                        4 * ROW_CHUNKS * 16,
-                                    );
-                                } else {
-                                    core::ptr::copy_nonoverlapping(
-                                        local4.as_ptr(),
-                                        ptr_dst.as_ptr().add(dst_off),
-                                        4 * ROW_CHUNKS,
-                                    );
+                                [
+                                    s0.hsum() + rnd.c_row,
+                                    s1.hsum(),
+                                    s2.hsum() + rnd.c_row,
+                                    s3.hsum(),
+                                    s4.hsum() + rnd.c_row,
+                                    s5.hsum(),
+                                    s6.hsum(),
+                                    s7.hsum(),
+                                ]
+                            })
+                        } else {
+                            TLS_LOCAL4.with(|l4_cell| {
+                                let mut local4 = l4_cell.borrow_mut();
+                                for k in 0..4 {
+                                    let out_row = &mut local4[k * ROW_CHUNKS..(k + 1) * ROW_CHUNKS];
+                                    let in_base = seg_src_base + (4 * q_idx + k) * factor;
+                                    if factor == 2 {
+                                        let r0 = &src[in_base * ROW_CHUNKS..(in_base + 1) * ROW_CHUNKS];
+                                        let r1 = &src[(in_base + 1) * ROW_CHUNKS..(in_base + 2) * ROW_CHUNKS];
+                                        fold_row_2(out_row, r0, r1, bound[0]);
+                                    } else {
+                                        let rs = core::array::from_fn(|m| {
+                                            &src[(in_base + m) * ROW_CHUNKS..(in_base + m + 1) * ROW_CHUNKS]
+                                        });
+                                        fold_row_4(out_row, rs, [eq_fold[1], eq_fold[2], eq_fold[3]]);
+                                    }
                                 }
-                            }
-                        });
+                                let r_refs = [
+                                    &local4[0..ROW_CHUNKS],
+                                    &local4[ROW_CHUNKS..2 * ROW_CHUNKS],
+                                    &local4[2 * ROW_CHUNKS..3 * ROW_CHUNKS],
+                                    &local4[3 * ROW_CHUNKS..4 * ROW_CHUNKS],
+                                ];
+                                let qs = rnd.quad_sums(r_refs);
+                                let dst_off = (seg * next_rows_per_seg + 4 * q_idx) * ROW_CHUNKS;
+                                unsafe {
+                                    if next_rows_per_seg >= 512 {
+                                        stream_copy_u64(
+                                            ptr_dst.as_ptr().add(dst_off).cast::<u64>(),
+                                            local4.as_ptr().cast::<u64>(),
+                                            4 * ROW_CHUNKS * 16,
+                                        );
+                                    } else {
+                                        core::ptr::copy_nonoverlapping(
+                                            local4.as_ptr(),
+                                            ptr_dst.as_ptr().add(dst_off),
+                                            4 * ROW_CHUNKS,
+                                        );
+                                    }
+                                }
+                                qs
+                            })
+                        };
+                        let seg_w = if seg == 0 { seg0_w } else { seg1_w };
+                        let eq_w = seg_w * eq_quads_base[q_idx];
+                        for k in 0..8 {
+                            acc[k] += eq_w * qs[k];
+                        }
                         acc
                     },
                 )
@@ -4475,6 +4891,19 @@ mod tests {
             apply_gfni_32x32_64_x2(&mats, &mut r0_pair, &mut r1_pair);
             assert_eq!(r0_single, r0_pair, "apply_gfni_32x32_64_x2 row0 mismatch!");
             assert_eq!(r1_single, r1_pair, "apply_gfni_32x32_64_x2 row1 mismatch!");
+
+            // Also verify Direct-SoA `apply_gfni_32x32_64_x2_soa` matches bit-exact!
+            let mut r0_in: Vec<E256> = (0..64).map(|_| rand_e256(&mut seed)).collect();
+            let mut r1_in: Vec<E256> = (0..64).map(|_| rand_e256(&mut seed)).collect();
+            let mut r0_soa: [E256x4; 16] = core::array::from_fn(|c| E256x4::from_slice(&r0_in[c * 4..]));
+            let mut r1_soa: [E256x4; 16] = core::array::from_fn(|c| E256x4::from_slice(&r1_in[c * 4..]));
+            apply_gfni_32x32_64(&mats, &mut r0_in);
+            apply_gfni_32x32_64(&mats, &mut r1_in);
+            apply_gfni_32x32_64_x2_soa(&mats, &mut r0_soa, &mut r1_soa);
+            for c in 0..16 {
+                assert_eq!(r0_soa[c].to_array(), r0_in[c * 4..c * 4 + 4], "apply_gfni_32x32_64_x2_soa row0 mismatch at chunk {c}");
+                assert_eq!(r1_soa[c].to_array(), r1_in[c * 4..c * 4 + 4], "apply_gfni_32x32_64_x2_soa row1 mismatch at chunk {c}");
+            }
         }
     }
 }

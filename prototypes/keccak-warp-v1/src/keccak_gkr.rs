@@ -1216,6 +1216,32 @@ pub struct Deg3Msg {
 }
 
 impl Deg3Msg {
+    /// Exact char-2 `eq(r_k, x) * Q(x)` factorization (`HyperWarpV6Opts.lean::polyFromEqFactored`):
+    /// reconstructs `Deg3Msg { g0, gx, gx1 }` from ONLY `(q0, q2)` of `Q(x) = q0 + q1*x + q2*x^2`
+    /// where `P(x) = eq_scalar * ((1 + r_k) + x) * Q(x)` and `P(0) + P(1) = claim`!
+    #[inline(always)]
+    pub fn from_eq_factored_q0_q2(
+        eq_scalar: E256,
+        r_k: E256,
+        claim: E256,
+        q0: E256,
+        q2: E256,
+    ) -> Self {
+        let one_p_r = E256::ONE + r_k;
+        let c0 = eq_scalar * one_p_r * q0;
+        let denom = eq_scalar * r_k;
+        let q_at_1 = (claim + c0) * denom.inv();
+        let q1 = q_at_1 + q0 + q2;
+        let c2 = eq_scalar * (one_p_r * q2 + q1);
+        let c3 = eq_scalar * q2;
+        let c1 = claim + c2 + c3;
+        // Evaluate `P(t) = c0 + t*(c1 + t*(c2 + t*c3))` at `t = 0, x, x+1` (zero multiplications!).
+        let gx = c0 + (c1 + (c2 + c3.times_x()).times_x()).times_x();
+        let mul_x1 = |v: E256| v.times_x() + v;
+        let gx1 = c0 + mul_x1(c1 + mul_x1(c2 + mul_x1(c3)));
+        Self { g0: c0, gx, gx1 }
+    }
+
     /// Evaluate unique degree-3 polynomial `g(t)` with `g(0)=g0, g(1)=claim+g0, g(x)=gx, g(x+1)=gx1` at `r`.
     /// Uses precomputed exact barycentric / Newton coefficients over `{0, 1, x, x+1}`!
     pub fn eval(&self, claim: E256, r: E256) -> E256 {
@@ -1722,29 +1748,134 @@ fn accum_transposed_m4ri8(
 ))]
 #[inline(always)]
 fn build_gfni_eq64_mats(eq: &[E256], mats: &mut [[u64; 32]; 8]) {
+    use core::arch::x86_64::*;
     let take = eq.len();
-    for bg in 0..8 {
-        let base = 8 * bg;
-        if base >= take {
-            mats[bg] = [0u64; 32];
-            continue;
-        }
-        let mut raw = [[0u8; 32]; 8];
-        for i in 0..8 {
-            if base + i < take {
-                raw[i] = eq[base + i].to_le_bytes();
+    unsafe {
+        let idx = _mm512_loadu_si512(GFNI_TRANSPOSE_PERM_IDX.as_ptr().cast());
+        let eye_rev = _mm512_set1_epi64(0x0102_0408_1020_4080u64 as i64);
+        for bg in 0..8 {
+            let base = 8 * bg;
+            if base >= take {
+                mats[bg] = [0u64; 32];
+                continue;
+            }
+            let mut limbs = [[0u64; 8]; 4];
+            let cnt = (take - base).min(8);
+            for i in 0..cnt {
+                let e = eq[base + i];
+                limbs[0][i] = e.c0.c0;
+                limbs[1][i] = e.c0.c1;
+                limbs[2][i] = e.c1.c0;
+                limbs[3][i] = e.c1.c1;
+            }
+            let dst = mats[bg].as_mut_ptr();
+            for q in 0..4 {
+                let v = _mm512_loadu_si512(limbs[q].as_ptr().cast());
+                let gathered = _mm512_permutexvar_epi8(idx, v);
+                let transposed = _mm512_gf2p8affine_epi64_epi8::<0>(eye_rev, gathered);
+                _mm512_storeu_si512(dst.add(8 * q).cast(), transposed);
             }
         }
-        for ob in 0..32 {
-            let mut m = 0u64;
-            for t in 0..8 {
-                let mut row = 0u8;
-                for i in 0..8 {
-                    row |= ((raw[i][ob] >> t) & 1) << i;
+    }
+}
+
+/// Paired 2-column `accum_transposed_gfni` sharing all `8 × 32 = 256` `vpbroadcastq` matrix loads!
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni"
+))]
+#[inline(always)]
+fn accum_transposed_gfni_x2(
+    acc0: &mut [core::arch::x86_64::__m512i; 32],
+    acc1: &mut [core::arch::x86_64::__m512i; 32],
+    col0: &mut [u64; 64],
+    col1: &mut [u64; 64],
+    mats: &[[u64; 32]; 8],
+) {
+    use core::arch::x86_64::*;
+    crate::keccak_gkr_hc2::transpose64(col0);
+    crate::keccak_gkr_hc2::transpose64(col1);
+    const DEINT_8X8: [u8; 64] = {
+        let mut t = [0u8; 64];
+        let mut bg = 0;
+        while bg < 8 {
+            let mut j = 0;
+            while j < 8 {
+                t[8 * bg + j] = (8 * j + bg) as u8;
+                j += 1;
+            }
+            bg += 1;
+        }
+        t
+    };
+    unsafe {
+        #[inline(always)]
+        unsafe fn col_to_bp(col: &[u64; 64], perm: __m512i) -> [__m512i; 8] {
+            unsafe {
+                #[inline(always)]
+                unsafe fn tl(x: [__m512i; 4]) -> [__m512i; 4] {
+                    unsafe {
+                        let t0 = _mm512_shuffle_i64x2::<0b01_00_01_00>(x[0], x[1]);
+                        let t1 = _mm512_shuffle_i64x2::<0b11_10_11_10>(x[0], x[1]);
+                        let t2 = _mm512_shuffle_i64x2::<0b01_00_01_00>(x[2], x[3]);
+                        let t3 = _mm512_shuffle_i64x2::<0b11_10_11_10>(x[2], x[3]);
+                        [
+                            _mm512_shuffle_i64x2::<0b10_00_10_00>(t0, t2),
+                            _mm512_shuffle_i64x2::<0b11_01_11_01>(t0, t2),
+                            _mm512_shuffle_i64x2::<0b10_00_10_00>(t1, t3),
+                            _mm512_shuffle_i64x2::<0b11_01_11_01>(t1, t3),
+                        ]
+                    }
                 }
-                m |= (row as u64) << (8 * (7 - t));
+                let u: [__m512i; 8] = core::array::from_fn(|k| {
+                    _mm512_permutexvar_epi8(perm, _mm512_loadu_si512(col.as_ptr().add(8 * k).cast()))
+                });
+                let a0 = _mm512_unpacklo_epi64(u[0], u[1]);
+                let a1 = _mm512_unpackhi_epi64(u[0], u[1]);
+                let a2 = _mm512_unpacklo_epi64(u[2], u[3]);
+                let a3 = _mm512_unpackhi_epi64(u[2], u[3]);
+                let a4 = _mm512_unpacklo_epi64(u[4], u[5]);
+                let a5 = _mm512_unpackhi_epi64(u[4], u[5]);
+                let a6 = _mm512_unpacklo_epi64(u[6], u[7]);
+                let a7 = _mm512_unpackhi_epi64(u[6], u[7]);
+                let ev = tl([a0, a2, a4, a6]);
+                let od = tl([a1, a3, a5, a7]);
+                [ev[0], od[0], ev[1], od[1], ev[2], od[2], ev[3], od[3]]
             }
-            mats[bg][ob] = m;
+        }
+        let perm = _mm512_loadu_si512(DEINT_8X8.as_ptr().cast());
+        let bp0 = col_to_bp(col0, perm);
+        let bp1 = col_to_bp(col1, perm);
+        for q in 0..4 {
+            let o0 = 8 * q;
+            let mut s0: [__m512i; 8] = core::array::from_fn(|o| acc0[o0 + o]);
+            let mut s1: [__m512i; 8] = core::array::from_fn(|o| acc1[o0 + o]);
+            for bg in (0..8).step_by(2) {
+                let (x00, x01) = (bp0[bg], bp0[bg + 1]);
+                let (x10, x11) = (bp1[bg], bp1[bg + 1]);
+                let (m0, m1) = (&mats[bg], &mats[bg + 1]);
+                for o in 0..8 {
+                    let mv0 = _mm512_set1_epi64(m0[o0 + o] as i64);
+                    let mv1 = _mm512_set1_epi64(m1[o0 + o] as i64);
+                    s0[o] = _mm512_ternarylogic_epi64::<0x96>(
+                        s0[o],
+                        _mm512_gf2p8affine_epi64_epi8::<0>(x00, mv0),
+                        _mm512_gf2p8affine_epi64_epi8::<0>(x01, mv1),
+                    );
+                    s1[o] = _mm512_ternarylogic_epi64::<0x96>(
+                        s1[o],
+                        _mm512_gf2p8affine_epi64_epi8::<0>(x10, mv0),
+                        _mm512_gf2p8affine_epi64_epi8::<0>(x11, mv1),
+                    );
+                }
+            }
+            for o in 0..8 {
+                acc0[o0 + o] = s0[o];
+                acc1[o0 + o] = s1[o];
+            }
         }
     }
 }
@@ -1912,16 +2043,30 @@ fn fold_perm_bits_mid_and_out(
                                 cols64[out_count + lane][t] = row[SLOT_MID_BASE + lane].0;
                             }
                         }
-                        for lane in 0..out_count {
+                        let mut lane = 0usize;
+                        while lane + 1 < out_count {
+                            let (a0, a1) = o_acc.split_at_mut(lane + 1);
+                            let (c0, c1) = cols64.split_at_mut(lane + 1);
+                            accum_transposed_gfni_x2(&mut a0[lane], &mut a1[0], &mut c0[lane], &mut c1[0], &mats);
+                            lane += 2;
+                        }
+                        if lane < out_count {
                             accum_transposed_gfni(&mut o_acc[lane], &mut cols64[lane], &mats);
                         }
-                        for lane in 0..25 {
-                            accum_transposed_gfni(
-                                &mut m_acc[lane],
-                                &mut cols64[out_count + lane],
+                        let mut lane = 0usize;
+                        while lane + 1 < 25 {
+                            let (a0, a1) = m_acc.split_at_mut(lane + 1);
+                            let (c0, c1) = cols64.split_at_mut(out_count + lane + 1);
+                            accum_transposed_gfni_x2(
+                                &mut a0[lane],
+                                &mut a1[0],
+                                &mut c0[out_count + lane],
+                                &mut c1[0],
                                 &mats,
                             );
+                            lane += 2;
                         }
+                        accum_transposed_gfni(&mut m_acc[24], &mut cols64[out_count + 24], &mats);
                         off += take;
                     }
                     (m_acc, o_acc, mats, cols64)
@@ -2096,11 +2241,21 @@ fn fold_pack_bits_1024(view: WitnessView<'_>, eq_pack: &[E256]) -> Vec<[E256; 64
                                 }
                             }
                         }
+                        let mut prev_nz: Option<usize> = None;
                         for idx in 0..1024 {
                             if any_mask[idx] != 0 {
                                 used_mask[idx] |= any_mask[idx];
-                                accum_transposed_gfni(&mut acc[idx], &mut tile_cols[idx], &mats);
+                                if let Some(p_idx) = prev_nz.take() {
+                                    let (a0, a1) = acc.split_at_mut(idx);
+                                    let (c0, c1) = tile_cols.split_at_mut(idx);
+                                    accum_transposed_gfni_x2(&mut a0[p_idx], &mut a1[0], &mut c0[p_idx], &mut c1[0], &mats);
+                                } else {
+                                    prev_nz = Some(idx);
+                                }
                             }
+                        }
+                        if let Some(p_idx) = prev_nz {
+                            accum_transposed_gfni(&mut acc[p_idx], &mut tile_cols[p_idx], &mats);
                         }
                         tile_off += tile_len;
                     }
@@ -2315,6 +2470,7 @@ fn prove_keccak_gkr_mode_view(
     }
 
     // 3. Initial Half-0 (`mid_state`) & Half-1 (`output_state`) claims in ONE single witness pass!
+    let t_init_fold = std::time::Instant::now();
     let mut r_perm_init = r_pack.clone();
     r_perm_init.extend_from_slice(&r_inpack);
     let eq_perm_init = eq_table_e256(&r_perm_init);
@@ -2324,6 +2480,7 @@ fn prove_keccak_gkr_mode_view(
     };
     let (mid_bits_32, out_bits_init) =
         fold_perm_bits_mid_and_out(view, &eq_perm_init, out_base_slot, out_slot_cnt);
+    let dt_init_fold = t_init_fold.elapsed();
 
     // `A_lane[l] = eq_mid_lane[l]` for `l < 25` else `0`; `B_lane[l] = sum_z eq_mid_bit[z] * mid_bits_32[l][z]`
     let mut a_lane: Vec<E256> = (0..32)
@@ -2859,10 +3016,19 @@ fn prove_keccak_gkr_mode_view(
 
     // 6. Terminal 10-round degree-2 sumcheck reducing `claim_cur` over `(i: 4b, seg: 1b, lane: 5b)`
     //    at fixed `r_end_pack` (MSB-first, reversing `r_cur_lsb[..b - 4]`) to `s_end[0..64]`!
+    let t_end_fold = std::time::Instant::now();
     let r_end_seg = r_cur_lsb[b - 4];
     let r_end_pack: Vec<E256> = r_cur_lsb[..b - 4].iter().rev().copied().collect();
     let eq_end_pack = eq_table_e256(&r_end_pack);
     let mut t_bits = fold_pack_bits_1024(view, &eq_end_pack);
+    if b >= 18 && std::env::var_os("KWARP_PROF").is_some() {
+        eprintln!(
+            "    [PROF GKR-FOLDS b={}] init_fold={:.1}ms end_fold={:.1}ms",
+            b,
+            dt_init_fold.as_secs_f64() * 1e3,
+            t_end_fold.elapsed().as_secs_f64() * 1e3
+        );
+    }
 
     // Build `u_tab[1024]` and `v_tab[1024]`? Wait: `lambda_end` depends on `z`!
     // Look at the sum:
@@ -3509,6 +3675,38 @@ impl RingSwitchLut {
             }
             for v in row1.iter_mut() {
                 *v = self.apply(*v);
+            }
+        }
+    }
+
+    /// Paired 2-row `Phi` directly in `E256x4` SoA layout (`[E256x4; 16]`, zero AoS<->SoA round-trips!).
+    #[inline(always)]
+    pub fn apply_row64_x2_soa_in_place(&self, row0: &mut [E256x4; 16], row1: &mut [E256x4; 16]) {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "gfni"
+        ))]
+        {
+            crate::keccak_gkr_hc2::apply_gfni_32x32_64_x2_soa(&self.gfni_mats, row0, row1);
+            return;
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "gfni"
+        )))]
+        {
+            for r in [row0, row1] {
+                for chunk in r.iter_mut() {
+                    let mut arr = chunk.to_array();
+                    for v in &mut arr {
+                        *v = self.apply(*v);
+                    }
+                    *chunk = E256x4::from_array(arr);
+                }
             }
         }
     }
@@ -4319,6 +4517,106 @@ impl DirectL0WeightEval {
         for k in 0..4 {
             row[WIRE_SLOTS[k]] += w0[k];
             row[WIRE_SLOTS[4 + k]] += w1[k];
+        }
+    }
+
+    #[inline(always)]
+    fn fill_pre_rs_x4(&self, t: usize, mp: E256, ep: E256, row: &mut [E256x4; 16]) {
+        let mp4 = E256x4::splat(mp);
+        let ep4 = E256x4::splat(ep);
+        if self.same_mid_out_p {
+            for c in 0..16 {
+                let mut acc = E256x4Acc::zero();
+                acc.mul_acc(ep4, self.end_s4[c]);
+                if self.mid_nz[c] {
+                    acc.mul_acc(mp4, self.mid_s4[c]);
+                }
+                row[c] = acc.finish();
+            }
+        } else {
+            let op4 = E256x4::splat(self.eq_out_p.as_ref().unwrap().at(t));
+            for c in 0..16 {
+                let mut acc = E256x4Acc::zero();
+                acc.mul_acc(ep4, self.end_s4[c]);
+                if self.mid_nz[c] {
+                    acc.mul_acc(mp4, self.mid_s4[c]);
+                }
+                if self.out_nz[c] {
+                    acc.mul_acc(op4, self.out_s4[c]);
+                }
+                row[c] = acc.finish();
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn add_slot_x4(row: &mut [E256x4; 16], slot: usize, v: E256) {
+        let c = slot >> 2;
+        let l = slot & 3;
+        row[c].c0[l] += v.c0;
+        row[c].c1[l] += v.c1;
+    }
+
+    #[inline(always)]
+    fn apply_sparse_shift_wire_x4_val(&self, es: E256, es_next: E256, ew: E256, row: &mut [E256x4; 16]) {
+        let sh_vals = self
+            .w_shift4
+            .mul(E256x4::from_array([es, es, es_next, es_next]))
+            .to_array();
+        Self::add_slot_x4(row, SLOT_PREV0, sh_vals[0]);
+        Self::add_slot_x4(row, SLOT_PREV1, sh_vals[1]);
+        Self::add_slot_x4(row, SLOT_OUT0, sh_vals[2]);
+        Self::add_slot_x4(row, SLOT_OUT1, sh_vals[3]);
+        let ew4 = E256x4::splat(ew);
+        let w0 = ew4.mul(self.g_we_scaled4[0]).to_array();
+        let w1 = ew4.mul(self.g_we_scaled4[1]).to_array();
+        for k in 0..4 {
+            Self::add_slot_x4(row, WIRE_SLOTS[k], w0[k]);
+            Self::add_slot_x4(row, WIRE_SLOTS[4 + k], w1[k]);
+        }
+    }
+
+    /// Compute TWO 64-slot dense weight rows (`t0`, `t1`) directly into `E256x4` SoA layout
+    /// (zero AoS<->SoA round-trips + shared GFNI `32x32` broadcasts + batched AVX-512 `es_next`!).
+    #[inline(always)]
+    pub fn build_dense_row_2x_x4(
+        &self,
+        t0: usize,
+        t1: usize,
+        row0: &mut [E256x4; 16],
+        row1: &mut [E256x4; 16],
+    ) {
+        let [mp0, ep0, es0, ew0] = self.eval_eq4(t0);
+        let [mp1, ep1, es1, ew1] = self.eval_eq4(t1);
+        let hi_b = self.eq_sh_p.lo_bits;
+        let lo_m = self.eq_sh_p.lo_mask;
+        let (h0, l0) = if t0 + 1 < self.n_perms {
+            (self.eq_sh_p.hi[(t0 + 1) >> hi_b], self.eq_sh_p.lo[(t0 + 1) & lo_m])
+        } else {
+            (E256::ZERO, E256::ZERO)
+        };
+        let (h1, l1) = if t1 + 1 < self.n_perms {
+            (self.eq_sh_p.hi[(t1 + 1) >> hi_b], self.eq_sh_p.lo[(t1 + 1) & lo_m])
+        } else {
+            (E256::ZERO, E256::ZERO)
+        };
+        let es_next_pair = E256x4::from_array([h0, h1, E256::ZERO, E256::ZERO])
+            .mul(E256x4::from_array([l0, l1, E256::ZERO, E256::ZERO]))
+            .to_array();
+        self.fill_pre_rs_x4(t0, mp0, ep0, row0);
+        self.fill_pre_rs_x4(t1, mp1, ep1, row1);
+        self.rs_lut.apply_row64_x2_soa_in_place(row0, row1);
+        self.apply_sparse_shift_wire_x4_val(es0, es_next_pair[0], ew0, row0);
+        self.apply_sparse_shift_wire_x4_val(es1, es_next_pair[1], ew1, row1);
+    }
+
+    /// Compute ONE 64-slot dense weight row (`t`) directly into `E256x4` SoA layout.
+    #[inline(always)]
+    pub fn build_dense_row_x4(&self, t: usize, row: &mut [E256x4; 16]) {
+        let mut tmp = [E256::ZERO; SLOTS_PER_PERM];
+        self.build_dense_row(t, &mut tmp);
+        for c in 0..16 {
+            row[c] = E256x4::from_slice(&tmp[c * 4..]);
         }
     }
 
@@ -5467,12 +5765,14 @@ pub fn prove_batched_circuits_with_arena(
     let dt_gkr = t_gkr.elapsed();
 
     // 2. Single `(b + m_log)`-round Direct `leanXMSS` Wiring Zerocheck over `t_tot in 0..2^{b_tot}`!
+    //    Milestone 16: Exact char-2 `eq(r_k, x) * Q(x)` factorization (`poly_from_eq_factored_q0_q2`) +
+    //    Zero-Mul Round 0/1 directly from `K` witness (`16 MiB` `eq_rem1`, `128 MiB` cols instead of `256 MiB`,
+    //    0 `eq_w` folding, 33% fewer `eval_c` evaluations)!
     let t_wire = std::time::Instant::now();
     let r_wire: Vec<E256> = (0..b_tot).map(|_| tr.challenge_e256()).collect();
     let gamma_w = tr.challenge_e256();
     let gw = powers_e256(gamma_w, 6);
 
-    let mut eq_w = eq_table_e256(&r_wire);
     let eval_c = |v: [E256; 8]| -> E256 {
         let [in4, in5, in6, in7, prev0, prev1, s45, s67] = v;
         gw[0] * s45 * (in4 + prev0)
@@ -5481,6 +5781,15 @@ pub fn prove_batched_circuits_with_arena(
             + gw[3] * s67 * (in7 + prev1)
             + gw[4] * s45 * (s45 + E256::ONE)
             + gw[5] * s67 * (s67 + E256::ONE)
+    };
+    let eval_c_quad = |dv: [E256; 8]| -> E256 {
+        let [din4, din5, din6, din7, dprev0, dprev1, ds45, ds67] = dv;
+        gw[0] * ds45 * (din4 + dprev0)
+            + gw[1] * ds45 * (din5 + dprev1)
+            + gw[2] * ds67 * (din6 + dprev0)
+            + gw[3] * ds67 * (din7 + dprev1)
+            + gw[4] * ds45.square()
+            + gw[5] * ds67.square()
     };
 
     let gw4: [E256x4; 6] = core::array::from_fn(|k| E256x4::splat(gw[k]));
@@ -5500,151 +5809,295 @@ pub fn prove_batched_circuits_with_arena(
         out.mul_acc(s67, t67.finish());
         out.finish()
     };
+    let eval_c_quad4 = |dv: [E256x4; 8]| -> E256x4 {
+        let [din4, din5, din6, din7, dprev0, dprev1, ds45, ds67] = dv;
+        let mut t45 = E256x4Acc::zero();
+        t45.mul_acc(gw4[0], din4.add(dprev0));
+        t45.mul_acc(gw4[1], din5.add(dprev1));
+        t45.mul_acc(gw4[4], ds45);
+        let mut t67 = E256x4Acc::zero();
+        t67.mul_acc(gw4[2], din6.add(dprev0));
+        t67.mul_acc(gw4[3], din7.add(dprev1));
+        t67.mul_acc(gw4[5], ds67);
+        let mut out = E256x4Acc::zero();
+        out.mul_acc(ds45, t45.finish());
+        out.mul_acc(ds67, t67.finish());
+        out.finish()
+    };
 
     let mut wire_sc = Vec::with_capacity(b_tot);
     let mut r_wire_prime = Vec::with_capacity(b_tot);
     let mut running = E256::ZERO;
+    let mut eq_scalar = E256::ONE;
     let mut half = n_perms_tot / 2;
 
-    // Round 0 directly on base-field `K` witness rows in ONE single pass over `view` (ZERO `537 MiB`
-    // initial `cols` copy, `E256x4KAcc` + `E256x4Acc` unreduced accumulation!).
-    let mut cols: [Vec<E256>; 8] = if half >= 2048 {
-        let eval_c_k4 = |v: [[K; 4]; 8]| -> E256x4 {
-            let [in4, in5, in6, in7, prev0, prev1, s45, s67] = v;
-            let k0 = core::array::from_fn(|r| s45[r] * (in4[r] + prev0[r]));
-            let k1 = core::array::from_fn(|r| s45[r] * (in5[r] + prev1[r]));
-            let k2 = core::array::from_fn(|r| s67[r] * (in6[r] + prev0[r]));
-            let k3 = core::array::from_fn(|r| s67[r] * (in7[r] + prev1[r]));
-            let k4 = core::array::from_fn(|r| s45[r] * (s45[r] + K::ONE));
-            let k5 = core::array::from_fn(|r| s67[r] * (s67[r] + K::ONE));
-            let mut acc = E256x4KAcc::zero();
-            acc.mul_k4_acc(gw4[0], k0);
-            acc.mul_k4_acc(gw4[1], k1);
-            acc.mul_k4_acc(gw4[2], k2);
-            acc.mul_k4_acc(gw4[3], k3);
-            acc.mul_k4_acc(gw4[4], k4);
-            acc.mul_k4_acc(gw4[5], k5);
-            acc.finish()
-        };
-        let (ew_lo, ew_hi) = eq_w.split_at(half);
-        let (g0, gx, gx1) = ew_lo
+    // Fast eq-factored Round 0 + Round 1 directly from base-field `K` witness (zero 537 MiB or 256 MiB
+    // intermediate `cols`, only `16 MiB` `eq_rem1`, materializes `out_cols` at `n_perms_tot / 4` = `128 MiB`!).
+    let mut cols: [Vec<E256>; 8] = if b_tot >= 14 && half >= 4096 && r_wire[0] != E256::ZERO && r_wire[1] != E256::ZERO {
+        let q_len = n_perms_tot / 4;
+        let eq_rem1 = eq_table_e256(&r_wire[2..]); // length `q_len` (`16 MiB` at `b_tot = 21`!)
+
+        // Round 0: compute `(q0, q2)` using ONLY `eq_rem1` (split into `lo = 0..q_len` and `hi = q_len..2*q_len`).
+        // On every valid row `C(v0) == 0`, so checking 6 `K` ORs skips `q0` E256 multiplies on 100% of rows!
+        let (q0_lo, q0_hi, q2_lo, q2_hi) = eq_rem1
             .par_chunks(4096)
-            .zip(ew_hi.par_chunks(4096))
             .enumerate()
-            .map(|(cid, (el, eh))| {
+            .map(|(cid, er)| {
                 let base = cid * 4096;
-                let mut a0 = E256x4Acc::zero();
-                let mut ax = E256x4Acc::zero();
-                let mut ax1 = E256x4Acc::zero();
+                let mut a0_lo = E256x4Acc::zero();
+                let mut a0_hi = E256x4Acc::zero();
+                let mut a2_lo = E256x4Acc::zero();
+                let mut a2_hi = E256x4Acc::zero();
                 let mut i = 0;
-                while i + 4 <= el.len() {
-                    let e0 = E256x4::from_slice(&el[i..]);
-                    let de = e0.add(E256x4::from_slice(&eh[i..]));
-                    let ex = e0.add(de.times_x());
-                    let ex1 = ex.add(de);
-                    let idx0 = base + i;
-                    let idx1 = idx0 + half;
-                    let mut v0 = [[K::ZERO; 4]; 8];
-                    let mut vx = [[K::ZERO; 4]; 8];
-                    let mut vx1 = [[K::ZERO; 4]; 8];
-                    for r in 0..4 {
-                        let r0 = view.row(idx0 + r);
-                        let r1 = view.row(idx1 + r);
-                        for k in 0..8 {
-                            let s = WIRE_SLOTS[k];
-                            let c0 = r0[s];
-                            let dc = c0 + r1[s];
-                            let cx = c0 + dc.times_x();
-                            v0[k][r] = c0;
-                            vx[k][r] = cx;
-                            vx1[k][r] = cx + dc;
+                while i + 4 <= er.len() {
+                    let e_rem = E256x4::from_slice(&er[i..]);
+                    for seg_half in 0..2 {
+                        let idx0 = base + i + seg_half * q_len;
+                        let idx1 = idx0 + half;
+                        let mut k0_0 = [K::ZERO; 4];
+                        let mut k0_1 = [K::ZERO; 4];
+                        let mut k0_2 = [K::ZERO; 4];
+                        let mut k0_3 = [K::ZERO; 4];
+                        let mut k0_4 = [K::ZERO; 4];
+                        let mut k0_5 = [K::ZERO; 4];
+                        let mut q2_0 = [K::ZERO; 4];
+                        let mut q2_1 = [K::ZERO; 4];
+                        let mut q2_2 = [K::ZERO; 4];
+                        let mut q2_3 = [K::ZERO; 4];
+                        let mut q2_4 = [K::ZERO; 4];
+                        let mut q2_5 = [K::ZERO; 4];
+                        let mut nz0 = 0u64;
+                        let mut nz2 = 0u64;
+                        for r in 0..4 {
+                            let r0 = view.row(idx0 + r);
+                            let r1 = view.row(idx1 + r);
+                            let s45 = r0[WIRE_SLOTS[6]];
+                            let s67 = r0[WIRE_SLOTS[7]];
+                            let s45_1 = r1[WIRE_SLOTS[6]];
+                            let s67_1 = r1[WIRE_SLOTS[7]];
+                            if (s45.0 | s67.0 | s45_1.0 | s67_1.0) == 0 {
+                                continue;
+                            }
+                            let in4 = r0[WIRE_SLOTS[0]];
+                            let in5 = r0[WIRE_SLOTS[1]];
+                            let in6 = r0[WIRE_SLOTS[2]];
+                            let in7 = r0[WIRE_SLOTS[3]];
+                            let p0 = r0[WIRE_SLOTS[4]];
+                            let p1 = r0[WIRE_SLOTS[5]];
+                            let din4 = in4 + r1[WIRE_SLOTS[0]];
+                            let din5 = in5 + r1[WIRE_SLOTS[1]];
+                            let din6 = in6 + r1[WIRE_SLOTS[2]];
+                            let din7 = in7 + r1[WIRE_SLOTS[3]];
+                            let dp0 = p0 + r1[WIRE_SLOTS[4]];
+                            let dp1 = p1 + r1[WIRE_SLOTS[5]];
+                            let ds45 = s45 + s45_1;
+                            let ds67 = s67 + s67_1;
+
+                            if (s45.0 | s67.0 | s45_1.0 | s67_1.0) <= 1 {
+                                let m45 = 0u64.wrapping_sub(s45.0);
+                                let m67 = 0u64.wrapping_sub(s67.0);
+                                let dm45 = 0u64.wrapping_sub(ds45.0);
+                                let dm67 = 0u64.wrapping_sub(ds67.0);
+                                k0_0[r] = K(m45 & (in4.0 ^ p0.0));
+                                k0_1[r] = K(m45 & (in5.0 ^ p1.0));
+                                k0_2[r] = K(m67 & (in6.0 ^ p0.0));
+                                k0_3[r] = K(m67 & (in7.0 ^ p1.0));
+                                nz0 |= k0_0[r].0 | k0_1[r].0 | k0_2[r].0 | k0_3[r].0;
+                                q2_0[r] = K(dm45 & (din4.0 ^ dp0.0));
+                                q2_1[r] = K(dm45 & (din5.0 ^ dp1.0));
+                                q2_2[r] = K(dm67 & (din6.0 ^ dp0.0));
+                                q2_3[r] = K(dm67 & (din7.0 ^ dp1.0));
+                                q2_4[r] = ds45;
+                                q2_5[r] = ds67;
+                                nz2 |= q2_0[r].0 | q2_1[r].0 | q2_2[r].0 | q2_3[r].0 | ds45.0 | ds67.0;
+                            } else {
+                                k0_0[r] = s45 * (in4 + p0);
+                                k0_1[r] = s45 * (in5 + p1);
+                                k0_2[r] = s67 * (in6 + p0);
+                                k0_3[r] = s67 * (in7 + p1);
+                                k0_4[r] = s45 * (s45 + K::ONE);
+                                k0_5[r] = s67 * (s67 + K::ONE);
+                                nz0 |= k0_0[r].0 | k0_1[r].0 | k0_2[r].0 | k0_3[r].0 | k0_4[r].0 | k0_5[r].0;
+                                q2_0[r] = ds45 * (din4 + dp0);
+                                q2_1[r] = ds45 * (din5 + dp1);
+                                q2_2[r] = ds67 * (din6 + dp0);
+                                q2_3[r] = ds67 * (din7 + dp1);
+                                q2_4[r] = ds45 * ds45;
+                                q2_5[r] = ds67 * ds67;
+                                nz2 |= q2_0[r].0 | q2_1[r].0 | q2_2[r].0 | q2_3[r].0 | q2_4[r].0 | q2_5[r].0;
+                            }
+                        }
+                        if nz0 != 0 {
+                            let mut c0_acc = E256x4KAcc::zero();
+                            c0_acc.mul_k4_acc(gw4[0], k0_0);
+                            c0_acc.mul_k4_acc(gw4[1], k0_1);
+                            c0_acc.mul_k4_acc(gw4[2], k0_2);
+                            c0_acc.mul_k4_acc(gw4[3], k0_3);
+                            c0_acc.mul_k4_acc(gw4[4], k0_4);
+                            c0_acc.mul_k4_acc(gw4[5], k0_5);
+                            if seg_half == 0 {
+                                a0_lo.mul_acc(e_rem, c0_acc.finish());
+                            } else {
+                                a0_hi.mul_acc(e_rem, c0_acc.finish());
+                            }
+                        }
+                        if nz2 != 0 {
+                            let mut c2_acc = E256x4KAcc::zero();
+                            c2_acc.mul_k4_acc(gw4[0], q2_0);
+                            c2_acc.mul_k4_acc(gw4[1], q2_1);
+                            c2_acc.mul_k4_acc(gw4[2], q2_2);
+                            c2_acc.mul_k4_acc(gw4[3], q2_3);
+                            c2_acc.mul_k4_acc(gw4[4], q2_4);
+                            c2_acc.mul_k4_acc(gw4[5], q2_5);
+                            if seg_half == 0 {
+                                a2_lo.mul_acc(e_rem, c2_acc.finish());
+                            } else {
+                                a2_hi.mul_acc(e_rem, c2_acc.finish());
+                            }
                         }
                     }
-                    a0.mul_acc(e0, eval_c_k4(v0));
-                    ax.mul_acc(ex, eval_c_k4(vx));
-                    ax1.mul_acc(ex1, eval_c_k4(vx1));
                     i += 4;
                 }
-                (a0.hsum(), ax.hsum(), ax1.hsum())
+                (a0_lo.hsum(), a0_hi.hsum(), a2_lo.hsum(), a2_hi.hsum())
             })
             .reduce(
-                || (E256::ZERO, E256::ZERO, E256::ZERO),
-                |u, v| (u.0 + v.0, u.1 + v.1, u.2 + v.2),
+                || (E256::ZERO, E256::ZERO, E256::ZERO, E256::ZERO),
+                |u, v| (u.0 + v.0, u.1 + v.1, u.2 + v.2, u.3 + v.3),
             );
-        let msg = Deg3Msg { g0, gx, gx1 };
-        tr.absorb_e256(msg.g0);
-        tr.absorb_e256(msg.gx);
-        tr.absorb_e256(msg.gx1);
-        wire_sc.push(msg);
-        let chal = tr.challenge_e256();
-        running = msg.eval(running, chal);
-        r_wire_prime.push(chal);
+        let r1_w = r_wire[1];
+        let one_p_r1 = E256::ONE + r1_w;
+        let q0_r0 = one_p_r1 * q0_lo + r1_w * q0_hi;
+        let q2_r0 = one_p_r1 * q2_lo + r1_w * q2_hi;
+        let msg0 = Deg3Msg::from_eq_factored_q0_q2(eq_scalar, r_wire[0], running, q0_r0, q2_r0);
+        tr.absorb_e256(msg0.g0);
+        tr.absorb_e256(msg0.gx);
+        tr.absorb_e256(msg0.gx1);
+        wire_sc.push(msg0);
+        let chal0 = tr.challenge_e256();
+        running = msg0.eval(running, chal0);
+        r_wire_prime.push(chal0);
+        eq_scalar *= E256::ONE + r_wire[0] + chal0;
 
-        let chal4 = E256x4::splat(chal);
-        let (lo, hi) = eq_w.split_at_mut(half);
-        lo.par_chunks_mut(4096)
-            .zip(hi.par_chunks(4096))
-            .for_each(|(l, h)| {
+        // Round 1: directly from `view` (`K` -> folded Round-0 in registers, using `eq_rem1`!).
+        let chal0_4 = E256x4::splat(chal0);
+        let (q0_r1, q2_r1) = eq_rem1
+            .par_chunks(4096)
+            .enumerate()
+            .map(|(cid, er)| {
+                let base = cid * 4096;
+                let mut a0 = E256x4Acc::zero();
+                let mut a2 = E256x4Acc::zero();
                 let mut i = 0;
-                while i + 4 <= l.len() {
-                    let e0 = E256x4::from_slice(&l[i..]);
-                    let e1 = E256x4::from_slice(&h[i..]);
-                    e0.mul_acc(e0.add(e1), chal4).write_slice(&mut l[i..]);
+                while i + 4 <= er.len() {
+                    let e_rem = E256x4::from_slice(&er[i..]);
+                    let idx0 = base + i;
+                    let idx1 = idx0 + q_len;
+                    let idx2 = idx0 + half;
+                    let idx3 = idx1 + half;
+                    let r0s = [view.row(idx0), view.row(idx0 + 1), view.row(idx0 + 2), view.row(idx0 + 3)];
+                    let r1s = [view.row(idx1), view.row(idx1 + 1), view.row(idx1 + 2), view.row(idx1 + 3)];
+                    let r2s = [view.row(idx2), view.row(idx2 + 1), view.row(idx2 + 2), view.row(idx2 + 3)];
+                    let r3s = [view.row(idx3), view.row(idx3 + 1), view.row(idx3 + 2), view.row(idx3 + 3)];
+                    // Fast sparse-selector check: when `s45` & `s67` are all zero across all 4 rows (`~50%+` of quads!),
+                    // both `eval_c4(v0)` and `eval_c_quad4(dv)` are identically zero!
+                    let mut sel_or = 0u64;
+                    for r in 0..4 {
+                        sel_or |= r0s[r][WIRE_SLOTS[6]].0
+                            | r0s[r][WIRE_SLOTS[7]].0
+                            | r1s[r][WIRE_SLOTS[6]].0
+                            | r1s[r][WIRE_SLOTS[7]].0
+                            | r2s[r][WIRE_SLOTS[6]].0
+                            | r2s[r][WIRE_SLOTS[7]].0
+                            | r3s[r][WIRE_SLOTS[6]].0
+                            | r3s[r][WIRE_SLOTS[7]].0;
+                    }
+                    if sel_or == 0 {
+                        i += 4;
+                        continue;
+                    }
+                    let mut v0 = [E256x4::ZERO; 8];
+                    let mut dv = [E256x4::ZERO; 8];
+                    for k in 0..8 {
+                        let s = WIRE_SLOTS[k];
+                        let b0 = [r0s[0][s], r0s[1][s], r0s[2][s], r0s[3][s]];
+                        let d02 = [b0[0] + r2s[0][s], b0[1] + r2s[1][s], b0[2] + r2s[2][s], b0[3] + r2s[3][s]];
+                        let f0 = E256x4::from_array([
+                            E256::from(b0[0]),
+                            E256::from(b0[1]),
+                            E256::from(b0[2]),
+                            E256::from(b0[3]),
+                        ])
+                        .add(chal0_4.mul_k4(d02));
+
+                        let b1 = [r1s[0][s], r1s[1][s], r1s[2][s], r1s[3][s]];
+                        let d13 = [b1[0] + r3s[0][s], b1[1] + r3s[1][s], b1[2] + r3s[2][s], b1[3] + r3s[3][s]];
+                        let db = [b0[0] + b1[0], b0[1] + b1[1], b0[2] + b1[2], b0[3] + b1[3]];
+                        let dd = [d02[0] + d13[0], d02[1] + d13[1], d02[2] + d13[2], d02[3] + d13[3]];
+                        let df = E256x4::from_array([
+                            E256::from(db[0]),
+                            E256::from(db[1]),
+                            E256::from(db[2]),
+                            E256::from(db[3]),
+                        ])
+                        .add(chal0_4.mul_k4(dd));
+
+                        v0[k] = f0;
+                        dv[k] = df;
+                    }
+                    a0.mul_acc(e_rem, eval_c4(v0));
+                    a2.mul_acc(e_rem, eval_c_quad4(dv));
                     i += 4;
                 }
-            });
-        eq_w.truncate(half);
+                (a0.hsum(), a2.hsum())
+            })
+            .reduce(|| (E256::ZERO, E256::ZERO), |u, v| (u.0 + v.0, u.1 + v.1));
+        let msg1 = Deg3Msg::from_eq_factored_q0_q2(eq_scalar, r_wire[1], running, q0_r1, q2_r1);
+        tr.absorb_e256(msg1.g0);
+        tr.absorb_e256(msg1.gx);
+        tr.absorb_e256(msg1.gx1);
+        wire_sc.push(msg1);
+        let chal1 = tr.challenge_e256();
+        running = msg1.eval(running, chal1);
+        r_wire_prime.push(chal1);
+        eq_scalar *= E256::ONE + r_wire[1] + chal1;
 
-        // Materialize all 8 folded `E256` columns directly at length `half` in ONE parallel pass over `view`!
+        // Materialize all 8 doubly-folded `E256` columns directly at length `q_len = n_perms_tot / 4` (`128 MiB`!)
+        let eq_c01 = eq_table_e256(&[chal0, chal1]);
+        let ec4: [E256x4; 4] = core::array::from_fn(|u| E256x4::splat(eq_c01[u]));
         let mut out_cols: [Vec<E256>; 8] =
-            core::array::from_fn(|_| unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(half) });
+            core::array::from_fn(|_| unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(q_len) });
         let col_ptrs: [usize; 8] = core::array::from_fn(|k| out_cols[k].as_mut_ptr() as usize);
-        let chunk_sz = 4096usize.min(half);
-        let n_chunks = half / chunk_sz;
+        let chunk_sz = 4096usize.min(q_len);
+        let n_chunks = q_len / chunk_sz;
         (0..n_chunks).into_par_iter().for_each(|cid| {
             let base = cid * chunk_sz;
             for i in (0..chunk_sz).step_by(4) {
                 let idx0 = base + i;
-                let idx1 = idx0 + half;
-                let r0s = [
-                    view.row(idx0),
-                    view.row(idx0 + 1),
-                    view.row(idx0 + 2),
-                    view.row(idx0 + 3),
-                ];
-                let r1s = [
-                    view.row(idx1),
-                    view.row(idx1 + 1),
-                    view.row(idx1 + 2),
-                    view.row(idx1 + 3),
-                ];
+                let idx1 = idx0 + q_len;
+                let idx2 = idx0 + half;
+                let idx3 = idx1 + half;
+                let r0s = [view.row(idx0), view.row(idx0 + 1), view.row(idx0 + 2), view.row(idx0 + 3)];
+                let r1s = [view.row(idx1), view.row(idx1 + 1), view.row(idx1 + 2), view.row(idx1 + 3)];
+                let r2s = [view.row(idx2), view.row(idx2 + 1), view.row(idx2 + 2), view.row(idx2 + 3)];
+                let r3s = [view.row(idx3), view.row(idx3 + 1), view.row(idx3 + 2), view.row(idx3 + 3)];
                 for k in 0..8 {
                     let s = WIRE_SLOTS[k];
-                    let c0 = [r0s[0][s], r0s[1][s], r0s[2][s], r0s[3][s]];
-                    let dc = [
-                        c0[0] + r1s[0][s],
-                        c0[1] + r1s[1][s],
-                        c0[2] + r1s[2][s],
-                        c0[3] + r1s[3][s],
-                    ];
-                    let base4 = E256x4::from_array([
-                        E256::from(c0[0]),
-                        E256::from(c0[1]),
-                        E256::from(c0[2]),
-                        E256::from(c0[3]),
-                    ]);
-                    let folded = base4.add(chal4.mul_k4(dc));
+                    let mut acc = E256x4KAcc::zero();
+                    acc.mul_k4_acc(ec4[0], [r0s[0][s], r0s[1][s], r0s[2][s], r0s[3][s]]);
+                    acc.mul_k4_acc(ec4[1], [r1s[0][s], r1s[1][s], r1s[2][s], r1s[3][s]]);
+                    acc.mul_k4_acc(ec4[2], [r2s[0][s], r2s[1][s], r2s[2][s], r2s[3][s]]);
+                    acc.mul_k4_acc(ec4[3], [r3s[0][s], r3s[1][s], r3s[2][s], r3s[3][s]]);
                     let dst = unsafe {
                         core::slice::from_raw_parts_mut(
                             (col_ptrs[k] as *mut E256).add(idx0),
                             4,
                         )
                     };
-                    folded.write_slice(dst);
+                    acc.finish().write_slice(dst);
                 }
             }
         });
-        half /= 2;
+        half = q_len / 2;
         out_cols
     } else {
         core::array::from_fn(|k| {
@@ -5656,52 +6109,57 @@ pub fn prove_batched_circuits_with_arena(
     };
 
     let start_round = wire_sc.len();
-    for _ in start_round..b_tot {
-        let (g0, gx, gx1) = if half >= 2048 {
-            let (ew_lo, ew_hi) = eq_w.split_at(half);
-            ew_lo
-                .par_chunks(4096)
-                .zip(ew_hi.par_chunks(4096))
-                .enumerate()
-                .map(|(cid, (el, eh))| {
-                    let base = cid * 4096;
-                    let mut a0 = E256x4Acc::zero();
-                    let mut ax = E256x4Acc::zero();
-                    let mut ax1 = E256x4Acc::zero();
-                    let mut i = 0;
-                    while i + 4 <= el.len() {
-                        let e0 = E256x4::from_slice(&el[i..]);
-                        let de = e0.add(E256x4::from_slice(&eh[i..]));
-                        let ex = e0.add(de.times_x());
-                        let ex1 = ex.add(de);
-                        let idx0 = base + i;
-                        let idx1 = idx0 + half;
-                        let mut v0 = [E256x4::ZERO; 8];
-                        let mut vx = [E256x4::ZERO; 8];
-                        let mut vx1 = [E256x4::ZERO; 8];
-                        for k in 0..8 {
-                            let c0 = E256x4::from_slice(&cols[k][idx0..]);
-                            let dc = c0.add(E256x4::from_slice(&cols[k][idx1..]));
-                            let cx = c0.add(dc.times_x());
-                            v0[k] = c0;
-                            vx[k] = cx;
-                            vx1[k] = cx.add(dc);
+    for round_idx in start_round..b_tot {
+        let eq_rem = eq_table_e256(&r_wire[round_idx + 1..]);
+        let r_k = r_wire[round_idx];
+        let msg = if eq_scalar * r_k != E256::ZERO {
+            let (q0, q2) = if half >= 2048 {
+                eq_rem
+                    .par_chunks(4096)
+                    .enumerate()
+                    .map(|(cid, er)| {
+                        let base = cid * 4096;
+                        let mut a0 = E256x4Acc::zero();
+                        let mut a2 = E256x4Acc::zero();
+                        let mut i = 0;
+                        while i + 4 <= er.len() {
+                            let e_rem = E256x4::from_slice(&er[i..]);
+                            let idx0 = base + i;
+                            let idx1 = idx0 + half;
+                            let mut v0 = [E256x4::ZERO; 8];
+                            let mut dv = [E256x4::ZERO; 8];
+                            for k in 0..8 {
+                                let c0 = E256x4::from_slice(&cols[k][idx0..]);
+                                let c1 = E256x4::from_slice(&cols[k][idx1..]);
+                                v0[k] = c0;
+                                dv[k] = c0.add(c1);
+                            }
+                            a0.mul_acc(e_rem, eval_c4(v0));
+                            a2.mul_acc(e_rem, eval_c_quad4(dv));
+                            i += 4;
                         }
-                        a0.mul_acc(e0, eval_c4(v0));
-                        ax.mul_acc(ex, eval_c4(vx));
-                        ax1.mul_acc(ex1, eval_c4(vx1));
-                        i += 4;
-                    }
-                    (a0.hsum(), ax.hsum(), ax1.hsum())
-                })
-                .reduce(
-                    || (E256::ZERO, E256::ZERO, E256::ZERO),
-                    |u, v| (u.0 + v.0, u.1 + v.1, u.2 + v.2),
-                )
+                        (a0.hsum(), a2.hsum())
+                    })
+                    .reduce(|| (E256::ZERO, E256::ZERO), |u, v| (u.0 + v.0, u.1 + v.1))
+            } else {
+                let (mut a0, mut a2) = (E256::ZERO, E256::ZERO);
+                for i in 0..half {
+                    let e_rem = eq_rem[i];
+                    let v0: [E256; 8] = core::array::from_fn(|k| cols[k][i]);
+                    let dv: [E256; 8] = core::array::from_fn(|k| v0[k] + cols[k][i + half]);
+                    a0 += e_rem * eval_c(v0);
+                    a2 += e_rem * eval_c_quad(dv);
+                }
+                (a0, a2)
+            };
+            Deg3Msg::from_eq_factored_q0_q2(eq_scalar, r_k, running, q0, q2)
         } else {
+            let one_p_r = E256::ONE + r_k;
             let (mut a0, mut ax, mut ax1) = (E256::ZERO, E256::ZERO, E256::ZERO);
             for i in 0..half {
-                let (e0, e1) = (eq_w[i], eq_w[i + half]);
+                let e_rem = eq_rem[i] * eq_scalar;
+                let e0 = e_rem * one_p_r;
+                let e1 = e_rem * r_k;
                 let de = e0 + e1;
                 let ex = e0 + de.times_x();
                 let ex1 = ex + de;
@@ -5713,9 +6171,8 @@ pub fn prove_batched_circuits_with_arena(
                 ax += ex * eval_c(vx);
                 ax1 += ex1 * eval_c(vx1);
             }
-            (a0, ax, ax1)
+            Deg3Msg { g0: a0, gx: ax, gx1: ax1 }
         };
-        let msg = Deg3Msg { g0, gx, gx1 };
         tr.absorb_e256(msg.g0);
         tr.absorb_e256(msg.gx);
         tr.absorb_e256(msg.gx1);
@@ -5723,25 +6180,15 @@ pub fn prove_batched_circuits_with_arena(
         let chal = tr.challenge_e256();
         running = msg.eval(running, chal);
         r_wire_prime.push(chal);
+        eq_scalar *= E256::ONE + r_k + chal;
 
         let chal4 = E256x4::splat(chal);
         if half >= 4096 {
-            let eq_ptr = eq_w.as_mut_ptr() as usize;
             let col_ptrs: [usize; 8] = core::array::from_fn(|k| cols[k].as_mut_ptr() as usize);
             let n_chunks = half / 4096;
             (0..n_chunks).into_par_iter().for_each(|cid| {
                 let base = cid * 4096;
                 unsafe {
-                    let ep = eq_ptr as *mut E256;
-                    let mut i = 0;
-                    while i < 4096 {
-                        let lo = core::slice::from_raw_parts_mut(ep.add(base + i), 4);
-                        let hi = core::slice::from_raw_parts(ep.add(base + half + i), 4);
-                        let e0 = E256x4::from_slice(lo);
-                        let e1 = E256x4::from_slice(hi);
-                        e0.mul_acc(e0.add(e1), chal4).write_slice(lo);
-                        i += 4;
-                    }
                     for k in 0..8 {
                         let cp = col_ptrs[k] as *mut E256;
                         let mut i = 0;
@@ -5756,15 +6203,10 @@ pub fn prove_batched_circuits_with_arena(
                     }
                 }
             });
-            eq_w.truncate(half);
             for col in &mut cols {
                 col.truncate(half);
             }
         } else {
-            for i in 0..half {
-                eq_w[i] = eq_w[i] + (eq_w[i] + eq_w[i + half]) * chal;
-            }
-            eq_w.truncate(half);
             for col in &mut cols {
                 for i in 0..half {
                     col[i] = col[i] + (col[i] + col[i + half]) * chal;
@@ -5783,7 +6225,7 @@ pub fn prove_batched_circuits_with_arena(
             t_wire.elapsed().as_secs_f64() * 1e3
         );
     }
-    debug_assert_eq!(eq_w[0] * eval_c(wire_evals), running, "batched wire zerocheck mismatch");
+    debug_assert_eq!(eq_scalar * eval_c(wire_evals), running, "batched wire zerocheck mismatch");
     for &e in &wire_evals {
         tr.absorb_e256(e);
     }
@@ -6370,5 +6812,32 @@ mod tests {
         bad_gkr.gkr.layers[7].g_poly[3] += E256::ONE;
         let mut tr_g = Transcript::new(b"test-batched-circuit");
         assert!(verify_batched_circuits(&bad_gkr, b, &pks, &msgs, &mut tr_g).is_err());
+    }
+
+    #[test]
+    fn deg3_from_eq_factored_q0_q2_matches_direct_bit_exact() {
+        let mut s = 0x1616_CAFE_BABE_9999u64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let mut rand_e256 = || E256::from_limbs([next(), next(), next(), next()]);
+        for _ in 0..64 {
+            let eq_scalar = rand_e256();
+            let r_k = rand_e256();
+            let q0 = rand_e256();
+            let q1 = rand_e256();
+            let q2 = rand_e256();
+            let eval_p = |x: E256| eq_scalar * (E256::ONE + r_k + x) * (q0 + x * (q1 + x * q2));
+            let claim = eval_p(E256::ZERO) + eval_p(E256::ONE);
+            let msg = Deg3Msg::from_eq_factored_q0_q2(eq_scalar, r_k, claim, q0, q2);
+            assert_eq!(msg.g0, eval_p(E256::ZERO));
+            assert_eq!(msg.gx, eval_p(E256::from(K::X)));
+            assert_eq!(msg.gx1, eval_p(E256::from(K(3))));
+            let chal = rand_e256();
+            assert_eq!(msg.eval(claim, chal), eval_p(chal));
+        }
     }
 }

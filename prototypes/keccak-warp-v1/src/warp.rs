@@ -361,24 +361,14 @@ pub fn commit_witness_only_with_scratch(
                     .par_chunks_mut(8 * lanes)
                     .zip(dig_sub.par_chunks_mut(8))
                     .enumerate()
-                    .map_init(
-                        || vec![K::ZERO; 8 * lanes],
-                        |tmp, (bid, (cw_grp, dig_grp))| {
-                            let col_base = bid * 8;
-                            let (digs, perms) = crate::keccak384::hash_and_transpose_leaf_384_x8_from_lanes_k(
-                                enc, lanes, msg_len, col_base, tmp,
-                            );
-                            dig_grp.copy_from_slice(&digs);
-                            unsafe {
-                                crate::keccak_gkr_hc2::stream_copy_u64(
-                                    cw_grp.as_mut_ptr().cast::<u64>(),
-                                    tmp.as_ptr().cast::<u64>(),
-                                    8 * lanes,
-                                );
-                            }
-                            perms
-                        },
-                    )
+                    .map(|(bid, (cw_grp, dig_grp))| {
+                        let col_base = bid * 8;
+                        let (digs, perms) = crate::keccak384::hash_and_transpose_leaf_384_x8_from_lanes_k(
+                            enc, lanes, msg_len, col_base, cw_grp,
+                        );
+                        dig_grp.copy_from_slice(&digs);
+                        perms
+                    })
                     .sum();
                 #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
                 unsafe {

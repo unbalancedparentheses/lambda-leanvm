@@ -518,7 +518,9 @@ pub fn hash_and_transpose_leaf_384_x8_from_lanes_k(
                 }
             }
 
-            // 2. AVX-512 8×8 `u64` transpose from the EXACT SAME L1d-hot `zbuf` into `tmp`!
+            // 2. AVX-512 8×8 `u64` transpose from the EXACT SAME L1d-hot `zbuf`:
+            //    stream directly via non-temporal `_mm512_stream_si512` when 64-byte aligned (zero `tmp` copy!).
+            let aligned = ((tp as usize) & 63) == 0;
             let mut lb = 0usize;
             while lb < lanes {
                 let (r0, r1, r2, r3, r4, r5, r6, r7) = (
@@ -549,14 +551,34 @@ pub fn hash_and_transpose_leaf_384_x8_from_lanes_k(
                 let u6 = _mm512_shuffle_i64x2::<0b11_01_11_01>(t4, t6);
                 let u7 = _mm512_shuffle_i64x2::<0b11_01_11_01>(t5, t7);
 
-                _mm512_storeu_si512(tp.add(lb).cast(), _mm512_shuffle_i64x2::<0b10_00_10_00>(u0, u4));
-                _mm512_storeu_si512(tp.add(lanes + lb).cast(), _mm512_shuffle_i64x2::<0b10_00_10_00>(u1, u5));
-                _mm512_storeu_si512(tp.add(2 * lanes + lb).cast(), _mm512_shuffle_i64x2::<0b10_00_10_00>(u2, u6));
-                _mm512_storeu_si512(tp.add(3 * lanes + lb).cast(), _mm512_shuffle_i64x2::<0b10_00_10_00>(u3, u7));
-                _mm512_storeu_si512(tp.add(4 * lanes + lb).cast(), _mm512_shuffle_i64x2::<0b11_01_11_01>(u0, u4));
-                _mm512_storeu_si512(tp.add(5 * lanes + lb).cast(), _mm512_shuffle_i64x2::<0b11_01_11_01>(u1, u5));
-                _mm512_storeu_si512(tp.add(6 * lanes + lb).cast(), _mm512_shuffle_i64x2::<0b11_01_11_01>(u2, u6));
-                _mm512_storeu_si512(tp.add(7 * lanes + lb).cast(), _mm512_shuffle_i64x2::<0b11_01_11_01>(u3, u7));
+                let v0 = _mm512_shuffle_i64x2::<0b10_00_10_00>(u0, u4);
+                let v1 = _mm512_shuffle_i64x2::<0b10_00_10_00>(u1, u5);
+                let v2 = _mm512_shuffle_i64x2::<0b10_00_10_00>(u2, u6);
+                let v3 = _mm512_shuffle_i64x2::<0b10_00_10_00>(u3, u7);
+                let v4 = _mm512_shuffle_i64x2::<0b11_01_11_01>(u0, u4);
+                let v5 = _mm512_shuffle_i64x2::<0b11_01_11_01>(u1, u5);
+                let v6 = _mm512_shuffle_i64x2::<0b11_01_11_01>(u2, u6);
+                let v7 = _mm512_shuffle_i64x2::<0b11_01_11_01>(u3, u7);
+
+                if aligned {
+                    _mm512_stream_si512(tp.add(lb).cast(), v0);
+                    _mm512_stream_si512(tp.add(lanes + lb).cast(), v1);
+                    _mm512_stream_si512(tp.add(2 * lanes + lb).cast(), v2);
+                    _mm512_stream_si512(tp.add(3 * lanes + lb).cast(), v3);
+                    _mm512_stream_si512(tp.add(4 * lanes + lb).cast(), v4);
+                    _mm512_stream_si512(tp.add(5 * lanes + lb).cast(), v5);
+                    _mm512_stream_si512(tp.add(6 * lanes + lb).cast(), v6);
+                    _mm512_stream_si512(tp.add(7 * lanes + lb).cast(), v7);
+                } else {
+                    _mm512_storeu_si512(tp.add(lb).cast(), v0);
+                    _mm512_storeu_si512(tp.add(lanes + lb).cast(), v1);
+                    _mm512_storeu_si512(tp.add(2 * lanes + lb).cast(), v2);
+                    _mm512_storeu_si512(tp.add(3 * lanes + lb).cast(), v3);
+                    _mm512_storeu_si512(tp.add(4 * lanes + lb).cast(), v4);
+                    _mm512_storeu_si512(tp.add(5 * lanes + lb).cast(), v5);
+                    _mm512_storeu_si512(tp.add(6 * lanes + lb).cast(), v6);
+                    _mm512_storeu_si512(tp.add(7 * lanes + lb).cast(), v7);
+                }
                 lb += 8;
             }
             return (out, perms);

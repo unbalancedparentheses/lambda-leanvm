@@ -1352,8 +1352,44 @@ fn butterfly_k_copy(src_lo: &[K], src_hi: &[K], dst_lo: &mut [K], dst_hi: &mut [
 fn butterfly_k_slice(lo: &mut [K], hi: &mut [K], tw: K) {
     let half = lo.len();
     if tw == K::ZERO {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+        if half >= 8 {
+            unsafe {
+                use core::arch::x86_64::*;
+                let mut j = 0;
+                while j + 8 <= half {
+                    let u = _mm512_loadu_si512(lo.as_ptr().add(j).cast());
+                    let v = _mm512_loadu_si512(hi.as_ptr().add(j).cast());
+                    _mm512_storeu_si512(hi.as_mut_ptr().add(j).cast(), _mm512_xor_si512(u, v));
+                    j += 8;
+                }
+                return;
+            }
+        }
         for j in 0..half {
             hi[j] += lo[j];
+        }
+    } else if tw == K::ONE {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+        if half >= 8 {
+            unsafe {
+                use core::arch::x86_64::*;
+                let mut j = 0;
+                while j + 8 <= half {
+                    let u = _mm512_loadu_si512(lo.as_ptr().add(j).cast());
+                    let v = _mm512_loadu_si512(hi.as_ptr().add(j).cast());
+                    let t = _mm512_xor_si512(u, v);
+                    _mm512_storeu_si512(lo.as_mut_ptr().add(j).cast(), t);
+                    _mm512_storeu_si512(hi.as_mut_ptr().add(j).cast(), u);
+                    j += 8;
+                }
+                return;
+            }
+        }
+        for j in 0..half {
+            let u = lo[j];
+            lo[j] = u + hi[j];
+            hi[j] = u;
         }
     } else if half >= 8 {
         #[cfg(all(

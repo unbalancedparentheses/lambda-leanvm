@@ -434,28 +434,61 @@ fn novel_basis_e256(what: &[E256], count: usize) -> Vec<E256> {
     basis
 }
 
-fn dot_e256_par(a: &[E256], b: &[E256]) -> E256 {
-    debug_assert_eq!(a.len(), b.len());
-    if a.len() >= 4096 {
-        a.par_chunks(4096)
-            .zip(b.par_chunks(4096))
-            .map(|(ac, bc)| {
-                let mut acc = E256x4Acc::zero();
-                let mut i = 0;
-                while i + 4 <= ac.len() {
-                    acc.mul_acc(E256x4::from_slice(&ac[i..]), E256x4::from_slice(&bc[i..]));
-                    i += 4;
+/// Split L1/L2-resident tensor representation of `novel_basis_e256(&what, msg_len)`:
+/// `basis[(hi << lo_bits) | lo] = b_hi[hi] * b_lo[lo]` (`~264 KiB` vs `64 MiB` at `msg_len = 2^21`!).
+struct SplitNovelBasisE256 {
+    lo_bits: usize,
+    lo_len: usize,
+    b_lo: Vec<E256>,
+    b_hi: Vec<E256>,
+}
+
+impl SplitNovelBasisE256 {
+    fn new(what: &[E256], msg_len: usize, max_lo_bits: usize) -> Self {
+        debug_assert!(msg_len.is_power_of_two());
+        let log_msg = msg_len.trailing_zeros() as usize;
+        let lo_bits = log_msg.min(max_lo_bits);
+        let lo_len = 1usize << lo_bits;
+        let hi_len = msg_len >> lo_bits;
+        let b_lo = novel_basis_e256(&what[..lo_bits], lo_len);
+        let b_hi = novel_basis_e256(&what[lo_bits..log_msg], hi_len);
+        Self {
+            lo_bits,
+            lo_len,
+            b_lo,
+            b_hi,
+        }
+    }
+
+    /// Evaluate `<low, basis>` in ONE parallel streaming pass over `low` with ZERO `64 MiB` allocation!
+    fn dot_par(&self, low: &[E256]) -> E256 {
+        debug_assert_eq!(low.len(), self.b_hi.len() << self.lo_bits);
+        let lo_len = self.lo_len;
+        if low.len() >= 4096 && lo_len >= 4 {
+            let b_lo4: Vec<E256x4> = (0..(lo_len / 4))
+                .map(|c| E256x4::from_slice(&self.b_lo[c * 4..]))
+                .collect();
+            low.par_chunks(lo_len)
+                .enumerate()
+                .map(|(hi, chunk)| {
+                    let mut acc = E256x4Acc::zero();
+                    for c in 0..b_lo4.len() {
+                        acc.mul_acc(E256x4::from_slice(&chunk[c * 4..]), b_lo4[c]);
+                    }
+                    acc.hsum() * self.b_hi[hi]
+                })
+                .reduce(|| E256::ZERO, |u, v| u + v)
+        } else {
+            let mut sum = E256::ZERO;
+            for (hi, chunk) in low.chunks(lo_len).enumerate() {
+                let mut inner = E256::ZERO;
+                for (lo, &lv) in chunk.iter().enumerate() {
+                    inner += lv * self.b_lo[lo];
                 }
-                let mut s = acc.hsum();
-                while i < ac.len() {
-                    s += ac[i] * bc[i];
-                    i += 1;
-                }
-                s
-            })
-            .reduce(|| E256::ZERO, |u, v| u + v)
-    } else {
-        a.iter().zip(b).fold(E256::ZERO, |acc, (&x, &y)| acc + x * y)
+                sum += inner * self.b_hi[hi];
+            }
+            sum
+        }
     }
 }
 
@@ -1230,10 +1263,10 @@ fn add_delta_pquad_e256(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn accum_pquad_k_16_lo4(
-    r00: &[E256; SLOTS_PER_PERM],
-    r10: &[E256; SLOTS_PER_PERM],
-    r01: &[E256; SLOTS_PER_PERM],
-    r11: &[E256; SLOTS_PER_PERM],
+    r00: &[E256x4; 16],
+    r10: &[E256x4; 16],
+    r01: &[E256x4; 16],
+    r11: &[E256x4; 16],
     p00: &[K],
     p10: &[K],
     p01: &[K],
@@ -1249,9 +1282,9 @@ fn accum_pquad_k_16_lo4(
     let mut l10 = *a10;
     for c in 0..16 {
         let off = c * 4;
-        let w00 = E256x4::from_slice(&r00[off..]);
-        let w10 = E256x4::from_slice(&r10[off..]);
-        let w01 = E256x4::from_slice(&r01[off..]);
+        let w00 = r00[c];
+        let w10 = r10[c];
+        let w01 = r01[c];
         let w0x = w00.add(w00.add(w01).times_x());
         let f00 = [p00[off], p00[off + 1], p00[off + 2], p00[off + 3]];
         let f10 = [p10[off], p10[off + 1], p10[off + 2], p10[off + 3]];
@@ -1273,10 +1306,10 @@ fn accum_pquad_k_16_lo4(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn accum_pquad_k_16_hi4(
-    r00: &[E256; SLOTS_PER_PERM],
-    r10: &[E256; SLOTS_PER_PERM],
-    r01: &[E256; SLOTS_PER_PERM],
-    r11: &[E256; SLOTS_PER_PERM],
+    r00: &[E256x4; 16],
+    r10: &[E256x4; 16],
+    r01: &[E256x4; 16],
+    r11: &[E256x4; 16],
     p00: &[K],
     p10: &[K],
     p01: &[K],
@@ -1292,10 +1325,10 @@ fn accum_pquad_k_16_hi4(
     let mut lxx = *axx;
     for c in 0..16 {
         let off = c * 4;
-        let w00 = E256x4::from_slice(&r00[off..]);
-        let w10 = E256x4::from_slice(&r10[off..]);
-        let w01 = E256x4::from_slice(&r01[off..]);
-        let w11 = E256x4::from_slice(&r11[off..]);
+        let w00 = r00[c];
+        let w10 = r10[c];
+        let w01 = r01[c];
+        let w11 = r11[c];
         let w0x = w00.add(w00.add(w01).times_x());
         let w1x = w10.add(w10.add(w11).times_x());
         let wx0 = w00.add(w00.add(w10).times_x());
@@ -1485,21 +1518,21 @@ fn stream_linear_r01_from_k(
                 let p10 = &wk[(4 * g + 1) * msg_len..(4 * g + 2) * msg_len];
                 let p01 = &wk[(4 * g + 2) * msg_len..(4 * g + 3) * msg_len];
                 let p11 = &wk[(4 * g + 3) * msg_len..(4 * g + 4) * msg_len];
-                let mut r00 = [E256::ZERO; SLOTS_PER_PERM];
-                let mut r10 = [E256::ZERO; SLOTS_PER_PERM];
-                let mut r01 = [E256::ZERO; SLOTS_PER_PERM];
-                let mut r11 = [E256::ZERO; SLOTS_PER_PERM];
+                let mut r00 = [E256x4::ZERO; 16];
+                let mut r10 = [E256x4::ZERO; 16];
+                let mut r01 = [E256x4::ZERO; 16];
+                let mut r11 = [E256x4::ZERO; 16];
                 let (mut a00, mut a01, mut a0x, mut a10) = (acc[0][0], acc[0][1], acc[0][2], acc[1][0]);
                 let (mut a1x, mut ax0, mut ax1, mut axx) = (acc[1][2], acc[2][0], acc[2][1], acc[2][2]);
                 for r in 0..chunk_rows {
                     let tl = t_base + r;
-                    eval.build_dense_row_2x(
+                    eval.build_dense_row_2x_x4(
                         (4 * g) * perms_per_lane + tl,
                         (4 * g + 1) * perms_per_lane + tl,
                         &mut r00,
                         &mut r10,
                     );
-                    eval.build_dense_row_2x(
+                    eval.build_dense_row_2x_x4(
                         (4 * g + 2) * perms_per_lane + tl,
                         (4 * g + 3) * perms_per_lane + tl,
                         &mut r01,
@@ -1637,10 +1670,10 @@ fn stream_linear_r23_from_k(
                 let sg = task / chunks_per_sg;
                 let cid = task % chunks_per_sg;
                 let t_base = cid * chunk_rows;
-                let mut tmp0 = [E256::ZERO; SLOTS_PER_PERM];
-                let mut tmp1 = [E256::ZERO; SLOTS_PER_PERM];
-                let mut tmp2 = [E256::ZERO; SLOTS_PER_PERM];
-                let mut tmp3 = [E256::ZERO; SLOTS_PER_PERM];
+                let mut tmp0 = [E256x4::ZERO; 16];
+                let mut tmp1 = [E256x4::ZERO; 16];
+                let mut tmp2 = [E256x4::ZERO; 16];
+                let mut tmp3 = [E256x4::ZERO; 16];
                 let mut wf = [[E256x4::ZERO; 16]; 4];
                 let mut pf = [[E256x4::ZERO; 16]; 4];
                 for r in 0..chunk_rows {
@@ -1649,13 +1682,13 @@ fn stream_linear_r23_from_k(
                     let base_lane = 16 * sg;
                     for q in 0..4 {
                         let l0 = base_lane + 4 * q;
-                        eval.build_dense_row_2x(
+                        eval.build_dense_row_2x_x4(
                             l0 * perms_per_lane + tl,
                             (l0 + 1) * perms_per_lane + tl,
                             &mut tmp0,
                             &mut tmp1,
                         );
-                        eval.build_dense_row_2x(
+                        eval.build_dense_row_2x_x4(
                             (l0 + 2) * perms_per_lane + tl,
                             (l0 + 3) * perms_per_lane + tl,
                             &mut tmp2,
@@ -1670,14 +1703,14 @@ fn stream_linear_r23_from_k(
                             let off = c * 4;
                             let mut aw = E256x4Acc::zero();
                             if !use_unit0 {
-                                aw.mul_acc(c0, E256x4::from_slice(&tmp0[off..]));
+                                aw.mul_acc(c0, tmp0[c]);
                             }
-                            aw.mul_acc(c1, E256x4::from_slice(&tmp1[off..]));
-                            aw.mul_acc(c2, E256x4::from_slice(&tmp2[off..]));
-                            aw.mul_acc(c3, E256x4::from_slice(&tmp3[off..]));
+                            aw.mul_acc(c1, tmp1[c]);
+                            aw.mul_acc(c2, tmp2[c]);
+                            aw.mul_acc(c3, tmp3[c]);
                             let sw = aw.finish();
                             wf[q][c] = if use_unit0 {
-                                E256x4::from_slice(&tmp0[off..]).add(sw)
+                                tmp0[c].add(sw)
                             } else {
                                 sw
                             };
@@ -1825,16 +1858,16 @@ fn stream_linear_r0_only_from_k(
             || (E256x4KAcc::zero(), E256x4KAcc::zero()),
             |(mut ag0, mut agx), cid| {
                 let t_base = cid * chunk_rows;
-                let mut r0 = [E256::ZERO; SLOTS_PER_PERM];
-                let mut r1 = [E256::ZERO; SLOTS_PER_PERM];
+                let mut r0 = [E256x4::ZERO; 16];
+                let mut r1 = [E256x4::ZERO; 16];
                 for r in 0..chunk_rows {
                     let tl = t_base + r;
-                    eval.build_dense_row_2x(tl, perms_per_lane + tl, &mut r0, &mut r1);
+                    eval.build_dense_row_2x_x4(tl, perms_per_lane + tl, &mut r0, &mut r1);
                     let j_off = tl * SLOTS_PER_PERM;
                     for c in 0..16 {
                         let off = c * 4;
-                        let w0 = E256x4::from_slice(&r0[off..]);
-                        let w1 = E256x4::from_slice(&r1[off..]);
+                        let w0 = r0[c];
+                        let w1 = r1[c];
                         let wx = w0.add(w0.add(w1).times_x());
                         let j = j_off + off;
                         let f0 = [p0[j], p0[j + 1], p0[j + 2], p0[j + 3]];
@@ -1907,8 +1940,8 @@ fn materialize_linear_after_stream(
             .for_each(|(cid, (dw, dp))| {
                 let t_base = cid * chunk_rows;
                 let rows_in = dw.len() / SLOTS_PER_PERM;
-                let mut tmp0 = [E256::ZERO; SLOTS_PER_PERM];
-                let mut tmp1 = [E256::ZERO; SLOTS_PER_PERM];
+                let mut tmp0 = [E256x4::ZERO; 16];
+                let mut tmp1 = [E256x4::ZERO; 16];
                 for r in 0..rows_in {
                     let tl = t_base + r;
                     let j_off = tl * SLOTS_PER_PERM;
@@ -1920,7 +1953,7 @@ fn materialize_linear_after_stream(
                     while u + 1 < group_sz {
                         let lane0 = q * group_sz + u;
                         let lane1 = lane0 + 1;
-                        eval.build_dense_row_2x(
+                        eval.build_dense_row_2x_x4(
                             lane0 * perms_per_lane + tl,
                             lane1 * perms_per_lane + tl,
                             &mut tmp0,
@@ -1932,8 +1965,8 @@ fn materialize_linear_after_stream(
                         let off1 = lane1 * msg_len + j_off;
                         for c in 0..16 {
                             let off = c * 4;
-                            acc_w[c].mul_acc(c0, E256x4::from_slice(&tmp0[off..]));
-                            acc_w[c].mul_acc(c1, E256x4::from_slice(&tmp1[off..]));
+                            acc_w[c].mul_acc(c0, tmp0[c]);
+                            acc_w[c].mul_acc(c1, tmp1[c]);
                             let k0 = off0 + off;
                             let k1 = off1 + off;
                             acc_p[c].mul_k4_acc(c0, [wk[k0], wk[k0 + 1], wk[k0 + 2], wk[k0 + 3]]);
@@ -1943,12 +1976,12 @@ fn materialize_linear_after_stream(
                     }
                     if u < group_sz {
                         let lane = q * group_sz + u;
-                        eval.build_dense_row(lane * perms_per_lane + tl, &mut tmp0);
+                        eval.build_dense_row_x4(lane * perms_per_lane + tl, &mut tmp0);
                         let cu = wc4[u];
                         let lane_off = lane * msg_len + j_off;
                         for c in 0..16 {
                             let off = c * 4;
-                            acc_w[c].mul_acc(cu, E256x4::from_slice(&tmp0[off..]));
+                            acc_w[c].mul_acc(cu, tmp0[c]);
                             let k_off = lane_off + off;
                             acc_p[c].mul_k4_acc(
                                 cu,
@@ -2146,7 +2179,7 @@ fn fold_4to1_inplace_e256(vecs: &mut Vec<Vec<E256>>, alphas2: &[E256], msg_len: 
     debug_assert_eq!(vecs.len() % 4, 0);
     let n_out = vecs.len() / 4;
     let eq4 = crate::keccak_gkr_hc2::eq_table_lsb(alphas2);
-    let e0 = E256x4::splat(eq4[0]);
+    // Exact char-2 identity (`e0 + e1 + e2 + e3 = 1`): `v0 + e1*(v0+v1) + e2*(v0+v2) + e3*(v0+v3)` (3 muls instead of 4!)
     let e1 = E256x4::splat(eq4[1]);
     let e2 = E256x4::splat(eq4[2]);
     let e3 = E256x4::splat(eq4[3]);
@@ -2161,12 +2194,12 @@ fn fold_4to1_inplace_e256(vecs: &mut Vec<Vec<E256>>, alphas2: &[E256], msg_len: 
                 .for_each(|((c0, c1), (c2, c3))| {
                     let mut i = 0;
                     while i + 4 <= c0.len() {
+                        let u0 = E256x4::from_slice(&c0[i..]);
                         let mut a = E256x4Acc::zero();
-                        a.mul_acc(e0, E256x4::from_slice(&c0[i..]));
-                        a.mul_acc(e1, E256x4::from_slice(&c1[i..]));
-                        a.mul_acc(e2, E256x4::from_slice(&c2[i..]));
-                        a.mul_acc(e3, E256x4::from_slice(&c3[i..]));
-                        a.finish().write_slice(&mut c0[i..]);
+                        a.mul_acc(e1, u0.add(E256x4::from_slice(&c1[i..])));
+                        a.mul_acc(e2, u0.add(E256x4::from_slice(&c2[i..])));
+                        a.mul_acc(e3, u0.add(E256x4::from_slice(&c3[i..])));
+                        u0.add(a.finish()).write_slice(&mut c0[i..]);
                         i += 4;
                     }
                     while i < c0.len() {
@@ -2181,12 +2214,12 @@ fn fold_4to1_inplace_e256(vecs: &mut Vec<Vec<E256>>, alphas2: &[E256], msg_len: 
             let (v0, v1, v2, v3) = (&mut head[0], &rest[0], &rest[1], &rest[2]);
             let mut j = 0;
             while j + 4 <= msg_len {
+                let u0 = E256x4::from_slice(&v0[j..]);
                 let mut a = E256x4Acc::zero();
-                a.mul_acc(e0, E256x4::from_slice(&v0[j..]));
-                a.mul_acc(e1, E256x4::from_slice(&v1[j..]));
-                a.mul_acc(e2, E256x4::from_slice(&v2[j..]));
-                a.mul_acc(e3, E256x4::from_slice(&v3[j..]));
-                a.finish().write_slice(&mut v0[j..]);
+                a.mul_acc(e1, u0.add(E256x4::from_slice(&v1[j..])));
+                a.mul_acc(e2, u0.add(E256x4::from_slice(&v2[j..])));
+                a.mul_acc(e3, u0.add(E256x4::from_slice(&v3[j..])));
+                u0.add(a.finish()).write_slice(&mut v0[j..]);
                 j += 4;
             }
             while j < msg_len {
@@ -3975,24 +4008,38 @@ fn prove_whir_decider_core(
                             .par_chunks_mut(8 * next_stride)
                             .zip(dig_sub.par_chunks_mut(8))
                             .enumerate()
-                            .map(|(bid, (byte_grp, dig_grp))| {
-                                let col_base = bid * 8;
-                                for k in 0..8 {
-                                    let dst = &mut byte_grp[k * next_stride..(k + 1) * next_stride];
-                                    for m in 0..lanes_next_cnt {
-                                        dst[m * 32..(m + 1) * 32].copy_from_slice(
-                                            &enc[m * next_msg_len + col_base + k].to_le_bytes(),
+                            .map_init(
+                                || vec![0u8; 8 * next_stride],
+                                |tmp_grp, (bid, (byte_grp, dig_grp))| {
+                                    let col_base = bid * 8;
+                                    for k in 0..8 {
+                                        let dst = &mut tmp_grp[k * next_stride..(k + 1) * next_stride];
+                                        for m in 0..lanes_next_cnt {
+                                            dst[m * 32..(m + 1) * 32].copy_from_slice(
+                                                &enc[m * next_msg_len + col_base + k].to_le_bytes(),
+                                            );
+                                        }
+                                    }
+                                    let refs: [&[u8]; 8] = core::array::from_fn(|k| {
+                                        &tmp_grp[k * next_stride..(k + 1) * next_stride]
+                                    });
+                                    let (digs, p) = hash_leaf_384_x8_raw(&refs);
+                                    dig_grp.copy_from_slice(&digs);
+                                    unsafe {
+                                        crate::keccak_gkr_hc2::stream_copy_u64(
+                                            byte_grp.as_mut_ptr().cast::<u64>(),
+                                            tmp_grp.as_ptr().cast::<u64>(),
+                                            (8 * next_stride) >> 3,
                                         );
                                     }
-                                }
-                                let refs: [&[u8]; 8] = core::array::from_fn(|k| {
-                                    &byte_grp[k * next_stride..(k + 1) * next_stride]
-                                });
-                                let (digs, p) = hash_leaf_384_x8_raw(&refs);
-                                dig_grp.copy_from_slice(&digs);
-                                p
-                            })
+                                    p
+                                },
+                            )
                             .sum();
+                        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+                        unsafe {
+                            core::arch::x86_64::_mm_sfence();
+                        }
                         total_perms += p_c;
                     }
                     add_keccak_count(total_perms);
@@ -4050,19 +4097,19 @@ fn prove_whir_decider_core(
             tr.absorb_e256(h);
         }
 
-        // Sample OOD points & compute OOD answers (compute each `novel_basis_e256` ONCE with AVX-512!)
+        // Sample OOD points & compute OOD answers via L1/L2-hot `SplitNovelBasisE256` (ZERO `128 MiB` alloc!)
         let mut ood_points = Vec::with_capacity(cfg.ood_samples);
         let mut ood_vals = Vec::with_capacity(cfg.ood_samples);
-        let mut ood_bases = Vec::with_capacity(cfg.ood_samples);
+        let mut ood_splits = Vec::with_capacity(cfg.ood_samples);
         for _ in 0..cfg.ood_samples {
             let z = tr.challenge_e256();
             let what_z = subspace.at_e256(z);
-            let basis_z = novel_basis_e256(&what_z, msg_len);
-            let val = dot_e256_par(low, &basis_z);
+            let split_z = SplitNovelBasisE256::new(&what_z, msg_len, 8);
+            let val = split_z.dot_par(low);
             tr.absorb_e256(val);
             ood_points.push(z);
             ood_vals.push(val);
-            ood_bases.push(basis_z);
+            ood_splits.push(split_z);
         }
 
         // Grind query PoW, draw queries, grind batch PoW, draw lambda
@@ -4093,33 +4140,43 @@ fn prove_whir_decider_core(
             tree_ref.open_pruned(bytes_ref, leaf_stride, &queries)
         };
 
-        // Glue OOD claims (`lambda^{1+o}`) + batched query claims (`lambda^{1+ood_samples}`) into `cur_claim` & `w_low`!
+        // Accumulate OOD claims (`lambda^{1+o}`); for RS levels (`frs_spec.is_none()`), fuse OOD
+        // `w_low` updates into the single-pass `rs_wlow` loop below (1 pass over `w_low` instead of 3!)
+        let mut ood_lam_pows = Vec::with_capacity(cfg.ood_samples);
         let mut lam_pow = lambda;
         for o in 0..cfg.ood_samples {
             cur_claim += lam_pow * ood_vals[o];
-            let basis_z = &ood_bases[o];
-            if msg_len >= 4096 {
-                let lp4 = E256x4::splat(lam_pow);
-                w_low
-                    .par_chunks_mut(4096)
-                    .zip(basis_z.par_chunks(4096))
-                    .for_each(|(wc, bc)| {
-                        let mut i = 0;
-                        while i + 4 <= wc.len() {
-                            E256x4::from_slice(&wc[i..])
-                                .mul_acc(lp4, E256x4::from_slice(&bc[i..]))
-                                .write_slice(&mut wc[i..]);
-                            i += 4;
+            ood_lam_pows.push(lam_pow);
+            if frs_spec.is_some() {
+                let sp = &ood_splits[o];
+                let lo_len = sp.lo_len;
+                let lp = lam_pow;
+                if msg_len >= 4096 && lo_len >= 4 {
+                    let b_lo4: Vec<E256x4> = (0..(lo_len / 4))
+                        .map(|c| E256x4::from_slice(&sp.b_lo[c * 4..]))
+                        .collect();
+                    w_low
+                        .par_chunks_mut(lo_len)
+                        .enumerate()
+                        .for_each(|(hi, wc)| {
+                            let s4 = E256x4::splat(lp * sp.b_hi[hi]);
+                            for c in 0..b_lo4.len() {
+                                E256x4::from_slice(&wc[c * 4..])
+                                    .mul_acc(s4, b_lo4[c])
+                                    .write_slice(&mut wc[c * 4..]);
+                            }
+                        });
+                } else {
+                    for (hi, wc) in w_low.chunks_mut(lo_len).enumerate() {
+                        let sh = lp * sp.b_hi[hi];
+                        for (lo, dst) in wc.iter_mut().enumerate() {
+                            *dst += sh * sp.b_lo[lo];
                         }
-                    });
-            } else {
-                for c in 0..msg_len {
-                    w_low[c] += lam_pow * basis_z[c];
+                    }
                 }
             }
             lam_pow *= lambda;
         }
-        drop(ood_bases);
         let tw_ood_open = tw1.elapsed().as_secs_f64() * 1e3;
         let tw2 = std::time::Instant::now();
         let mut leaf_lookup = std::collections::HashMap::with_capacity(opening.leaves.len());
@@ -4297,13 +4354,13 @@ fn prove_whir_decider_core(
             }
             cur_claim += lam_pow * batched_val;
 
-            // Add `lam_pow * sum_q qw * novel_basis_k(what_q)` to `w_low` via L1-resident tensor split
-            // (`basis[(hi << lo_bits) | lo] = basis_hi[hi] * basis_lo[lo]`) + 4-way AVX-512 `E256x4::mul_k4`!
-            // Zero 256 MiB per-thread allocations!
+            // Fused single-pass `w_low` update for BOTH OOD `SplitNovelBasisE256` AND all `nq` queries!
+            // Loop-flipped (`qi` outer, `c in 0..lo_len/4` inner) with `lo_bits <= 8` (`64` `E256x4KAcc`
+            // = `16 KiB` 100% L1d-hot; `bases_lo` streamed sequentially from L2 -> ZERO L2 thrashing!).
             let q_whats: Vec<Vec<K>> = queries.iter().map(|&q| subspace.at_k(K(q as u64))).collect();
             let scaled_qw: Vec<E256> = query_weights.iter().map(|&qw| lam_pow * qw).collect();
             let log_msg = msg_len.trailing_zeros() as usize;
-            let lo_bits = log_msg.min(11); // 2048 * 8B = 16 KiB per query
+            let lo_bits = log_msg.min(8); // 256 elems: 64 `E256x4KAcc` = 16 KiB L1d-hot!
             let lo_len = 1usize << lo_bits;
             let hi_len = msg_len >> lo_bits;
             let nq = queries.len();
@@ -4313,37 +4370,62 @@ fn prove_whir_decider_core(
             let bases_hi: Vec<Vec<K>> = (0..nq)
                 .map(|qi| novel_basis_k(&q_whats[qi][lo_bits..log_msg], hi_len))
                 .collect();
-            w_low
-                .par_chunks_mut(lo_len)
-                .enumerate()
-                .for_each(|(hi, chunk)| {
-                    let scales: Vec<E256x4> = (0..nq)
-                        .map(|qi| E256x4::splat(scaled_qw[qi] * bases_hi[qi][hi]))
-                        .collect();
-                    let mut i = 0;
-                    while i + 4 <= chunk.len() {
-                        let mut acc = E256x4KAcc::zero();
+            let ood_lo4: Vec<Vec<E256x4>> = if lo_len >= 4 {
+                ood_splits
+                    .iter()
+                    .map(|sp| {
+                        (0..(lo_len / 4))
+                            .map(|c| E256x4::from_slice(&sp.b_lo[c * 4..]))
+                            .collect()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if lo_len >= 4 {
+                let n_c = lo_len / 4;
+                let n_ood = ood_splits.len();
+                debug_assert!(n_ood <= 4);
+                w_low
+                    .par_chunks_mut(lo_len)
+                    .enumerate()
+                    .for_each(|(hi, chunk)| {
+                        let mut acc = [E256x4KAcc::zero(); 64];
                         for qi in 0..nq {
+                            let sc = E256x4::splat(scaled_qw[qi] * bases_hi[qi][hi]);
                             let bl = &bases_lo[qi];
-                            acc.mul_k4_acc(
-                                scales[qi],
-                                [bl[i], bl[i + 1], bl[i + 2], bl[i + 3]],
-                            );
+                            for c in 0..n_c {
+                                let i = c * 4;
+                                acc[c].mul_k4_acc(sc, [bl[i], bl[i + 1], bl[i + 2], bl[i + 3]]);
+                            }
                         }
-                        E256x4::from_slice(&chunk[i..])
-                            .add(acc.finish())
-                            .write_slice(&mut chunk[i..]);
-                        i += 4;
-                    }
-                    while i < chunk.len() {
-                        let mut acc = chunk[i];
+                        let mut ood_scales = [E256x4::ZERO; 4];
+                        for o in 0..n_ood {
+                            ood_scales[o] = E256x4::splat(ood_lam_pows[o] * ood_splits[o].b_hi[hi]);
+                        }
+                        for c in 0..n_c {
+                            let i = c * 4;
+                            let mut v = E256x4::from_slice(&chunk[i..]).add(acc[c].finish());
+                            for o in 0..n_ood {
+                                v = v.mul_acc(ood_scales[o], ood_lo4[o][c]);
+                            }
+                            v.write_slice(&mut chunk[i..]);
+                        }
+                    });
+            } else {
+                for (hi, chunk) in w_low.chunks_mut(lo_len).enumerate() {
+                    for (lo, dst) in chunk.iter_mut().enumerate() {
+                        let mut acc = *dst;
                         for qi in 0..nq {
-                            acc += (scaled_qw[qi] * bases_hi[qi][hi]) * bases_lo[qi][i];
+                            acc += (scaled_qw[qi] * bases_hi[qi][hi]) * bases_lo[qi][lo];
                         }
-                        chunk[i] = acc;
-                        i += 1;
+                        for (sp, &lp) in ood_splits.iter().zip(&ood_lam_pows) {
+                            acc += (lp * sp.b_hi[hi]) * sp.b_lo[lo];
+                        }
+                        *dst = acc;
                     }
-                });
+                }
+            }
             if wprof {
                 eprintln!(
                     "    [whir L{}] commit={:.1}ms ood+open={:.1}ms rs_wlow={:.1}ms (msg={} nq={})",

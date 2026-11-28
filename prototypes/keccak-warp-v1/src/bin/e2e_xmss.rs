@@ -607,11 +607,11 @@ fn main() {
         .stack_size(8 * 1024 * 1024)
         .build_global();
     println!(
-        "Keccak-WARP-v1 Milestone 15 End-to-End CPU Benchmark (Ryzen 9 9950X, Rayon threads = {})",
+        "Keccak-WARP-v1 Milestone 16 End-to-End CPU Benchmark (Ryzen 9 9950X, Rayon threads = {})",
         rayon::current_num_threads()
     );
     println!(
-        "M15 Cross-Pollinated HC2 (3-Prod F(t) + GFNI SkipEval + Paired P1/RowMaps) + L2 SplitEq/Coset-Par WHIR + Bottom-3 AVX-512 NTT (ZERO projections!)"
+        "M16 Full-128b-QROM E256 Turbo: Eq-Factored Wiring + SplitNovelBasis OOD/rs_wlow + Direct-SoA L0 + ky-Tiled HC2 + AVX-512 GFNI/NTT (ZERO projections!)"
     );
     bench_e256_simd();
 
