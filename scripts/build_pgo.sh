@@ -114,7 +114,7 @@ echo "[PGO 1/4] Building instrumented release binaries..."
 echo "[PGO 2/4] Collecting profile data on representative CPU workloads..."
 export LLVM_PROFILE_FILE="$PROF_DIR/leanvm_%p_%m.profraw"
 KECCAK_N_LOG=18 ONLY=turbo REPEAT=1 "$GEN_TARGET_DIR/release/leanvm-cpu-turbo"
-XMSS=1400 RATE=1 ONLY=turbo REPEAT=1 "$GEN_TARGET_DIR/release/leanvm_xmss_turbo"
+XMSS=1400 RATE=1 CONCURRENT_LEAVES=2 ONLY=turbo REPEAT=1 "$GEN_TARGET_DIR/release/leanvm_xmss_turbo"
 XMSS=1400 RATE=2 ONLY=turbo REPEAT=1 "$GEN_TARGET_DIR/release/leanvm_xmss_turbo"
 unset LLVM_PROFILE_FILE
 

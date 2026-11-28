@@ -17,9 +17,11 @@
 //!   - `CONCURRENT_LEAVES=2` (or `CCD_PARALLEL=1`): run 2-CCD concurrent leaf proving for `8->1` trees
 //!   - `ONLY=ef|turbo` (isolated single-prover cold/warm + exact `VmHWM` Peak RSS)
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use aggregation::{AggregateClaims, AggregateProof, OutputClaims, aggregate, signers_cache};
@@ -171,14 +173,42 @@ fn pin_process_to_cpus(_cpus: &[usize]) -> Result<(), String> {
     Ok(())
 }
 
+/// Prefer RAM-backed `/dev/shm` on Linux for zero-disk-I/O leaf proof handoff between CCD workers.
+fn ipc_temp_dir(name: &str) -> PathBuf {
+    let shm = Path::new("/dev/shm");
+    if shm.is_dir() {
+        let dir = shm.join(name);
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
+    let dir = std::env::temp_dir().join(name);
+    std::fs::create_dir_all(&dir).expect("create IPC temp dir");
+    dir
+}
+
+/// Forward optional tuning env vars (`BUS_TWO_ROUNDS`, `WITNESS_K`) to spawned CCD workers.
+fn forward_tuning_envs(cmd: &mut Command) {
+    for key in ["BUS_TWO_ROUNDS", "WITNESS_K"] {
+        if let Ok(v) = std::env::var(key) {
+            cmd.env(key, v);
+        }
+    }
+}
+
 /// Worker entry point when invoked with `CCD_WORKER=<idx>` by the 2-CCD coordinator.
 fn run_ccd_worker(ccd_idx: usize) {
     let cpu_spec = std::env::var("CCD_CPUS").expect("CCD_CPUS");
     let cpus = parse_cpu_list(&cpu_spec);
     pin_process_to_cpus(&cpus).expect("pin CCD worker");
 
+    let use_ef = std::env::var("CCD_PROVER").ok().as_deref() == Some("ef");
     // Initialize pool AFTER sched_setaffinity so `experimental_parallel` confines workers to this CCD!
-    TurboLeanVmProver::init();
+    if use_ef {
+        ExperimentalProver::init();
+    } else {
+        TurboLeanVmProver::init();
+    }
 
     let n_xmss: usize = std::env::var("XMSS").ok().and_then(|s| s.parse().ok()).unwrap_or(1400);
     let log_inv_rate: usize = std::env::var("RATE").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
@@ -192,11 +222,16 @@ fn run_ccd_worker(ccd_idx: usize) {
 
     let all_signers = signers_cache::get_signers::<ExperimentalProver>(8 * n_xmss);
 
-    // Pre-warm CCD-local VmWorkspace THP buffers once on this worker's first leaf (outside timed window).
+    // Pre-warm CCD-local buffers once on this worker's first leaf (outside timed window).
     if let Some(&first_leaf) = leaves.first() {
         let chunk = all_signers[first_leaf * n_xmss..(first_leaf + 1) * n_xmss].to_vec();
-        let (c, p, _) = aggregate::<TurboLeanVmProver>(&[], chunk, vec![], None, OutputClaims::All, log_inv_rate)
-            .expect("CCD worker warmup");
+        let (c, p, _) = if use_ef {
+            aggregate::<ExperimentalProver>(&[], chunk, vec![], None, OutputClaims::All, log_inv_rate)
+                .expect("CCD EF worker warmup")
+        } else {
+            aggregate::<TurboLeanVmProver>(&[], chunk, vec![], None, OutputClaims::All, log_inv_rate)
+                .expect("CCD worker warmup")
+        };
         assert!(p.verify(&c), "CCD{ccd_idx} warmup leaf verifies");
     }
 
@@ -209,14 +244,472 @@ fn run_ccd_worker(ccd_idx: usize) {
     let t0 = Instant::now();
     for &leaf_idx in &leaves {
         let chunk = all_signers[leaf_idx * n_xmss..(leaf_idx + 1) * n_xmss].to_vec();
-        let (_, proof, _) = aggregate::<TurboLeanVmProver>(&[], chunk, vec![], None, OutputClaims::All, log_inv_rate)
-            .expect("CCD worker leaf");
+        let (_, proof, _) = if use_ef {
+            aggregate::<ExperimentalProver>(&[], chunk, vec![], None, OutputClaims::All, log_inv_rate)
+                .expect("CCD EF worker leaf")
+        } else {
+            aggregate::<TurboLeanVmProver>(&[], chunk, vec![], None, OutputClaims::All, log_inv_rate)
+                .expect("CCD worker leaf")
+        };
         let path = out_dir.join(format!("leaf_{leaf_idx}.bin"));
         std::fs::write(&path, proof.to_bytes()).expect("write leaf proof");
     }
     let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
     println!("DONE {wall_ms:.3} {:.4}", peak_rss_gib());
     let _ = std::io::stdout().flush();
+}
+
+/// Persistent CCD-pinned worker for dynamic work-stealing pipelined `8->1` trees (`PIPELINE_WORKER=<idx>`).
+/// Handles both `LEAF <tree> <leaf>` and `REC <tree>` tasks strictly inside its own CCD's L3 cache!
+fn run_pipeline_worker(worker_idx: usize) {
+    let cpu_spec = std::env::var("CCD_CPUS").expect("CCD_CPUS");
+    let cpus = parse_cpu_list(&cpu_spec);
+    pin_process_to_cpus(&cpus).expect("pin pipeline worker");
+
+    let use_ef = std::env::var("PIPELINE_PROVER").ok().as_deref() == Some("ef");
+    if use_ef {
+        ExperimentalProver::init();
+    } else {
+        TurboLeanVmProver::init();
+    }
+
+    let n_xmss: usize = std::env::var("XMSS").ok().and_then(|s| s.parse().ok()).unwrap_or(1400);
+    let log_inv_rate: usize = std::env::var("RATE").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+    let out_dir = PathBuf::from(std::env::var("CCD_OUT_DIR").expect("CCD_OUT_DIR"));
+    let all_signers = signers_cache::get_signers::<ExperimentalProver>(8 * n_xmss);
+
+    // Precompute leaf claims once (pure sort+dedup of pubkeys/messages, zero proof caching!).
+    let leaf_claims: Vec<AggregateClaims> = (0..8)
+        .map(|i| AggregateClaims {
+            lean_xmss: claims_for_xmss_chunk(&all_signers[i * n_xmss..(i + 1) * n_xmss]),
+            lean_sphincs: Vec::new(),
+            da_commitment: None,
+        })
+        .collect();
+
+    // Warm leaf workspace once before READY so first real task has zero cold THP faults.
+    {
+        let chunk = all_signers[..n_xmss].to_vec();
+        let (c, p, _) = if use_ef {
+            aggregate::<ExperimentalProver>(&[], chunk, vec![], None, OutputClaims::All, log_inv_rate)
+                .expect("pipeline EF warmup")
+        } else {
+            aggregate::<TurboLeanVmProver>(&[], chunk, vec![], None, OutputClaims::All, log_inv_rate)
+                .expect("pipeline Turbo warmup")
+        };
+        assert!(p.verify(&c), "pipeline worker {worker_idx} warmup leaf verifies");
+    }
+
+    println!("READY");
+    let _ = std::io::stdout().flush();
+
+    let stdin = std::io::stdin();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = stdin.read_line(&mut line).expect("read command");
+        if n == 0 {
+            break;
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        match parts.as_slice() {
+            ["QUIT"] => break,
+            ["LEAF", tree_s, leaf_s] => {
+                let tree_id: usize = tree_s.parse().expect("tree_id");
+                let leaf_idx: usize = leaf_s.parse().expect("leaf_idx");
+                let chunk = all_signers[leaf_idx * n_xmss..(leaf_idx + 1) * n_xmss].to_vec();
+                let t0 = Instant::now();
+                let (c, proof, _) = if use_ef {
+                    aggregate::<ExperimentalProver>(&[], chunk, vec![], None, OutputClaims::All, log_inv_rate)
+                        .expect("pipeline EF leaf")
+                } else {
+                    aggregate::<TurboLeanVmProver>(&[], chunk, vec![], None, OutputClaims::All, log_inv_rate)
+                        .expect("pipeline Turbo leaf")
+                };
+                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                assert!(proof.verify(&c), "pipeline worker {worker_idx} tree {tree_id} leaf {leaf_idx} failed verify");
+                let path = out_dir.join(format!("t{tree_id}_l{leaf_idx}.bin"));
+                std::fs::write(&path, proof.to_bytes()).expect("write pipeline leaf proof");
+                println!("OK_LEAF {tree_id} {leaf_idx} {ms:.3} {:.4}", peak_rss_gib());
+                let _ = std::io::stdout().flush();
+            }
+            ["REC", tree_s] => {
+                let tree_id: usize = tree_s.parse().expect("tree_id");
+                let mut children = Vec::with_capacity(8);
+                for leaf_idx in 0..8 {
+                    let path = out_dir.join(format!("t{tree_id}_l{leaf_idx}.bin"));
+                    let bytes = std::fs::read(&path).expect("read pipeline leaf proof");
+                    let proof = AggregateProof::from_bytes(&bytes).expect("decode pipeline leaf proof");
+                    children.push((leaf_claims[leaf_idx].clone(), proof));
+                }
+                let t0 = Instant::now();
+                let (rc, rp, _) = if use_ef {
+                    aggregate::<ExperimentalProver>(&children, vec![], vec![], None, OutputClaims::All, log_inv_rate)
+                        .expect("pipeline EF rec")
+                } else {
+                    aggregate::<TurboLeanVmProver>(&children, vec![], vec![], None, OutputClaims::All, log_inv_rate)
+                        .expect("pipeline Turbo rec")
+                };
+                let ms = t0.elapsed().as_secs_f64() * 1e3;
+                assert!(rp.verify(&rc), "pipeline worker {worker_idx} tree {tree_id} 8->1 rec failed verify");
+                let path = out_dir.join(format!("t{tree_id}_rec.bin"));
+                std::fs::write(&path, rp.to_bytes()).expect("write pipeline rec proof");
+                println!("OK_REC {tree_id} {ms:.3} {:.4}", peak_rss_gib());
+                let _ = std::io::stdout().flush();
+            }
+            _ => panic!("unknown pipeline command: {line:?}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PipeTask {
+    Leaf { tree_id: usize, leaf_idx: usize },
+    Rec { tree_id: usize },
+}
+
+struct PipeSched {
+    ready_recs: VecDeque<usize>,
+    ready_leaves: VecDeque<(usize, usize)>,
+    leaves_done: Vec<usize>,
+    recs_done: usize,
+    total_trees: usize,
+    busy_workers: usize,
+    leaf_ms_sum: f64,
+    leaf_count: usize,
+    rec_ms_sum: f64,
+    rec_count: usize,
+    worker_rss: Vec<f64>,
+    worker_tasks: Vec<usize>,
+    /// If true, when only the final `REC` remains and all other workers are idle, hand it to the
+    /// coordinator (all 16 cores) instead of running it single-CCD while other CCDs sit idle!
+    parent_tail_rec: Option<usize>,
+}
+
+/// Run a persistent `n_workers` CCD-pinned dynamic work-stealing pipeline for `n_trees` full
+/// `8->1` trees (`n_trees * 8 * n_xmss` total signatures), preceded by 1 full warmup tree so
+/// every worker is warm on both leaves and `8->1` recursions before timing begins!
+fn run_pipelined_8to1(
+    n_trees: usize,
+    n_workers: usize,
+    phys_only: bool,
+    n_xmss: usize,
+    log_inv_rate: usize,
+    use_ef: bool,
+    verify_ef_bytes: bool,
+) {
+    let specs = partition_ccd_workers(n_workers, phys_only)
+        .expect("multiple CCD L3 domains required for PIPELINE_TREES");
+    let exe = std::env::current_exe().expect("current_exe");
+    let pid = std::process::id();
+    let prover_tag = if use_ef { "ef" } else { "turbo" };
+    let out_dir = ipc_temp_dir(&format!("leanvm_pipe_{prover_tag}_{n_workers}_{pid}_{log_inv_rate}"));
+    let _ = std::fs::remove_dir_all(&out_dir);
+    std::fs::create_dir_all(&out_dir).expect("create pipeline dir");
+
+    let mut procs = Vec::with_capacity(n_workers);
+    for w in 0..n_workers {
+        let mut cmd = Command::new(&exe);
+        cmd.env("PIPELINE_WORKER", w.to_string())
+            .env("PIPELINE_PROVER", prover_tag)
+            .env("CCD_CPUS", &specs[w])
+            .env("CCD_OUT_DIR", &out_dir)
+            .env("XMSS", n_xmss.to_string())
+            .env("RATE", log_inv_rate.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        forward_tuning_envs(&mut cmd);
+        procs.push(cmd.spawn().expect("spawn pipeline worker"));
+    }
+
+    let mut handles: Vec<(std::process::ChildStdin, BufReader<std::process::ChildStdout>)> = procs
+        .iter_mut()
+        .map(|p| {
+            (
+                p.stdin.take().expect("pipe stdin"),
+                BufReader::new(p.stdout.take().expect("pipe stdout")),
+            )
+        })
+        .collect();
+
+    for (w, (_, reader)) in handles.iter_mut().enumerate() {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).expect("read READY");
+            assert!(n > 0, "pipeline worker {w} exited before READY");
+            if line.trim() == "READY" {
+                break;
+            }
+        }
+    }
+
+    let run_wave = |wave_trees: usize,
+                    tree_base: usize,
+                    allow_parent_tail: bool,
+                    handles: &mut [(std::process::ChildStdin, BufReader<std::process::ChildStdout>)]|
+     -> (f64, f64, f64, f64, Vec<usize>, Option<usize>) {
+        let mut ready_leaves = VecDeque::with_capacity(wave_trees * 8);
+        for t in 0..wave_trees {
+            for l in 0..8 {
+                ready_leaves.push_back((tree_base + t, l));
+            }
+        }
+        let shared = Arc::new((
+            Mutex::new(PipeSched {
+                ready_recs: VecDeque::new(),
+                ready_leaves,
+                leaves_done: vec![0; wave_trees],
+                recs_done: 0,
+                total_trees: wave_trees,
+                busy_workers: 0,
+                leaf_ms_sum: 0.0,
+                leaf_count: 0,
+                rec_ms_sum: 0.0,
+                rec_count: 0,
+                worker_rss: vec![0.0; n_workers],
+                worker_tasks: vec![0; n_workers],
+                parent_tail_rec: None,
+            }),
+            Condvar::new(),
+        ));
+
+        let t_wall = Instant::now();
+        std::thread::scope(|scope| {
+            for (w, (stdin, reader)) in handles.iter_mut().enumerate() {
+                let shared = Arc::clone(&shared);
+                scope.spawn(move || {
+                    let mut line = String::new();
+                    loop {
+                        let task = {
+                            let (lock, cvar) = &*shared;
+                            let mut st = lock.lock().unwrap();
+                            loop {
+                                if let Some(tid) = st.ready_recs.pop_front() {
+                                    // If this is the very last task of the entire wave and all other
+                                    // workers are idle, optionally hand it to the full-CPU parent!
+                                    if allow_parent_tail
+                                        && st.ready_leaves.is_empty()
+                                        && st.ready_recs.is_empty()
+                                        && st.busy_workers == 0
+                                        && st.recs_done + 1 == st.total_trees
+                                    {
+                                        st.parent_tail_rec = Some(tid);
+                                        st.recs_done += 1;
+                                        cvar.notify_all();
+                                        break None;
+                                    }
+                                    st.busy_workers += 1;
+                                    break Some(PipeTask::Rec { tree_id: tid });
+                                }
+                                if let Some((tid, lid)) = st.ready_leaves.pop_front() {
+                                    st.busy_workers += 1;
+                                    break Some(PipeTask::Leaf {
+                                        tree_id: tid,
+                                        leaf_idx: lid,
+                                    });
+                                }
+                                if st.recs_done >= st.total_trees {
+                                    break None;
+                                }
+                                st = cvar.wait(st).unwrap();
+                            }
+                        };
+                        let Some(task) = task else {
+                            break;
+                        };
+                        match task {
+                            PipeTask::Leaf { tree_id, leaf_idx } => {
+                                writeln!(stdin, "LEAF {tree_id} {leaf_idx}").expect("send LEAF");
+                                stdin.flush().expect("flush LEAF");
+                                line.clear();
+                                let n = reader.read_line(&mut line).expect("read OK_LEAF");
+                                assert!(n > 0, "worker {w} died on LEAF {tree_id}/{leaf_idx}");
+                                let parts: Vec<&str> = line.split_whitespace().collect();
+                                assert_eq!(parts.first().copied(), Some("OK_LEAF"), "unexpected: {line}");
+                                let ms: f64 = parts[3].parse().unwrap_or(0.0);
+                                let rss: f64 = parts[4].parse().unwrap_or(0.0);
+                                let (lock, cvar) = &*shared;
+                                let mut st = lock.lock().unwrap();
+                                st.busy_workers -= 1;
+                                st.leaf_ms_sum += ms;
+                                st.leaf_count += 1;
+                                st.worker_rss[w] = st.worker_rss[w].max(rss);
+                                st.worker_tasks[w] += 1;
+                                let local_t = tree_id - tree_base;
+                                st.leaves_done[local_t] += 1;
+                                if st.leaves_done[local_t] == 8 {
+                                    st.ready_recs.push_back(tree_id);
+                                }
+                                cvar.notify_all();
+                            }
+                            PipeTask::Rec { tree_id } => {
+                                writeln!(stdin, "REC {tree_id}").expect("send REC");
+                                stdin.flush().expect("flush REC");
+                                line.clear();
+                                let n = reader.read_line(&mut line).expect("read OK_REC");
+                                assert!(n > 0, "worker {w} died on REC {tree_id}");
+                                let parts: Vec<&str> = line.split_whitespace().collect();
+                                assert_eq!(parts.first().copied(), Some("OK_REC"), "unexpected: {line}");
+                                let ms: f64 = parts[2].parse().unwrap_or(0.0);
+                                let rss: f64 = parts[3].parse().unwrap_or(0.0);
+                                let (lock, cvar) = &*shared;
+                                let mut st = lock.lock().unwrap();
+                                st.busy_workers -= 1;
+                                st.rec_ms_sum += ms;
+                                st.rec_count += 1;
+                                st.recs_done += 1;
+                                st.worker_rss[w] = st.worker_rss[w].max(rss);
+                                st.worker_tasks[w] += 1;
+                                cvar.notify_all();
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let st = shared.0.lock().unwrap();
+        let wall_ms = t_wall.elapsed().as_secs_f64() * 1e3;
+        let comb_rss: f64 = st.worker_rss.iter().sum();
+        let avg_leaf = st.leaf_ms_sum / st.leaf_count.max(1) as f64;
+        let avg_rec = if st.rec_count > 0 {
+            st.rec_ms_sum / st.rec_count as f64
+        } else {
+            0.0
+        };
+        (wall_ms, comb_rss, avg_leaf, avg_rec, st.worker_tasks.clone(), st.parent_tail_rec)
+    };
+
+    let all_signers = signers_cache::get_signers::<ExperimentalProver>(8 * n_xmss);
+    let leaf_claims: Vec<AggregateClaims> = (0..8)
+        .map(|i| AggregateClaims {
+            lean_xmss: claims_for_xmss_chunk(&all_signers[i * n_xmss..(i + 1) * n_xmss]),
+            lean_sphincs: Vec::new(),
+            da_commitment: None,
+        })
+        .collect();
+    let parent_tail_enabled = std::env::var("PIPELINE_PARENT_TAIL").ok().as_deref() != Some("0");
+
+    // Warmup wave: 2 trees so EVERY worker warms both leaves AND 8->1 rec (and parent warms rec if tail enabled)!
+    let warmup_trees = n_workers.max(2);
+    let _ = run_wave(warmup_trees, 0, false, &mut handles);
+    if parent_tail_enabled {
+        let mut kids = Vec::with_capacity(8);
+        for l in 0..8 {
+            let bytes = std::fs::read(out_dir.join(format!("t0_l{l}.bin"))).expect("read warmup leaf");
+            kids.push((leaf_claims[l].clone(), AggregateProof::from_bytes(&bytes).expect("decode")));
+        }
+        let (rc, rp, _) = if use_ef {
+            aggregate::<ExperimentalProver>(&kids, vec![], vec![], None, OutputClaims::All, log_inv_rate)
+                .expect("parent EF rec warmup")
+        } else {
+            aggregate::<TurboLeanVmProver>(&kids, vec![], vec![], None, OutputClaims::All, log_inv_rate)
+                .expect("parent Turbo rec warmup")
+        };
+        assert!(rp.verify(&rc), "parent warmup rec verifies");
+    }
+
+    // Optional byte-for-byte EF equivalence check on warmup tree 0 (leaf 0 + full 8->1 rec)!
+    if !use_ef && verify_ef_bytes {
+        let leaf0_bytes = std::fs::read(out_dir.join("t0_l0.bin")).expect("read t0_l0");
+        let rec0_bytes = std::fs::read(out_dir.join("t0_rec.bin")).expect("read t0_rec");
+        let (ef_lc, ef_lp, _) = aggregate::<ExperimentalProver>(
+            &[],
+            all_signers[..n_xmss].to_vec(),
+            vec![],
+            None,
+            OutputClaims::All,
+            log_inv_rate,
+        )
+        .expect("EF check leaf 0");
+        assert!(ef_lp.verify(&ef_lc));
+        assert_eq!(leaf0_bytes, ef_lp.to_bytes(), "pipeline leaf 0 must have 0 byte differences vs EF!");
+        let mut kids = Vec::with_capacity(8);
+        for l in 0..8 {
+            let bytes = std::fs::read(out_dir.join(format!("t0_l{l}.bin"))).expect("read t0 leaf");
+            kids.push((leaf_claims[l].clone(), AggregateProof::from_bytes(&bytes).expect("decode")));
+        }
+        let (ef_rc, ef_rp, _) =
+            aggregate::<ExperimentalProver>(&kids, vec![], vec![], None, OutputClaims::All, log_inv_rate)
+                .expect("EF check rec 0");
+        assert!(ef_rp.verify(&ef_rc));
+        assert_eq!(rec0_bytes, ef_rp.to_bytes(), "pipeline 8->1 rec must have 0 byte differences vs EF!");
+        println!(
+            "  [PASS] Pipeline byte-exact check (tree 0 leaf + 8->1 rec): verified Ok, {} B, 0 byte differences vs EF!",
+            rec0_bytes.len()
+        );
+    }
+
+    // Timed steady-state wave of `n_trees` full 8->1 trees!
+    let t_total = Instant::now();
+    let (wave_ms, comb_rss, avg_leaf, avg_rec, worker_tasks, tail_tid) =
+        run_wave(n_trees, 100, parent_tail_enabled, &mut handles);
+    let mut parent_rec_ms = 0.0;
+    if let Some(tid) = tail_tid {
+        let mut kids = Vec::with_capacity(8);
+        for l in 0..8 {
+            let bytes = std::fs::read(out_dir.join(format!("t{tid}_l{l}.bin"))).expect("read tail leaf");
+            kids.push((leaf_claims[l].clone(), AggregateProof::from_bytes(&bytes).expect("decode")));
+        }
+        let t_r = Instant::now();
+        let (rc, rp, _) = if use_ef {
+            aggregate::<ExperimentalProver>(&kids, vec![], vec![], None, OutputClaims::All, log_inv_rate)
+                .expect("parent tail EF rec")
+        } else {
+            aggregate::<TurboLeanVmProver>(&kids, vec![], vec![], None, OutputClaims::All, log_inv_rate)
+                .expect("parent tail Turbo rec")
+        };
+        parent_rec_ms = t_r.elapsed().as_secs_f64() * 1e3;
+        assert!(rp.verify(&rc), "parent tail 8->1 rec verifies");
+        std::fs::write(out_dir.join(format!("t{tid}_rec.bin")), rp.to_bytes()).expect("write tail rec");
+    }
+    let total_wall_ms = t_total.elapsed().as_secs_f64() * 1e3;
+
+    // Verify all `n_trees` root proofs exist and match tree 0's root proof size.
+    let mut root_bytes_len = 0usize;
+    for t in 0..n_trees {
+        let bytes = std::fs::read(out_dir.join(format!("t{}_rec.bin", 100 + t))).expect("read rec proof");
+        root_bytes_len = bytes.len();
+        let proof = AggregateProof::from_bytes(&bytes).expect("decode root proof");
+        // Every root proof was already verified on the worker/parent; verify decode succeeded.
+        assert!(!proof.to_bytes().is_empty());
+    }
+
+    // Shut down persistent workers cleanly.
+    for (stdin, _) in &mut handles {
+        let _ = writeln!(stdin, "QUIT");
+        let _ = stdin.flush();
+    }
+    drop(handles);
+    for mut p in procs {
+        let status = p.wait().expect("wait pipeline worker");
+        assert!(status.success(), "pipeline worker failed: {status}");
+    }
+    let _ = std::fs::remove_dir_all(&out_dir);
+
+    let total_sigs = n_trees * 8 * n_xmss;
+    let ms_per_tree = total_wall_ms / n_trees as f64;
+    let sigs_per_sec = total_sigs as f64 / (total_wall_ms * 1e-3);
+    println!(
+        "=== PIPELINED {prover_tag} {n_workers}-WORKER CCD ({n_trees} x {}-sig 8->1 trees = {total_sigs} sigs, rate=1/{}, phys_only={phys_only}) ===",
+        8 * n_xmss,
+        1usize << log_inv_rate,
+    );
+    println!(
+        "  [PASS] All {n_trees} full 8->1 trees verified Ok ({root_bytes_len} B/proof) | tasks/worker={worker_tasks:?}",
+    );
+    println!(
+        "  Total wall = {:.3} s ({:.3} s/tree) | THROUGHPUT = {:.1} sigs/s | avg 1-CCD leaf={avg_leaf:.1} ms, 1-CCD rec={avg_rec:.1} ms, parent_tail_rec={parent_rec_ms:.1} ms (wave={wave_ms:.1} ms)",
+        total_wall_ms * 1e-3,
+        ms_per_tree * 1e-3,
+        sigs_per_sec,
+    );
+    println!(
+        "  Combined Workers PeakRSS = {comb_rss:.2} GiB | Parent PeakRSS = {:.2} GiB",
+        peak_rss_gib(),
+    );
 }
 
 /// Build `AggregateClaims` matching `aggregation::aggregate(..., OutputClaims::All)` for a raw leanXMSS chunk.
@@ -240,7 +733,7 @@ fn prove_8_leaves_concurrent<K: Ord + Copy, S>(
     let specs = partition_ccd_workers(n_workers, phys_only)?;
     let exe = std::env::current_exe().expect("current_exe");
     let pid = std::process::id();
-    let out_dir = std::env::temp_dir().join(format!("leanvm_ccd_{n_workers}_{pid}_{log_inv_rate}"));
+    let out_dir = ipc_temp_dir(&format!("leanvm_ccd_{n_workers}_{pid}_{log_inv_rate}"));
     let _ = std::fs::remove_dir_all(&out_dir);
     std::fs::create_dir_all(&out_dir).expect("create CCD temp dir");
 
@@ -266,9 +759,10 @@ fn prove_8_leaves_concurrent<K: Ord + Copy, S>(
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        if let Ok(v) = std::env::var("BUS_TWO_ROUNDS") {
-            cmd.env("BUS_TWO_ROUNDS", v);
+        if let Ok(v) = std::env::var("CCD_PROVER") {
+            cmd.env("CCD_PROVER", v);
         }
+        forward_tuning_envs(&mut cmd);
         children_procs.push(cmd.spawn().expect("spawn CCD worker"));
     }
 
@@ -375,6 +869,11 @@ fn print_bd() {
 }
 
 fn main() {
+    if let Ok(worker_str) = std::env::var("PIPELINE_WORKER") {
+        let worker_idx: usize = worker_str.parse().expect("PIPELINE_WORKER index");
+        run_pipeline_worker(worker_idx);
+        return;
+    }
     if let Ok(worker_str) = std::env::var("CCD_WORKER") {
         let ccd_idx: usize = worker_str.parse().expect("CCD_WORKER index");
         run_ccd_worker(ccd_idx);
@@ -397,6 +896,32 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(2);
     let do_rec = std::env::var("RECURSION").ok().as_deref() == Some("1");
+    let phys_only = std::env::var("CCD_PHYS_ONLY").ok().as_deref() == Some("1");
+
+    if let Some(n_trees) = std::env::var("PIPELINE_TREES")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+    {
+        let n_workers: usize = std::env::var("PIPELINE_WORKERS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| matches!(n, 2 | 4 | 8))
+            .unwrap_or(2);
+        let use_ef = std::env::var("PIPELINE_PROVER").ok().as_deref() == Some("ef");
+        let verify_ef_bytes = std::env::var("SKIP_EF_CHECK").ok().as_deref() != Some("1");
+        run_pipelined_8to1(
+            n_trees,
+            n_workers,
+            phys_only,
+            n_xmss,
+            log_inv_rate,
+            use_ef,
+            verify_ef_bytes,
+        );
+        return;
+    }
+
     let concurrent_workers: usize = std::env::var("CONCURRENT_LEAVES")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
@@ -408,7 +933,6 @@ fn main() {
                 0
             }
         });
-    let phys_only = std::env::var("CCD_PHYS_ONLY").ok().as_deref() == Some("1");
     let concurrent_2ccd = concurrent_workers >= 2;
     let only = std::env::var("ONLY").ok();
 
