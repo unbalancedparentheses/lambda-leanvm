@@ -1,0 +1,55 @@
+From: lambda-leanvm Track 1 CPU Turbo
+Subject: [PATCH 5/5] lean_vm_core: skip blk.fill and products_into on pure-padding Bus leaf chunks
+
+Every block in `groups[group]` shares the exact same `(kappa, rows)`. When
+`SKIP_IDENTITY` is enabled and `z0 >= rows` (`live == 0`), every leaf, `fours`
+entry, and `sixteens` entry in the chunk is `F128::ONE` for every block in the
+group.
+
+Checking `live == 0` before `blk.fill` skips both leaf evaluation and
+`products_into` completely on padding chunks (~180 MiB less wasted work in
+`Bus leaves`, 0 byte diffs, 100% ISA-agnostic).
+---
+diff --git a/crates/experimental_prover/lean_vm_core/src/leaf.rs b/crates/experimental_prover/lean_vm_core/src/leaf.rs
+--- a/crates/experimental_prover/lean_vm_core/src/leaf.rs
++++ b/crates/experimental_prover/lean_vm_core/src/leaf.rs
+@@ -426,17 +426,33 @@
+         for z0 in rows.clone().step_by(CHUNK) {
+             let len = CHUNK.min(rows.len());
+             let (leaves, fours, sixteens) = (&mut stage[..len], &mut stage4[..len / 4], &mut stage16[..len / 16]);
++            // Every block in `groups[group]` shares `(kappa, rows)`: if `live == 0`, every leaf and
++            // tuple product in this chunk is `F128::ONE` for the whole group, so skip `blk.fill`.
++            let group_rows = groups[group][0].rows;
++            let live = if gkr::SKIP_IDENTITY {
++                group_rows.saturating_sub(z0).next_multiple_of(16).min(len)
++            } else {
++                len
++            };
++            if live == 0 {
++                leaves.fill(MaybeUninit::new(F128::ONE));
++                fours.fill(MaybeUninit::new(F128::ONE));
++                sixteens.fill(MaybeUninit::new(F128::ONE));
++                for blk in &groups[group] {
++                    let at = blk.offset + z0;
++                    unsafe {
++                        stream.copy(ptrs[0][blk.side].slice(at, len), leaves.assume_init_ref());
++                        stream.copy(ptrs[1][blk.side].slice(at / 4, len / 4), fours.assume_init_ref());
++                        stream.copy(ptrs[2][blk.side].slice(at / 16, len / 16), sixteens.assume_init_ref());
++                    }
++                }
++                continue;
++            }
+             // In order: an `onto` block adds onto the previous block's leaves, still in `leaves`.
+             for blk in &groups[group] {
+                 // SAFETY: a group's first block is not `onto`, so an `onto` block follows the block whose leaves
+                 // it adds onto.
+                 let leaves = unsafe { blk.fill(z0, leaves, cols) };
+-                // Past the block's real rows every leaf, and so every tuple's product, is the identity.
+-                let live = if gkr::SKIP_IDENTITY {
+-                    blk.rows.saturating_sub(z0).next_multiple_of(16).min(len)
+-                } else {
+-                    len
+-                };
+                 let live_fours = gkr::products_into(&leaves[..live], &mut fours[..live / 4]);
+                 gkr::products_into(live_fours, &mut sixteens[..live / 16]);
+                 fours[live / 4..].fill(MaybeUninit::new(F128::ONE));

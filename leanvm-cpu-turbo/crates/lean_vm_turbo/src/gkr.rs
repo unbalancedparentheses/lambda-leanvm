@@ -32,6 +32,12 @@ fn window_rows(total: usize) -> usize {
     total.div_ceil(tasks).clamp(64, 1 << 10)
 }
 
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+))]
 fn add4(a: [F128; 4], b: [F128; 4]) -> [F128; 4] {
     std::array::from_fn(|i| a[i] + b[i])
 }
@@ -947,6 +953,7 @@ fn round_messages_all(
         let inputs = trees.each_ref().map(QuaternaryLayerState::input_view);
         return vertical::message_all_4pt(inputs, eq, trees[0].logical_rows, r_active, claims);
     }
+    let _ = (r_active, claims);
     let mut msgs = [[F128::ZERO; 4]; N_BUS_TREES];
     let mut q0s = [F128::ZERO; N_BUS_TREES];
     for t in 0..N_BUS_TREES {
@@ -994,6 +1001,7 @@ fn fold_and_message(
             tree.leave_groups();
         }
     }
+    let _ = (r_next, next_claims);
     let mut msgs = [[F128::ZERO; 4]; N_BUS_TREES];
     let mut q0s = [F128::ZERO; N_BUS_TREES];
     for t in 0..N_BUS_TREES {
@@ -2419,40 +2427,60 @@ mod tests {
         let p2 = prod_base(&base2);
         let claims = [mle_eval_f128(&p0, &pt), mle_eval_f128(&p1, &pt), mle_eval_f128(&p2, &pt)];
 
-        let mut g0 = vec![MaybeUninit::<Group>::uninit(); n_elems / 64];
-        let mut f0 = level(live_elems / 4);
-        pack_and_products_into(&ext0[..live_elems], &mut g0[..live_elems / 64], &mut f0, None);
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "vpclmulqdq"
+        ))]
+        let mut trees = {
+            let mut g0 = vec![MaybeUninit::<Group>::uninit(); n_elems / 64];
+            let mut f0 = level(live_elems / 4);
+            pack_and_products_into(&ext0[..live_elems], &mut g0[..live_elems / 64], &mut f0, None);
 
-        let mut g1 = vec![MaybeUninit::<Group>::uninit(); n_elems / 64];
-        let mut f1 = level(live_elems / 4);
-        pack_and_products_into(&ext1[..live_elems], &mut g1[..live_elems / 64], &mut f1, None);
+            let mut g1 = vec![MaybeUninit::<Group>::uninit(); n_elems / 64];
+            let mut f1 = level(live_elems / 4);
+            pack_and_products_into(&ext1[..live_elems], &mut g1[..live_elems / 64], &mut f1, None);
 
-        let mut g2 = vec![MaybeUninit::<BaseGroup>::uninit(); n_elems / 64];
-        let mut f2 = level_f64(live_elems / 4);
-        pack_and_products_f64_into(&base2[..live_elems], &mut g2[..live_elems / 64], &mut f2, None);
+            let mut g2 = vec![MaybeUninit::<BaseGroup>::uninit(); n_elems / 64];
+            let mut f2 = level_f64(live_elems / 4);
+            pack_and_products_f64_into(&base2[..live_elems], &mut g2[..live_elems / 64], &mut f2, None);
 
+            [
+                QuaternaryLayerState::new(
+                    LevelData::ExtGroups(g0, n_elems),
+                    width,
+                    ones_rows.clone(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                QuaternaryLayerState::new(
+                    LevelData::ExtGroups(g1, n_elems),
+                    width,
+                    ones_rows.clone(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+                QuaternaryLayerState::new(
+                    LevelData::BaseGroups(g2, n_elems),
+                    width,
+                    ones_rows,
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            ]
+        };
+
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "vpclmulqdq"
+        )))]
         let mut trees = [
-            QuaternaryLayerState::new(
-                LevelData::ExtGroups(g0, n_elems),
-                width,
-                ones_rows.clone(),
-                Vec::new(),
-                Vec::new(),
-            ),
-            QuaternaryLayerState::new(
-                LevelData::ExtGroups(g1, n_elems),
-                width,
-                ones_rows.clone(),
-                Vec::new(),
-                Vec::new(),
-            ),
-            QuaternaryLayerState::new(
-                LevelData::BaseGroups(g2, n_elems),
-                width,
-                ones_rows,
-                Vec::new(),
-                Vec::new(),
-            ),
+            QuaternaryLayerState::new(LevelData::Ext(ext0), width, ones_rows.clone()),
+            QuaternaryLayerState::new(LevelData::Ext(ext1), width, ones_rows.clone()),
+            QuaternaryLayerState::new(LevelData::Base(base2), width, ones_rows),
         ];
 
         // Round 0 with `r_active = point[0] = 0`: `Q(0)` MUST equal `claims[t]`!

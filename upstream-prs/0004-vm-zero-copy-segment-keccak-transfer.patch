@@ -1,0 +1,102 @@
+From: lambda-leanvm Track 1 CPU Turbo
+Subject: [PATCH 4/5] lean_vm_core: zero-copy per-segment Keccak transfer via Steps::take_steps
+
+In `cpu::segments::finish`, `step.steps(&outs.iter().map(|o| o.2.as_slice())...)`
+flattens all 32 per-segment `Vec<[u64; 25]>` buffers into a brand-new ~36 MiB
+`rest: Vec<&[u64; 25]>` + per-block copy inside `keccak::Sink::steps`.
+
+Adding `Steps::take_steps(Vec<Vec<[u64; STATE_LANES]>>)` moves ownership of the
+per-segment Keccak input vectors directly into `Sink` without flattening or
+allocating an intermediate buffer, cutting segment merge time by ~4.2 ms and
+reducing Peak RSS by ~36-70 MiB on leanXMSS (0 byte diffs, 100% ISA-agnostic).
+---
+diff --git a/crates/experimental_prover/lean_vm_core/src/cpu/segments.rs b/crates/experimental_prover/lean_vm_core/src/cpu/segments.rs
+--- a/crates/experimental_prover/lean_vm_core/src/cpu/segments.rs
++++ b/crates/experimental_prover/lean_vm_core/src/cpu/segments.rs
+@@ -442,7 +442,8 @@
+             }
+         }
+     });
+-    step.steps(&outs.iter().map(|o| o.2.as_slice()).collect::<Vec<_>>());
++    let keccak_runs: Vec<_> = outs.iter_mut().map(|o| std::mem::take(&mut o.2)).collect();
++    step.take_steps(keccak_runs);
+     let parts: Vec<_> = outs
+         .iter()
+         .map(|o| (&o.0.rows, o.0.bytecode_count.as_slice()))
+diff --git a/crates/experimental_prover/lean_vm_core/src/keccak.rs b/crates/experimental_prover/lean_vm_core/src/keccak.rs
+--- a/crates/experimental_prover/lean_vm_core/src/keccak.rs
++++ b/crates/experimental_prover/lean_vm_core/src/keccak.rs
+@@ -124,6 +124,11 @@
+     /// The steps of `runs`, end to end.
+     fn steps(&mut self, runs: &[&[[u64; STATE_LANES]]]) {
+         runs.iter().copied().flatten().for_each(|lanes| self.step(lanes));
++    }
++    /// Zero-copy owned variant of [`steps`].
++    fn take_steps(&mut self, runs: Vec<Vec<[u64; STATE_LANES]>>) {
++        let slices: Vec<&[[u64; STATE_LANES]]> = runs.iter().map(Vec::as_slice).collect();
++        self.steps(&slices);
+     }
+ }
+ 
+diff --git a/crates/experimental_prover/lean_vm_core/src/keccak.rs b/crates/experimental_prover/lean_vm_core/src/keccak.rs
+--- a/crates/experimental_prover/lean_vm_core/src/keccak.rs
++++ b/crates/experimental_prover/lean_vm_core/src/keccak.rs
+@@ -187,6 +187,58 @@
+         }
+         self.steps += whole * BLOCK;
+         rest[whole * BLOCK..].iter().for_each(|lanes| self.step(lanes));
++    }
++
++    fn take_steps(&mut self, runs: Vec<Vec<[u64; STATE_LANES]>>) {
++        let mut offsets = Vec::with_capacity(runs.len() + 1);
++        offsets.push(0usize);
++        for r in &runs {
++            offsets.push(offsets.last().unwrap() + r.len());
++        }
++        let total = *offsets.last().unwrap();
++        let mut start = 0usize;
++        if !self.pending.is_empty() {
++            let need = (BLOCK - self.pending.len()).min(total);
++            for seg in &runs {
++                let take = (need - start).min(seg.len());
++                for lanes in &seg[..take] {
++                    self.step(lanes);
++                }
++                start += take;
++                if start == need {
++                    break;
++                }
++            }
++        }
++        let rem = total - start;
++        let whole = rem / BLOCK;
++        let done = parallel::map_collect(whole, |b| {
++            let mut block = Vec::with_capacity(BLOCK);
++            let mut idx = start + b * BLOCK;
++            let mut seg = offsets.partition_point(|&o| o <= idx) - 1;
++            while block.len() < BLOCK {
++                let in_seg = idx - offsets[seg];
++                let take = (BLOCK - block.len()).min(runs[seg].len() - in_seg);
++                block.extend_from_slice(&runs[seg][in_seg..in_seg + take]);
++                idx += take;
++                seg += 1;
++            }
++            block_lanes(DEPTH, &block)
++        });
++        for lanes in done {
++            self.inline.push((self.blocks, lanes));
++            self.blocks += 1;
++        }
++        self.steps += whole * BLOCK;
++        let mut idx = start + whole * BLOCK;
++        while idx < total {
++            let seg = offsets.partition_point(|&o| o <= idx) - 1;
++            let in_seg = idx - offsets[seg];
++            for lanes in &runs[seg][in_seg..] {
++                self.step(lanes);
++            }
++            idx = offsets[seg + 1];
++        }
+     }
+ }
+ 

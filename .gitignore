@@ -4,6 +4,9 @@ repos/
 
 # Build artifacts & caches
 **/target/
+**/target-pgo/
+**/target-pgo-gen/
+**/target-v3/
 **/.lake/
 **/obj_dir/
 **/build/sim/

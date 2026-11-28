@@ -8,40 +8,38 @@ High-performance drop-in prover optimizations for Ethereum Foundation's **`leanV
 
 ---
 
-## Primary Focus: Drop-In CPU Prover ([`leanvm-cpu-turbo/`](leanvm-cpu-turbo/), Milestone 10)
+## Primary Focus: Drop-In CPU Prover ([`leanvm-cpu-turbo/`](leanvm-cpu-turbo/), Milestone 11)
 
-All numbers below are **directly measured live on a clean-idle AMD Ryzen 9 9950X (16C/32T Zen 5, 2×32 MiB CCD L3, CPU-only)** — zero extrapolations, `0` compiler warnings, `9/9` unit/regression tests PASS (preserving all M8/M9 audit invariants), and **`0` byte differences** across all 8 workloads + 2-CCD concurrent `11,200`-sig trees (both cold and warm workspace-reused proofs):
+All numbers below are **directly measured live on a clean-idle AMD Ryzen 9 9950X (16C/32T Zen 5, 2×32 MiB CCD L3, CPU-only)** — zero extrapolations, `0` compiler warnings, **`9/9` native AVX-512 tests + `5/5` non-AVX-512 `x86-64-v3` portability tests PASS**, and **`0` byte differences** across all 8 workloads + both 2-CCD concurrent `11,200`-sig trees (both cold and warm proofs, Standard & PGO):
 
-| Workload (`0` Byte Diffs, Unmodified EF Verifier) | Original EF `leanVM` | **`TurboLeanVmProver` M10 (Clean Idle)** | Speedup | Peak RSS (`EF → TURBO`) |
+| Workload (`0` Byte Diffs, Unmodified EF Verifier) | Original EF `leanVM` | **`TurboLeanVmProver` M11 (Std / PGO)** | Speedup vs EF | Peak RSS (`EF → TURBO`) |
 | :--- | ---: | ---: | :--- | :--- |
-| **`leanXMSS` `11,200` `8→1` Tree (Rate `1/2`, **2-CCD Concurrent**)** | `5.266 s` warm (`6.359 s` bench) | **`4.444 s`** (`2,520 sigs/s`; leaves `3.909 s` / `2,865 sigs/s`) | **`1.19×` warm / `1.43×` bench** | `6.21 GiB` (2 CCD workers) / `3.69 GiB` rec |
-| **`leanXMSS` `11,200` `8→1` Tree (Rate `1/4`, **2-CCD Concurrent**)** | `5.712 s` warm (`6.359 s` bench) | **`5.071 s` pair / `5.166 s` iso** (`2,168–2,209 sigs/s`) | **`1.11×–1.13×` warm / `1.25×` bench** | `5.20 GiB` (2 CCD workers) / `2.16 GiB` rec |
-| **`leanXMSS` `1,400` Leaf (Rate `1/2`, Sequential)** | `537.6 ms` iso (`1,323 ms` cold) | **`498.3 ms`** idle best (**`484.5 ms` VM**, **`512.0 ms` cold**) | **`1.08×` iso / `2.58×` cold** (`2,809 sigs/s`) | **`3.16 GiB`** vs `4.10 GiB` (**`1.30×`↓**) |
-| **`leanXMSS` `8→1` Rec (`11,200` sigs, Rate `1/2`, Sequential)** | `557.9 ms` rec / `5.266 s` tree | **`528.3 ms`** (**`505.3 ms` VM**) / **`4.770 s`** full | **`1.06×` rec / `1.08×` seq tree** | **`<= 3.16 GiB`** |
-| **`leanXMSS` `1,400` Leaf (Rate `1/4`, Sequential)** | `654.0 ms` pair / `641.0 ms` iso | **`610.1 ms` pair / `616.3 ms` iso** (`591.9` VM) | **`1.07×` pair / `1.04×` iso / `2.13×` cold** | **`2.66 GiB`** vs `3.24 GiB` (**`1.22×`↓**) |
-| **`leanXMSS` `8→1` Rec (`11,200` sigs, Rate `1/4`, Sequential)** | `480.7 ms` rec / `5.712 s` tree | **`462.6 ms`** (**`432.4 ms` VM**) / **`5.344 s`** warm tree | **`1.04×` rec / `1.07×` seq tree** | **`<= 2.66 GiB`** |
-| **Standalone `KECCAK_N_LOG=14` (`16K` perms)** | `27.4 ms` | **`19.5 ms`** (first sub-20 ms!) | **`1.41×` faster** | — |
-| **Standalone `KECCAK_N_LOG=16` (`65K` perms)** | `70.6 ms` | **`59.8 ms`** | **`1.18×` faster** | — |
-| **Standalone `KECCAK_N_LOG=18` (`262K` perms)** | `269.5 ms` pair / `245.2 ms` iso | **`223.5 ms` pair / `233.8 ms` iso** | **`1.21×` pair / `1.05×` iso** | **`1.16 GiB`** vs `1.87 GiB` (**`1.61×`↓**) |
-| **Standalone `KECCAK_N_LOG=20` (`1.05M` perms)** | `1,041.1 ms` pair / `947.3 ms` iso | **`800.4 ms` pair / `804.8 ms` iso** (`gkr 565.4 < EF 582.4`) | **`1.30×` pair / `1.18×` iso** | **`3.97 GiB`** vs `7.26 GiB` (**`1.83×`↓, `-3.29 GiB`**) |
+| **`leanXMSS` `11,200` `8→1` Tree (Rate `1/2`, **2-CCD Concurrent**)** | `5.32–5.57 s` warm (`6.36 s` bench) | **`4.324 s` Std / `4.291 s` PGO** (`2,610 sigs/s`; 8 leaves `3.76 s` / `2,980 sigs/s`) | **`1.23×–1.30×` warm / `1.48×` bench** | `6.22 GiB` (2 CCD workers) |
+| **`leanXMSS` `11,200` `8→1` Tree (Rate `1/4`, **2-CCD Concurrent**)** | `5.49–5.61 s` warm (`6.36 s` bench) | **`5.005 s` Std / `5.008 s` PGO** (`2,238 sigs/s`; 8 leaves `4.53 s` / `2,472 sigs/s`) | **`1.11×–1.12×` warm / `1.27×` bench** | `5.19 GiB` (2 CCD workers) |
+| **`leanXMSS` `1,400` Leaf (Rate `1/2`, Sequential)** | `596–626 ms` pair (`1.20–1.54 s` cold) | **`505.5 ms` Std / `503.4 ms` PGO** (**`481.9 ms` VM**, **`486.1 ms` cold**) | **`1.24×` pair / `2.46×–2.72×` cold** | **`3.15 GiB`** vs `4.10 GiB` (**`1.30×`↓**) |
+| **`leanXMSS` `8→1` Rec (`11,200` sigs, Rate `1/2`)** | `549–562 ms` | `514.3 ms` Std / **`509.4 ms` PGO** (**`492.3 ms` VM**) | **`1.10×`** | **`<= 3.15 GiB`** |
+| **`leanXMSS` `1,400` Leaf (Rate `1/4`, Sequential)** | `627–640 ms` pair (`1.23–1.34 s` cold) | **`591–595 ms` Std / `576–578 ms` PGO** (**`568–573 ms` VM**) | **`1.11×` pair / `2.12×–2.23×` cold** | **`2.66–2.67 GiB`** vs `3.24 GiB` (**`1.22×`↓**) |
+| **`leanXMSS` `8→1` Rec (`11,200` sigs, Rate `1/4`)** | `488–490 ms` | **`446–474 ms` Std / `444.2 ms` PGO** (**`426.8 ms` VM**) | **`1.10×`** | **`<= 2.67 GiB`** |
+| **Standalone `KECCAK_N_LOG=14` (`16K` perms)** | `28.2 ms` | **`18.7 ms`** (NEW RECORD!) | **`1.51×` faster** | — |
+| **Standalone `KECCAK_N_LOG=16` (`65K` perms)** | `75.9 ms` | **`57.9 ms`** | **`1.31×` faster** | — |
+| **Standalone `KECCAK_N_LOG=18` (`262K` perms)** | `275.7 ms` | **`229.6 ms`** | **`1.20×` faster** | **`1.16 GiB`** vs `1.87 GiB` (**`1.61×`↓**) |
+| **Standalone `KECCAK_N_LOG=20` (`1.05M` perms)** | `1,110–1,133 ms` pair (`947 ms` iso) | **`884.2 ms` Std / `849.8 ms` PGO** (`800–805 ms` M10 iso) | **`1.31×` pair / `1.18×–1.22×` iso** | **`3.97 GiB`** vs `7.26 GiB` (**`1.83×`↓, `-3.29 GiB`**) |
 
-### Key Reports & Quick Start
-- Latest CPU milestone report: [`notes/track1-cpu-turbo-m10.md`](notes/track1-cpu-turbo-m10.md) (and M2–M9 history in [`notes/`](notes/))
-- Live 9950X benchmark log: [`notes/live-cpu-benchmark-9950x.md`](notes/live-cpu-benchmark-9950x.md)
-- Upstream PR roadmap for `leanEthereum/leanVM`: [`notes/track1-cpu-turbo-upstream-prs.md`](notes/track1-cpu-turbo-upstream-prs.md)
+### Key Reports, Scripts & Upstream PR Patches
+- Latest CPU milestone report: [`notes/track1-cpu-turbo-m11.md`](notes/track1-cpu-turbo-m11.md) (and M2–M10 history in [`notes/`](notes/))
+- Live 9950X benchmark log (100% Track 1): [`notes/live-cpu-benchmark-9950x.md`](notes/live-cpu-benchmark-9950x.md)
+- Ready-to-apply upstream PR patches for `leanEthereum/leanVM`: [`upstream-prs/`](upstream-prs/README.md) (5 surgical patches verified with `git -C repos/leanVM apply --check`)
+- One-command verification & PGO scripts: [`scripts/bench.sh`](scripts/bench.sh) and [`scripts/build_pgo.sh`](scripts/build_pgo.sh)
 
 ```bash
-cd leanvm-cpu-turbo
-cargo test --release --offline --workspace
+# One-command check: repos/leanVM untouched + tests + 0-byte-diff verification
+./scripts/bench.sh --quick   # or --full / --ccd
 
-# Standalone Keccak GKR + WHIR (0 byte diffs, cold & warm)
-KECCAK_N_LOG=20 REPEAT=3 ./target/release/leanvm-cpu-turbo
+# Build PGO-optimized binaries (4.291 s 2-CCD 11,200-sig tree, 0 byte diffs)
+./scripts/build_pgo.sh
 
-# Full leanXMSS 1,400-sig leaf + 8->1 recursion (11,200 sigs, 0 byte diffs)
-XMSS=1400 RATE=1 REPEAT=3 RECURSION=1 ./target/release/leanvm_xmss_turbo
-
-# 2-CCD Concurrent 11,200-sig tree (4.444 s Rate 1/2, 0 byte diffs on leaves & rec!)
-XMSS=1400 RATE=1 CONCURRENT_LEAVES=2 REPEAT=3 ./target/release/leanvm_xmss_turbo
+# Dry-run verify all 5 upstream PR patches against untouched repos/leanVM
+for p in upstream-prs/000*.patch; do git -C repos/leanVM apply --check "$(realpath "$p")"; done
 ```
 
 ---
@@ -59,7 +57,9 @@ XMSS=1400 RATE=1 CONCURRENT_LEAVES=2 REPEAT=3 ./target/release/leanvm_xmss_turbo
 lambda-leanvm/
 ├── README.md
 ├── CHANGELOG.md
-├── leanvm-cpu-turbo/                 # Primary focus: Drop-in byte-identical leanVM CPU prover (M10)
+├── leanvm-cpu-turbo/                 # Primary focus: Drop-in byte-identical leanVM CPU prover (M11, AVX-512 + portable)
+├── scripts/                          # One-command verify/bench (bench.sh) & PGO build (build_pgo.sh)
+├── upstream-prs/                     # 5 dry-run verified surgical PR patches for leanEthereum/leanVM
 ├── gpu/                              # Byte-identical leanVM GPU & CUDA backends (wgpu + CUDA BMMA)
 │   ├── leanvm-gpu-e2e/
 │   ├── leanvm-gpu/

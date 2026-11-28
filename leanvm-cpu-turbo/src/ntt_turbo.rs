@@ -24,7 +24,7 @@ use primitives::{cast_slice, log2_strict_usize};
 
 use crate::huge::{assume_init_vec, into_uninit_vec, take_or_alloc_huge};
 
-const L2_WORDS: usize = 1 << 17; // 1 MiB
+const L2_WORDS: usize = 1 << 16; // 512 KiB (words + scratch <= 1 MiB Zen 5 L2)
 const L3_WORDS: usize = 1 << 18; // 2 MiB
 const LOG_BATCH: usize = 3;
 const BATCH: usize = 1 << LOG_BATCH;

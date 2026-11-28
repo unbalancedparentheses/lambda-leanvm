@@ -477,6 +477,85 @@ fn dot_base_f128_pair(wa: &[TurboWeights8], wb: &[TurboWeights8], vals: &[F128])
     }
 }
 
+/// Base-field dot product (`&[F64]`) via `TurboWeights8` + `vpternlogq`.
+#[inline]
+fn dot_base_f64(w: &[TurboWeights8], vals: &[F64]) -> F128 {
+    assert_eq!(vals.len(), 8 * w.len());
+    unsafe {
+        let z = _mm512_setzero_si512();
+        let (mut a0, mut a1) = (z, z);
+        let src = vals.as_ptr().cast::<u64>();
+        for (idx, wb) in w.iter().enumerate() {
+            let kv = _mm512_loadu_si512(src.add(8 * idx).cast());
+            let w0 = _mm512_load_si512(wb.c0.as_ptr().cast());
+            let w1 = _mm512_load_si512(wb.c1.as_ptr().cast());
+            a0 = _mm512_ternarylogic_epi64::<0x96>(
+                a0,
+                _mm512_clmulepi64_epi128::<0x00>(w0, kv),
+                _mm512_clmulepi64_epi128::<0x11>(w0, kv),
+            );
+            a1 = _mm512_ternarylogic_epi64::<0x96>(
+                a1,
+                _mm512_clmulepi64_epi128::<0x00>(w1, kv),
+                _mm512_clmulepi64_epi128::<0x11>(w1, kv),
+            );
+        }
+        F128::new(
+            primitives::field::gf2_64::reduce(sum_lanes_u128(a0)),
+            primitives::field::gf2_64::reduce(sum_lanes_u128(a1)),
+        )
+    }
+}
+
+/// Paired 2-pattern base-field dot product on `&[F64]`: loads `vals` ONCE per pair of active
+/// patterns (`-50%` loads + `vpternlogq` XOR fusion!).
+#[inline]
+fn dot_base_f64_pair(wa: &[TurboWeights8], wb: &[TurboWeights8], vals: &[F64]) -> (F128, F128) {
+    assert_eq!(vals.len(), 8 * wa.len());
+    assert_eq!(wa.len(), wb.len());
+    unsafe {
+        let z = _mm512_setzero_si512();
+        let (mut a0, mut a1) = (z, z);
+        let (mut b0, mut b1) = (z, z);
+        let src = vals.as_ptr().cast::<u64>();
+        for (idx, (wa_b, wb_b)) in wa.iter().zip(wb).enumerate() {
+            let kv = _mm512_loadu_si512(src.add(8 * idx).cast());
+            let wa0 = _mm512_load_si512(wa_b.c0.as_ptr().cast());
+            let wa1 = _mm512_load_si512(wa_b.c1.as_ptr().cast());
+            a0 = _mm512_ternarylogic_epi64::<0x96>(
+                a0,
+                _mm512_clmulepi64_epi128::<0x00>(wa0, kv),
+                _mm512_clmulepi64_epi128::<0x11>(wa0, kv),
+            );
+            a1 = _mm512_ternarylogic_epi64::<0x96>(
+                a1,
+                _mm512_clmulepi64_epi128::<0x00>(wa1, kv),
+                _mm512_clmulepi64_epi128::<0x11>(wa1, kv),
+            );
+
+            let wb0 = _mm512_load_si512(wb_b.c0.as_ptr().cast());
+            let wb1 = _mm512_load_si512(wb_b.c1.as_ptr().cast());
+            b0 = _mm512_ternarylogic_epi64::<0x96>(
+                b0,
+                _mm512_clmulepi64_epi128::<0x00>(wb0, kv),
+                _mm512_clmulepi64_epi128::<0x11>(wb0, kv),
+            );
+            b1 = _mm512_ternarylogic_epi64::<0x96>(
+                b1,
+                _mm512_clmulepi64_epi128::<0x00>(wb1, kv),
+                _mm512_clmulepi64_epi128::<0x11>(wb1, kv),
+            );
+        }
+        let fin = |x0: __m512i, x1: __m512i| {
+            F128::new(
+                primitives::field::gf2_64::reduce(sum_lanes_u128(x0)),
+                primitives::field::gf2_64::reduce(sum_lanes_u128(x1)),
+            )
+        };
+        (fin(a0, a1), fin(b0, b1))
+    }
+}
+
 #[inline(always)]
 fn bit_transpose_64bytes_avx512(group: &[F64; 8], col: &mut [u8; BF_ROWS]) {
     unsafe {
@@ -488,22 +567,20 @@ fn bit_transpose_64bytes_avx512(group: &[F64; 8], col: &mut [u8; BF_ROWS]) {
 
 struct Low {
     table: Vec<F128x8>,
-    packed: Vec<Weights8>,
     turbo: Vec<TurboWeights8>,
 }
 
 impl Low {
     fn new(factors: &[Factor]) -> Self {
         let t = table(factors);
-        let packed = t.as_chunks::<8>().0.iter().map(Weights8::new).collect();
         let turbo = t.as_chunks::<8>().0.iter().map(TurboWeights8::new).collect();
         let table = t.as_chunks::<8>().0.iter().map(F128x8::from_array).collect();
-        Self { table, packed, turbo }
+        Self { table, turbo }
     }
 
     #[inline]
     fn dot(&self, block: &[F64]) -> F128 {
-        dot_base(&self.packed, block).reduce()
+        dot_base_f64(&self.turbo, block)
     }
 
     #[inline]
@@ -599,33 +676,53 @@ impl Projection {
         let repeat = |h: usize| repeats.get(h) == Some(&true);
         let range = self.blocks.len();
         let mut cols = [[0u8; BF_ROWS]; CHUNKS];
-        for first in (0..n_blocks).step_by(SWEEP) {
-            let blocks = first..(first + SWEEP).min(n_blocks);
-            for (p, (pattern, dot)) in live.patterns.iter().zip(&mut self.dots).enumerate() {
-                for h in blocks.clone() {
-                    if !repeat(h) {
-                        *dot = None;
-                    }
-                    if pattern.active[start + h] {
-                        self.q[p * range + start + h - self.blocks.start] =
-                            *dot.get_or_insert_with(|| pattern.low.dot(block(h)));
+        for h in 0..n_blocks {
+            let is_rep = repeat(h);
+            let blk = block(h);
+            let b = start + h;
+            let rel = b - self.blocks.start;
+            let mut pending: Option<usize> = None;
+            for p in 0..live.patterns.len() {
+                if !is_rep {
+                    self.dots[p] = None;
+                }
+                if live.patterns[p].active[b] {
+                    if let Some(val) = self.dots[p] {
+                        self.q[p * range + rel] = val;
+                    } else if let Some(prev) = pending.take() {
+                        let (va, vb) = dot_base_f64_pair(
+                            &live.patterns[prev].low.turbo,
+                            &live.patterns[p].low.turbo,
+                            blk,
+                        );
+                        self.dots[prev] = Some(va);
+                        self.q[prev * range + rel] = va;
+                        self.dots[p] = Some(vb);
+                        self.q[p * range + rel] = vb;
+                    } else {
+                        pending = Some(p);
                     }
                 }
             }
-            for h in blocks {
-                if !repeat(h) {
+            if let Some(p) = pending {
+                let v = live.patterns[p].low.dot(blk);
+                self.dots[p] = Some(v);
+                self.q[p * range + rel] = v;
+            }
+            if !live.rings.is_empty() {
+                if !is_rep {
                     flush_rings(&mut self.folds, &mut self.masses, &mut self.sigmas);
                 }
                 let mut transposed = false;
                 for ((ring, fold), mass) in live.rings.iter().zip(&mut self.folds).zip(&mut self.masses) {
-                    let e_hi = ring.e_hi[start + h];
+                    let e_hi = ring.e_hi[b];
                     if e_hi == F128::ZERO {
                         continue;
                     }
                     *mass += e_hi;
                     fold.get_or_insert_with(|| {
                         if !transposed {
-                            for (col, group) in cols.iter_mut().zip(block(h).as_chunks::<8>().0) {
+                            for (col, group) in cols.iter_mut().zip(blk.as_chunks::<8>().0) {
                                 bit_transpose_64bytes_avx512(group, col);
                             }
                             transposed = true;
@@ -1665,34 +1762,52 @@ impl LaneRoundsTurbo {
 
     fn project_stack(&mut self, needs: &[bool]) -> Vec<F128> {
         let (nt, n, lb) = (self.n_terms, self.n_lanes, self.lane_block);
-        let (stack, terms) = (&self.stack, &self.terms);
+        let (stack, terms) = (&self.stack, &mut self.terms);
         let low = terms.low_vars;
+        let compute_reps = low == LOW_VARS;
+        let n_blocks = 1usize << (terms.lane_vars - low);
+        let mut reps_buf = if compute_reps { vec![false; n * n_blocks] } else { Vec::new() };
+        let reps_ptr = parallel::SendPtr(reps_buf.as_mut_ptr());
         let rows = terms.project_rows(
             n,
             2,
             |l, _| &needs[l / 2 * nt..][..nt],
             |l, blocks, feed| {
                 let lane = &stack[l * lb..(l + 1) * lb];
+                let lane_u64 = primitives::cast_slice::<F64, u64>(lane);
                 let mut scratch = (l % 2 == 0).then(|| (vec![F64::ZERO; SWEEP << low], [false; SWEEP]));
-                let tags = terms.lane_repeats(l, blocks.clone());
+                let mut sweep_reps = [false; SWEEP];
                 let mut last = None;
                 for start in blocks.clone().step_by(SWEEP) {
                     let sweep = start..(start + SWEEP).min(blocks.end);
+                    let slen = sweep.len();
                     let words = (sweep.start << low)..(sweep.end << low);
-                    feed(0, start, &lane[words.clone()], terms.lane_repeats(l, sweep.clone()));
+                    if compute_reps {
+                        let out_reps = unsafe { reps_ptr.slice(l * n_blocks + sweep.start, slen) };
+                        for (k, b) in sweep.clone().enumerate() {
+                            let is_rep = b > 0
+                                && lane_u64[b << low..(b + 1) << low]
+                                    == lane_u64[(b - 1) << low..b << low];
+                            sweep_reps[k] = is_rep;
+                            out_reps[k] = is_rep;
+                        }
+                    }
+                    let cur_reps = if compute_reps { &sweep_reps[..slen] } else { &[] };
+                    feed(0, start, &lane[words.clone()], cur_reps);
                     let Some((x, x_tags)) = scratch.as_mut() else {
                         continue;
                     };
                     for (k, b) in sweep.clone().enumerate() {
                         let (first, out) = (b << low, &mut x[k << low..(k + 1) << low]);
                         mul_x_block_f64(&lane[first..first + out.len()], first, outside(lane), out);
-                        x_tags[k] = last == Some(out[0]) && tags.get(b - blocks.start) == Some(&true);
+                        x_tags[k] = last == Some(out[0]) && cur_reps.get(k) == Some(&true);
                         last = Some(out[0]);
                     }
-                    feed(1, start, &x[..words.len()], &x_tags[..sweep.len()]);
+                    feed(1, start, &x[..words.len()], &x_tags[..slen]);
                 }
             },
         );
+        terms.repeats = reps_buf;
         self.p = rows.chunks_exact(nt).step_by(2).flatten().copied().collect();
         rows.chunks_exact(nt).skip(1).step_by(4).flatten().copied().collect()
     }
@@ -2581,15 +2696,8 @@ pub fn open_commitment_turbo_raw(
     let n_lanes_full = 1usize << lane_bits;
     let n_lanes = stack.len() / lane_block;
 
-    let repeats = if low_vars == LOW_VARS {
-        let blocks = primitives::cast_slice::<F64, u64>(&stack)
-            .as_chunks::<{ 1 << LOW_VARS }>()
-            .0;
-        parallel::map_collect(blocks.len(), |b| b > 0 && blocks[b] == blocks[b - 1])
-    } else {
-        Vec::new()
-    };
-
+    // `repeats` is fused directly into `LaneRoundsTurbo::project_stack` (`r0`) while each 8 KiB block
+    // is L1d-hot — eliminating a full 210–420 MiB DDR5 pre-scan over `stack`!
     let mut terms = Terms {
         lane_vars,
         low_vars,
@@ -2597,7 +2705,7 @@ pub fn open_commitment_turbo_raw(
         ranges: Vec::new(),
         patterns: Vec::new(),
         rings: Vec::new(),
-        repeats,
+        repeats: Vec::new(),
     };
     let mut lanes_w: Vec<F128> = Vec::new();
     for (c, claim) in point_claims.iter().enumerate() {
