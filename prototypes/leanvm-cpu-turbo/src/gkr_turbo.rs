@@ -42,9 +42,9 @@ fn mixed_points() -> [usize; MIXED] {
 }
 use keccak_gkr::{Opening, Openings, OutputClaim, Shape, WordOpening};
 use primitives::bit_fold::{BLOCK as BF_ROWS, BitFold};
-use primitives::field::{F64, F128, F128Unreduced, powers};
+use primitives::field::{F64, F128, F128Unreduced, dot_base, powers};
 use primitives::hash::STATE_LANES;
-use primitives::multilinear::{eq_table, interp, mle_eval, poly_eval};
+use primitives::multilinear::{eq_table, interp, mle_eval, packed_eq, poly_eval};
 use primitives::stream::Stream;
 use primitives::transcript::ProverState;
 use verifier::keccak::{BITS, EMBED_BITS, LANE_BITS, LOCAL_BITS, PACK, PRODUCT_BITS, along, linear_transpose};
@@ -756,17 +756,43 @@ fn word_weights(shape: Shape, claim: &Claim) -> Vec<F128> {
         .collect()
 }
 
-/// Evaluates `mle_eval` ONLY on the committed active lanes (`committed.len() / n`, e.g. 50 instead of 64!).
-/// Trailing absent lanes evaluate identically to `F128::ZERO`.
+/// Evaluates `mle_eval` ONLY on the committed active lanes (`committed.len() / n`, e.g. 50 instead of 64!)
+/// with shared `packed_eq(&instance[..10])` + `eq_table(&instance[10..])` and load-balanced 64-row chunks
+/// (eliminating 50× redundant `packed_eq` builds and 50-on-32-thread tail imbalance!).
 fn output_claim_turbo(shape: Shape, committed: &[F64], instance: &[F128], claim: &Claim) -> (Vec<F128>, F128) {
+    const LOW_VARS: usize = 10;
+    const CHUNK_ROWS: usize = 64;
     let n = shape.n();
     let total_slots = 1usize << shape.slot_log();
     let active_slots = (committed.len() / n).min(total_slots);
-    let active_words = parallel::map_collect(active_slots, |slot| {
-        mle_eval(&committed[slot * n..][..n], instance)
-    });
     let mut words = vec![F128::ZERO; total_slots];
-    words[..active_slots].copy_from_slice(&active_words);
+    if instance.len() >= LOW_VARS {
+        let low = packed_eq(&instance[..LOW_VARS]);
+        let high = eq_table(&instance[LOW_VARS..]);
+        let n_rows = high.len();
+        let chunks_per_slot = n_rows.div_ceil(CHUNK_ROWS);
+        let partials: Vec<F128> = parallel::map_collect(active_slots * chunks_per_slot, |task| {
+            let slot = task / chunks_per_slot;
+            let ci = task % chunks_per_slot;
+            let r0 = ci * CHUNK_ROWS;
+            let r1 = (r0 + CHUNK_ROWS).min(n_rows);
+            let col = &committed[slot * n..][..n];
+            let mut acc = F128Unreduced::ZERO;
+            for r in r0..r1 {
+                let d = dot_base(&low, &col[r << LOW_VARS..(r + 1) << LOW_VARS]).reduce();
+                acc ^= high[r].mul_unreduced(d);
+            }
+            acc.reduce()
+        });
+        for (slot, chunk) in partials.chunks_exact(chunks_per_slot).enumerate() {
+            words[slot] = chunk.iter().copied().sum();
+        }
+    } else {
+        let active_words = parallel::map_collect(active_slots, |slot| {
+            mle_eval(&committed[slot * n..][..n], instance)
+        });
+        words[..active_slots].copy_from_slice(&active_words);
+    }
     let value = dot(&words, &word_weights(shape, claim));
     (words, value)
 }
@@ -830,15 +856,6 @@ fn open_outputs(
     }
 }
 
-#[inline(always)]
-fn le_bytes(words: &[u64; BLOCK_WORDS]) -> [u8; 64] {
-    let mut bytes = [0u8; 64];
-    for (bytes, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(words) {
-        *bytes = word.to_le_bytes();
-    }
-    bytes
-}
-
 /// Fast `fold_packs` reading directly from `committed` (eliminates storing round 0 AND eliminates
 /// recomputing Chi+Iota on round 12!).
 ///
@@ -858,17 +875,25 @@ fn fold_packs_from_committed(shape: Shape, committed: &[F64], written: usize, po
         .collect();
     let fold = BitFold::new(&weights);
 
-    // One task per committed lane (`50` tasks on 16 cores!): each lane reads its contiguous `n` words
-    // ONCE (instead of 16× per lane!) and transposes 64 instances at a time into `words[64][8]`!
-    let per_lane: Vec<[[F128; BF_ROWS]; 16]> = parallel::map_collect(shape.slots(), |lane| {
+    let n_runs = written.div_ceil(1 << run_vars);
+    // Split each lane across `splits` run-chunks (`50 * splits` tasks on 32 threads) to eliminate
+    // 50-on-32-thread tail imbalance while keeping each task's memory reads contiguous!
+    let splits = if n_runs >= 16 { 4 } else if n_runs >= 4 { 2 } else { 1 };
+    let runs_per_split = n_runs.div_ceil(splits);
+    let slots = shape.slots();
+    let partials: Vec<[[F128; BF_ROWS]; 16]> = parallel::map_collect(slots * splits, |task| {
+        let lane = task / splits;
+        let sp = task % splits;
+        let run_lo = sp * runs_per_split;
+        let run_hi = (run_lo + runs_per_split).min(n_runs);
         let col_slice = &committed[lane * n..][..n];
         let mut acc = [[F128Unreduced::ZERO; BF_ROWS]; 16];
-        // Scratch for one run's 16 groups of 4 z-slices: `cols[group][32][64]`.
         let mut cols = [[[0u8; BF_ROWS]; 32]; 16];
         let mut rows64 = [0u64; 64];
         let mut bit_words = [[0u64; BLOCK_WORDS]; 64];
 
-        for (run, &scale) in runs.iter().enumerate().take(written.div_ceil(1 << run_vars)) {
+        for run in run_lo..run_hi {
+            let scale = runs[run];
             let n_blks = (1 << run_vars).min(written - (run << run_vars));
             for c in cols.iter_mut() {
                 *c = [[0u8; BF_ROWS]; 32];
@@ -877,9 +902,8 @@ fn fold_packs_from_committed(shape: Shape, committed: &[F64], written: usize, po
                 let g = (run << run_vars) + blk;
                 let base = g * 512;
                 for w in 0..BLOCK_WORDS {
-                    for i in 0..64 {
-                        rows64[i] = col_slice[base + 64 * w + i].0;
-                    }
+                    let src = &col_slice[base + 64 * w..][..64];
+                    rows64.copy_from_slice(primitives::cast_slice::<F64, u64>(src));
                     unsafe { transpose64_avx512(&mut rows64) };
                     for z in 0..64 {
                         bit_words[z][w] = rows64[z];
@@ -888,7 +912,8 @@ fn fold_packs_from_committed(shape: Shape, committed: &[F64], written: usize, po
                 for grp in 0..16 {
                     for dz in 0..4 {
                         let mut gathered = [0u8; 64];
-                        primitives::bits::bit_transpose_64bytes(&le_bytes(&bit_words[4 * grp + dz]), &mut gathered);
+                        let bytes: &[u8; 64] = &primitives::cast_slice::<u64, [u8; 64]>(&bit_words[4 * grp + dz])[0];
+                        primitives::bits::bit_transpose_64bytes(bytes, &mut gathered);
                         for (p, gathered) in gathered.as_chunks::<16>().0.iter().enumerate() {
                             cols[grp][4 * blk + p][16 * dz..][..16].copy_from_slice(gathered);
                         }
@@ -903,29 +928,26 @@ fn fold_packs_from_committed(shape: Shape, committed: &[F64], written: usize, po
                 }
             }
         }
-        let pad_word = if written < shape.n_blocks() {
-            col_slice[written * 512].0
-        } else {
-            0
-        };
-        std::array::from_fn(|grp| {
-            std::array::from_fn(|r| {
-                let z = 4 * grp + r / 16;
-                acc[grp][r].reduce()
-                    + if written < shape.n_blocks() && ((pad_word >> z) & 1 == 1) {
-                        padding
-                    } else {
-                        F128::ZERO
-                    }
-            })
-        })
+        std::array::from_fn(|grp| std::array::from_fn(|r| acc[grp][r].reduce()))
     });
 
     let mut out = vec![F128::ZERO; (16 * 64) << shape.slot_log()];
-    for (lane, groups) in per_lane.iter().enumerate() {
-        for (grp, sums) in groups.iter().enumerate() {
+    for lane in 0..slots {
+        let pad_word = if written < shape.n_blocks() {
+            committed[lane * n + written * 512].0
+        } else {
+            0
+        };
+        for grp in 0..16 {
             let z = 4 * grp;
-            for (r, &sum) in sums.iter().enumerate() {
+            for r in 0..BF_ROWS {
+                let mut sum = F128::ZERO;
+                for sp in 0..splits {
+                    sum += partials[lane * splits + sp][grp][r];
+                }
+                if written < shape.n_blocks() && ((pad_word >> (z + r / 16)) & 1 == 1) {
+                    sum += padding;
+                }
                 out[(r % 16 + 16 * lane) * 64 + z + r / 16] = sum;
             }
         }
@@ -975,7 +997,7 @@ fn open_inputs(ps: &mut ProverState, witness: &TurboWitness, committed: &[F64], 
                     let steps = &spare_slice[slot * n + (chunk << CHUNK_VARS)..][..1 << CHUNK_VARS];
                     let mut cols = [[0u8; BF_ROWS]; (1 << CHUNK_VARS) / 8];
                     for (col, steps) in cols.iter_mut().zip(steps.as_chunks::<8>().0) {
-                        primitives::bits::bit_transpose_64bytes(&le_bytes(&steps.map(|s| s.0)), col);
+                        primitives::bits::bit_transpose_64bytes(&primitives::cast_slice::<F64, [u8; 64]>(steps)[0], col);
                     }
                     let mut sums = [F128::ZERO; BF_ROWS];
                     fold_bf.fold_columns(&cols, &mut sums);

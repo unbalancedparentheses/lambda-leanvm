@@ -62,15 +62,16 @@ pub fn open(ps: &mut ProverState, c: Committed, q: Vec<F64>, points: &[StackClai
     let points = [points, &[c.ood]].concat();
     crate::workspace::with_workspace(|ws| {
         open_commitment_turbo_raw(ps, c.mu, q, c.prover_data, &cfg, &points, ring, &mut ws.pcs);
-        // Drop L1 codeword cache so it doesn't sit idle during `commit` + `bus` Peak RSS!
+        // Release transient `l1_codeword_buf` and `pair_f/g` back to jemalloc between proofs!
+        // `Bus` runs BEFORE `pcs::open` and frees `~994 MiB` of warm dirty extents, which `pair_f/g`
+        // (`~450 MiB`) then reuses with 0 faults — and releasing `pair_f/g` after `pcs::open` hands
+        // those warm pages RIGHT BACK to the next proof's `Bus`, eliminating Warm-1's `+29 ms` page
+        // fault spike AND cutting Rate 1/2 Peak RSS by ~450 MiB!
         ws.pcs.l1_codeword_buf = None;
-        // On Rate 1/4 (`TurboCodeword::Nothing`), return `keccak_extent` & `pair_f/g` dirty extents
-        // to jemalloc between proofs so the next proof's 1 GiB half-coset buffer reuses warm pages
-        // with zero page faults AND Peak RSS drops below EF's 3.24 GiB!
+        ws.pcs.pair_f = [None, None];
+        ws.pcs.pair_g = [None, None];
         if c.log_inv_rate >= 2 {
             ws.keccak_extent = None;
-            ws.pcs.pair_f = [None, None];
-            ws.pcs.pair_g = [None, None];
         }
     });
 }

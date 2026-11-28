@@ -249,7 +249,7 @@ fn main() {
     let ckpt_k: usize = std::env::var("WITNESS_K")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(3);
+        .unwrap_or(if n_log >= 20 { 4 } else { 3 });
     let only = std::env::var("ONLY").ok();
 
     let n = 1usize << n_log;

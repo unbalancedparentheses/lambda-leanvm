@@ -190,18 +190,27 @@ fn expand(form: &Form, cols: &[&[F64]], eqr: &[F128], half: usize) -> (State, [F
                 let outs = lows.chunks_exact_mut(width).zip(highs.chunks_exact_mut(width));
                 for ((i, (lo, hi)), v) in rows.zip(outs).zip(vals.chunks_exact(2 * n)) {
                     let (lo_k, hi_k) = v.split_at(n);
-                    entries(lo_k, lo);
-                    entries(hi_k, hi);
-                    let (lo, hi) = unsafe { (lo.assume_init_mut(), hi.assume_init_mut()) };
+                    let lo0 = dot(&lin, lo_k);
+                    let hi0 = dot(&lin, hi_k);
+                    lo[0].write(lo0);
+                    hi[0].write(hi0);
                     let (mut p0, mut p1, mut slope) = (Prod8::ZERO, Prod8::ZERO, Prod8::ZERO);
-                    for (g, (left, _)) in form.groups.iter().enumerate() {
-                        p0 ^= lo[2 + 2 * g].mul_base_unreduced(lo_k[*left]);
-                        p1 ^= hi[2 + 2 * g].mul_base_unreduced(hi_k[*left]);
-                        slope ^= (lo[2 + 2 * g] + hi[2 + 2 * g]).mul_base_unreduced(lo_k[*left] + hi_k[*left]);
+                    for (g, ((left, _), right)) in form.groups.iter().zip(&rights).enumerate() {
+                        let lk = lo_k[*left];
+                        let hk = hi_k[*left];
+                        let lr = dot(right, lo_k);
+                        let hr = dot(right, hi_k);
+                        lo[1 + 2 * g].write(F128x8::from(lk));
+                        lo[2 + 2 * g].write(lr);
+                        hi[1 + 2 * g].write(F128x8::from(hk));
+                        hi[2 + 2 * g].write(hr);
+                        p0 ^= lr.mul_base_unreduced(lk);
+                        p1 ^= hr.mul_base_unreduced(hk);
+                        slope ^= (lr + hr).mul_base_unreduced(lk + hk);
                     }
                     let eq = load_e(eqr, i);
-                    acc[0] ^= (p0.reduce_lanes() + lo[0]).mul_unreduced(eq);
-                    acc[1] ^= (p1.reduce_lanes() + hi[0]).mul_unreduced(eq);
+                    acc[0] ^= (p0.reduce_lanes() + lo0).mul_unreduced(eq);
+                    acc[1] ^= (p1.reduce_lanes() + hi0).mul_unreduced(eq);
                     acc[2] ^= slope.reduce_lanes().mul_unreduced(eq);
                 }
             },
@@ -237,35 +246,96 @@ fn block_message(lo: &[F128x8], hi: &[F128x8], eq: F128x8, at_one: bool, acc: &m
     acc[1] ^= slope.reduce_lanes().mul_unreduced(eq);
 }
 
-fn fold_and_message(form: &Form, state: &mut State, r: F128, half: usize, eqr: &[F128], at_one: bool) -> [F128; 2] {
-    if half < 16 {
-        fold_small(state, r, half);
-        return message_small(form, state, eqr, half / 2, at_one);
+#[inline(always)]
+fn fused_fold_and_block_msg<const AT_ONE: bool>(
+    lo: &mut [F128x8],
+    hi: &mut [F128x8],
+    upper_lo: &[F128x8],
+    upper_hi: &[F128x8],
+    r8: F128x8,
+    eq: F128x8,
+    acc: &mut [Prod8; 2],
+) {
+    let width = lo.len();
+    let l0 = lo[0] + (lo[0] + upper_lo[0]) * r8;
+    lo[0] = l0;
+    let h0 = hi[0] + (hi[0] + upper_hi[0]) * r8;
+    hi[0] = h0;
+    let (mut endpoint, mut slope) = (Prod8::ZERO, Prod8::ZERO);
+    let mut g = 1;
+    while g < width {
+        let la = lo[g] + (lo[g] + upper_lo[g]) * r8;
+        let lb = lo[g + 1] + (lo[g + 1] + upper_lo[g + 1]) * r8;
+        lo[g] = la;
+        lo[g + 1] = lb;
+        let ha = hi[g] + (hi[g] + upper_hi[g]) * r8;
+        let hb = hi[g + 1] + (hi[g + 1] + upper_hi[g + 1]) * r8;
+        hi[g] = ha;
+        hi[g + 1] = hb;
+        if AT_ONE {
+            endpoint ^= ha.mul_unreduced(hb);
+        } else {
+            endpoint ^= la.mul_unreduced(lb);
+        }
+        slope ^= (la + ha).mul_unreduced(lb + hb);
+        g += 2;
     }
+    let end0 = if AT_ONE { h0 } else { l0 };
+    acc[0] ^= (endpoint.reduce_lanes() + end0).mul_unreduced(eq);
+    acc[1] ^= slope.reduce_lanes().mul_unreduced(eq);
+}
+
+fn fold_and_message_inner<const AT_ONE: bool>(
+    form: &Form,
+    state: &mut State,
+    r: F128,
+    half: usize,
+    eqr: &[F128],
+) -> [F128; 2] {
     let (blocks, width) = (half / 16, form.width());
     let r8 = F128x8::splat(r);
     let (left, right) = state.split_at_mut(2 * blocks * width);
     let (q0, q1) = left.split_at_mut(blocks * width);
     let (q2, q3) = right.split_at_mut(blocks * width);
-    let acc = parallel::map_reduce_chunks_mut(
-        [q0, q1, q2, q3],
-        [FOLD_BLOCKS * width; 4],
-        || (),
-        || [Prod8::ZERO; 2],
-        |(), acc, t, [lo, hi, upper_lo, upper_hi]| {
-            let halves = lo.chunks_exact_mut(width).zip(hi.chunks_exact_mut(width));
-            let uppers = upper_lo.chunks_exact(width).zip(upper_hi.chunks_exact(width));
-            for (k, ((lo, hi), (upper_lo, upper_hi))) in task_blocks(t, blocks, FOLD_BLOCKS).zip(halves.zip(uppers)) {
-                for (v, &u) in lo.iter_mut().zip(upper_lo).chain(hi.iter_mut().zip(upper_hi)) {
-                    *v = *v + (*v + u) * r8;
+    let acc = if blocks < 32 {
+        let mut acc = [Prod8::ZERO; 2];
+        let halves = q0.chunks_exact_mut(width).zip(q1.chunks_exact_mut(width));
+        let uppers = q2.chunks_exact(width).zip(q3.chunks_exact(width));
+        for (k, ((lo, hi), (upper_lo, upper_hi))) in halves.zip(uppers).enumerate() {
+            fused_fold_and_block_msg::<AT_ONE>(lo, hi, upper_lo, upper_hi, r8, load_e(eqr, 8 * k), &mut acc);
+        }
+        acc
+    } else {
+        parallel::map_reduce_chunks_mut(
+            [q0, q1, q2, q3],
+            [FOLD_BLOCKS * width; 4],
+            || (),
+            || [Prod8::ZERO; 2],
+            |(), acc, t, [lo, hi, upper_lo, upper_hi]| {
+                let halves = lo.chunks_exact_mut(width).zip(hi.chunks_exact_mut(width));
+                let uppers = upper_lo.chunks_exact(width).zip(upper_hi.chunks_exact(width));
+                for (k, ((lo, hi), (upper_lo, upper_hi))) in task_blocks(t, blocks, FOLD_BLOCKS).zip(halves.zip(uppers))
+                {
+                    fused_fold_and_block_msg::<AT_ONE>(lo, hi, upper_lo, upper_hi, r8, load_e(eqr, 8 * k), acc);
                 }
-                block_message(lo, hi, load_e(eqr, 8 * k), at_one, acc);
-            }
-        },
-        xor,
-    );
+            },
+            xor,
+        )
+    };
     state.truncate(2 * blocks * width);
     finish(acc, form.constant)
+}
+
+fn fold_and_message(form: &Form, state: &mut State, r: F128, half: usize, eqr: &[F128], at_one: bool) -> [F128; 2] {
+    if half < 16 {
+        fold_small(state, r, half);
+        return message_small(form, state, eqr, half / 2, at_one);
+    }
+    if at_one {
+        fold_and_message_inner::<true>(form, state, r, half, eqr)
+    } else {
+        fold_and_message_inner::<false>(form, state, r, half, eqr)
+    }
 }
 
 fn fold_small(state: &mut State, r: F128, half: usize) {

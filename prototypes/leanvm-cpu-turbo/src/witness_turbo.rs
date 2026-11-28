@@ -328,43 +328,67 @@ impl TurboWitness {
         }
     }
 
-    /// Compute the exact `OutputClaim` directly from the last checkpoint (`<= ckpt_k - 1` rounds + Chi+Iota).
+    /// Compute the exact `OutputClaim` directly from the last checkpoint (`<= ckpt_k - 1` rounds +
+    /// AVX-512 `vpternlogq(0xD2)` Chi+Iota + factored `packed_eq(&instance[..6])` `dot_base`!).
+    /// Eliminates the `16 MiB` full `eq_table` allocation and `26.2M` scalar `F128×F64` multiplies!
     pub fn output_claim_from_witness(&self, instance: Vec<F128>) -> OutputClaim {
         let shape = self.shape;
-        let eq = eq_table(&instance);
+        let low_eq = primitives::multilinear::packed_eq(&instance[..6]);
+        let high_eq = eq_table(&instance[6..]);
 
         let lanes = parallel::map_reduce_with_state(
             shape.n_blocks(),
-            || [0u64; 64],
+            || ([0u64; 64], [[0u64; BLOCK_WORDS]; 64]),
             || [F128Unreduced::ZERO; STATE_LANES],
-            |rows, acc, g| {
+            |(rows, chi_buf), acc, g| {
                 with_advance_scratch(|scratch| {
                     let block = self.layer_into(ROUNDS, g, scratch);
-                    let eq_blk = &eq[g * BLOCK..][..BLOCK];
+                    let blk_zmm = block.as_ptr().cast::<__m512i>();
+                    let chi_zmm = chi_buf.as_mut_ptr().cast::<__m512i>();
                     for lane in 0..STATE_LANES {
                         let a_base = 64 * lane;
                         let b_base = along(a_base, 1);
                         let c_base = along(a_base, 2);
+                        unsafe {
+                            if lane == 0 {
+                                let rc = RC[ROUNDS - 1];
+                                let all_ones = _mm512_set1_epi64(-1i64);
+                                for z in 0..64 {
+                                    let a = _mm512_loadu_si512(blk_zmm.add(a_base + z));
+                                    let b = _mm512_loadu_si512(blk_zmm.add(b_base + z));
+                                    let c = _mm512_loadu_si512(blk_zmm.add(c_base + z));
+                                    let mut v = _mm512_ternarylogic_epi64::<0xD2>(a, b, c);
+                                    if (rc >> z) & 1 == 1 {
+                                        v = _mm512_xor_si512(v, all_ones);
+                                    }
+                                    _mm512_storeu_si512(chi_zmm.add(z), v);
+                                }
+                            } else {
+                                for z in 0..64 {
+                                    let a = _mm512_loadu_si512(blk_zmm.add(a_base + z));
+                                    let b = _mm512_loadu_si512(blk_zmm.add(b_base + z));
+                                    let c = _mm512_loadu_si512(blk_zmm.add(c_base + z));
+                                    _mm512_storeu_si512(
+                                        chi_zmm.add(z),
+                                        _mm512_ternarylogic_epi64::<0xD2>(a, b, c),
+                                    );
+                                }
+                            }
+                        }
+                        let mut sum = acc[lane];
                         for w in 0..BLOCK_WORDS {
                             for z in 0..64 {
-                                let a = block[(a_base + z) * BLOCK_WORDS + w];
-                                let b = block[(b_base + z) * BLOCK_WORDS + w];
-                                let c = block[(c_base + z) * BLOCK_WORDS + w];
-                                let iota = if lane == 0 && ((RC[ROUNDS - 1] >> z) & 1 == 1) {
-                                    !0u64
-                                } else {
-                                    0u64
-                                };
-                                rows[z] = a ^ (!b & c) ^ iota;
+                                rows[z] = chi_buf[z][w];
                             }
                             unsafe { transpose64_avx512(rows) };
-                            let eq_w = &eq_blk[64 * w..][..64];
-                            let mut sum = acc[lane];
-                            for i in 0..64 {
-                                sum ^= eq_w[i].mul_base_unreduced(F64(rows[i]));
-                            }
-                            acc[lane] = sum;
+                            let d = primitives::field::dot_base(
+                                &low_eq,
+                                primitives::cast_slice::<u64, F64>(&rows[..]),
+                            )
+                            .reduce();
+                            sum ^= high_eq[8 * g + w].mul_unreduced(d);
                         }
+                        acc[lane] = sum;
                     }
                 });
             },
@@ -548,16 +572,31 @@ unsafe fn advance_u_avx512(src_u: &[u64], from_round: usize, to_round: usize, sc
     }
 }
 
-/// Fast fused AVX-512 `block_lanes` for `lean_vm_turbo` (ZERO per-block heap allocs, `vpternlogq` Chi+Theta!).
+/// Fast fused AVX-512 `block_lanes` for `lean_vm_turbo` (ZERO per-block zero-fill, `vpternlogq` Chi+Theta!).
 pub fn block_lanes_avx512(depth: usize, inputs: &[[u64; STATE_LANES]]) -> Vec<u64> {
     let slots = STATE_LANES * (ROUNDS / depth);
-    let mut out = vec![0u64; slots * BLOCK];
+    let mut out = primitives::uninit_vec::<u64>(slots * BLOCK);
     with_advance_scratch(|scratch| unsafe {
         run_block_avx512::<true>(depth, 1, inputs, None, scratch, |s, w, words| {
-            out[s * BLOCK + 64 * w..][..64].copy_from_slice(words);
+            let dst = out.as_mut_ptr().add(s * BLOCK + 64 * w).cast::<u64>();
+            std::ptr::copy_nonoverlapping(words.as_ptr(), dst, 64);
         });
     });
-    out
+    unsafe { assume_init_vec(out) }
+}
+
+/// Run `depth` rounds of AVX-512 Keccak on one `<= 512`-instance block and write all committed
+/// lane chunks directly via callback `emit(slot, word_group_0..8, &[u64; 64])` (zero intermediate
+/// `204.8 KiB` heap buffer per block!).
+#[inline]
+pub fn emit_block_lanes_avx512(
+    depth: usize,
+    inputs: &[[u64; STATE_LANES]],
+    emit: impl FnMut(usize, usize, &[u64; 64]),
+) {
+    with_advance_scratch(|scratch| unsafe {
+        run_block_avx512::<true>(depth, 1, inputs, None, scratch, emit);
+    });
 }
 
 unsafe fn run_block_avx512<const EMIT: bool>(

@@ -18,6 +18,7 @@ use keccak_gkr::kernels::GROUP;
 use keccak_gkr::rmfe::RMFE;
 
 use crate::gkr_tables::byte_planes_to_words;
+use primitives::simd::transpose8;
 
 const BLOCK_WORDS: usize = 8;
 const LANES: usize = 8;
@@ -126,7 +127,11 @@ const WEIGHT: [Maps; 16] = {
     maps
 };
 
-const CRT: [Maps; ACTIVE_POINTS] = {
+/// Transposed 176×176 CRT inverse columns: `CRT_COLS[8 * pt + c]` holds the 176-bit mask of
+/// polynomial degrees `n in 0..176` whose coefficient `c_n` depends on bit `c` of residue `pt`.
+/// Composed once per layer with `Eval_s` into a single `22 × 16` GFNI matrix (`DirectCrtEval128`),
+/// completely eliminating the per-block `CRT` GFNI loop!
+const CRT_COLS: [[u64; WORDS]; 8 * ACTIVE_POINTS] = {
     const N: usize = 8 * ACTIVE_POINTS;
     let mut rows = [[0u64; 2 * WORDS]; N];
     let mut r = 0;
@@ -160,18 +165,18 @@ const CRT: [Maps; ACTIVE_POINTS] = {
         }
         c += 1;
     }
-    let mut maps = [[[0u64; LANES]; RESIDUES]; ACTIVE_POINTS];
+    let mut cols = [[0u64; WORDS]; N];
     let mut n = 0;
     while n < N {
         let mut r = 0;
         while r < N {
             let bit = (rows[n][WORDS + r / 64] >> (r % 64)) & 1;
-            maps[r / 8][n / 8 / LANES][n / 8 % LANES] |= bit << (8 * (7 - (n % 8)) + (r % 8));
+            cols[r][n / 64] |= bit << (n % 64);
             r += 1;
         }
         n += 1;
     }
-    maps
+    cols
 };
 
 #[inline(always)]
@@ -298,14 +303,17 @@ unsafe fn extend8_unrolled(values: &[[__m512i; GROUP]; FACTORS], acc: &mut [__m5
     }
 }
 
-/// `2.75 KiB` L1d-resident AVX-512 `GFNI` evaluator for `P(s) in F128` directly on
-/// `reconstruct_half_planes`'s 22 native byte-planes!
+/// `2.75 KiB` L1d-resident fused `Eval_s ∘ CRT` AVX-512 `GFNI` evaluator!
+///
+/// Composes the `22 × 22` CRT inverse matrix with `P(s) = sum_{n<176} c_n s^n` ONCE per layer
+/// into a single `22 × 16` GFNI byte-matrix (`2.75 KiB`), mapping the 22 `GF(2^8)` evaluation
+/// residues directly to `P(s) ∈ F128` across BOTH block halves simultaneously!
 ///
 /// Eliminates:
-/// - `18×` `transpose_bytes_256` calls/block in `reconstruct_half`,
-/// - `self.sums` staging buffer (`3.12 KiB`/thread),
-/// - `PowerBasis::to_poly` on `eq_table`,
-/// - `780` scalar `mul_wide` (`add_mul`) calls/block, and `PolyEval`!
+/// - The ENTIRE per-block `CRT` GFNI pass (`-1,188` `vgf2p8affineqb` + `-1,188` loads/block),
+/// - `raw_planes` stack scatter/reload (replaced by in-register `transpose8`),
+/// - Half of all `vpbroadcastq` matrix loads (paired 2-halves `eval_both_halves_65_acc`),
+/// - Half of all `out_acc` load/store round-trips (fused `eq[0] * v0 ^ eq[1] * v1` with `vpternlogq`)!
 pub struct SkipEvalGfni128 {
     mats: [[u64; 16]; ACTIVE_POINTS],
 }
@@ -314,16 +322,27 @@ impl SkipEvalGfni128 {
     pub fn new(s: F128) -> Self {
         let pows = powers(s, 8 * ACTIVE_POINTS);
         let mut mats = [[0u64; 16]; ACTIVE_POINTS];
-        for t in 0..ACTIVE_POINTS {
+        for pt in 0..ACTIVE_POINTS {
             let imgs: [[u8; 16]; 8] = std::array::from_fn(|c| {
-                let [lo, hi] = pows[8 * t + c].to_limbs();
+                let col = CRT_COLS[8 * pt + c];
+                let mut val = F128::ZERO;
+                for w in 0..WORDS {
+                    let mut mask = col[w];
+                    let base = 64 * w;
+                    while mask != 0 {
+                        let bit = mask.trailing_zeros() as usize;
+                        val += pows[base + bit];
+                        mask &= mask - 1;
+                    }
+                }
+                let [lo, hi] = val.to_limbs();
                 let mut b = [0u8; 16];
                 b[..8].copy_from_slice(&lo.to_le_bytes());
                 b[8..].copy_from_slice(&hi.to_le_bytes());
                 b
             });
             for o in 0..16 {
-                mats[t][o] = (0..8).fold(0u64, |m, k| {
+                mats[pt][o] = (0..8).fold(0u64, |m, k| {
                     let row = (0..8).fold(0u8, |r, c| r | (((imgs[c][o] >> k) & 1) << c));
                     m | (u64::from(row) << (8 * (7 - k)))
                 });
@@ -333,61 +352,137 @@ impl SkipEvalGfni128 {
     }
 
     #[inline(never)]
-    unsafe fn eval_half_65_acc(
+    unsafe fn eval_both_halves_65_acc(
         &self,
-        planes: &[__m512i; ACTIVE_POINTS],
-        last: &[u8; ACTIVE_POINTS],
-        eq: F128,
+        planes0: &[__m512i; ACTIVE_POINTS],
+        last0: &[u8; ACTIVE_POINTS],
+        planes1: &[__m512i; ACTIVE_POINTS],
+        last1: &[u8; ACTIVE_POINTS],
+        eq_halves: [F128; 2],
         acc: &mut SkipAccF128,
     ) {
         unsafe {
             let zero = _mm512_setzero_si512();
-            let mut out_planes = [zero; 16];
+            // Paired 2-halves evaluation split into `o = 0..8` and `o = 8..16` (16 ZMM accs, 0 spills),
+            // sharing all `22 × 16 = 352` `vpbroadcastq` matrix loads across both halves!
+            let mut out0_lo = [zero; 8];
+            let mut out1_lo = [zero; 8];
             for t in (0..ACTIVE_POINTS).step_by(2) {
-                let (x0, x1) = (planes[t], planes[t + 1]);
+                let (x00, x01) = (planes0[t], planes0[t + 1]);
+                let (x10, x11) = (planes1[t], planes1[t + 1]);
                 let (m0, m1) = (&self.mats[t], &self.mats[t + 1]);
-                for o in 0..16 {
-                    let g0 = _mm512_gf2p8affine_epi64_epi8::<0>(x0, _mm512_set1_epi64(m0[o] as i64));
-                    let g1 = _mm512_gf2p8affine_epi64_epi8::<0>(x1, _mm512_set1_epi64(m1[o] as i64));
-                    out_planes[o] = _mm512_ternarylogic_epi64::<0x96>(out_planes[o], g0, g1);
+                for k in 0..8 {
+                    let mv0 = _mm512_set1_epi64(m0[k] as i64);
+                    let mv1 = _mm512_set1_epi64(m1[k] as i64);
+                    let g00 = _mm512_gf2p8affine_epi64_epi8::<0>(x00, mv0);
+                    let g01 = _mm512_gf2p8affine_epi64_epi8::<0>(x01, mv1);
+                    out0_lo[k] = _mm512_ternarylogic_epi64::<0x96>(out0_lo[k], g00, g01);
+                    let g10 = _mm512_gf2p8affine_epi64_epi8::<0>(x10, mv0);
+                    let g11 = _mm512_gf2p8affine_epi64_epi8::<0>(x11, mv1);
+                    out1_lo[k] = _mm512_ternarylogic_epi64::<0x96>(out1_lo[k], g10, g11);
                 }
             }
-            let words0 = byte_planes_to_words(out_planes[0..8].try_into().unwrap());
-            let words1 = byte_planes_to_words(out_planes[8..16].try_into().unwrap());
+            let w0_h0 = byte_planes_to_words(&out0_lo);
+            let w0_h1 = byte_planes_to_words(&out1_lo);
 
-            let [wl0, wl1] = eq.to_limbs();
-            let w0 = _mm512_set1_epi64(wl0 as i64);
-            let w1 = _mm512_set1_epi64(wl1 as i64);
-            let ws = _mm512_set1_epi64((wl0 ^ wl1) as i64);
+            let mut out0_hi = [zero; 8];
+            let mut out1_hi = [zero; 8];
+            for t in (0..ACTIVE_POINTS).step_by(2) {
+                let (x00, x01) = (planes0[t], planes0[t + 1]);
+                let (x10, x11) = (planes1[t], planes1[t + 1]);
+                let (m0, m1) = (&self.mats[t], &self.mats[t + 1]);
+                for k in 0..8 {
+                    let mv0 = _mm512_set1_epi64(m0[8 + k] as i64);
+                    let mv1 = _mm512_set1_epi64(m1[8 + k] as i64);
+                    let g00 = _mm512_gf2p8affine_epi64_epi8::<0>(x00, mv0);
+                    let g01 = _mm512_gf2p8affine_epi64_epi8::<0>(x01, mv1);
+                    out0_hi[k] = _mm512_ternarylogic_epi64::<0x96>(out0_hi[k], g00, g01);
+                    let g10 = _mm512_gf2p8affine_epi64_epi8::<0>(x10, mv0);
+                    let g11 = _mm512_gf2p8affine_epi64_epi8::<0>(x11, mv1);
+                    out1_hi[k] = _mm512_ternarylogic_epi64::<0x96>(out1_hi[k], g10, g11);
+                }
+            }
+            let w1_h0 = byte_planes_to_words(&out0_hi);
+            let w1_h1 = byte_planes_to_words(&out1_hi);
+
+            // Fused 2-half `vpternlogq(0x96)` Karatsuba accumulation into `acc.lanes[0..8]`!
+            let [e0_l0, e0_l1] = eq_halves[0].to_limbs();
+            let [e1_l0, e1_l1] = eq_halves[1].to_limbs();
+            let a0 = _mm512_set1_epi64(e0_l0 as i64);
+            let a1 = _mm512_set1_epi64(e0_l1 as i64);
+            let a_s = _mm512_set1_epi64((e0_l0 ^ e0_l1) as i64);
+            let b0 = _mm512_set1_epi64(e1_l0 as i64);
+            let b1 = _mm512_set1_epi64(e1_l1 as i64);
+            let b_s = _mm512_set1_epi64((e1_l0 ^ e1_l1) as i64);
             for r in 0..8 {
-                let v0 = words0[r];
-                let v1 = words1[r];
-                let vs = _mm512_xor_si512(v0, v1);
+                let (v0_0, v1_0) = (w0_h0[r], w1_h0[r]);
+                let vs_0 = _mm512_xor_si512(v0_0, v1_0);
+                let (v0_1, v1_1) = (w0_h1[r], w1_h1[r]);
+                let vs_1 = _mm512_xor_si512(v0_1, v1_1);
                 let lane = &mut acc.lanes[r];
-                lane[0] = _mm512_xor_si512(lane[0], _mm512_clmulepi64_epi128::<0x00>(w0, v0));
-                lane[1] = _mm512_xor_si512(lane[1], _mm512_clmulepi64_epi128::<0x11>(w0, v0));
-                lane[2] = _mm512_xor_si512(lane[2], _mm512_clmulepi64_epi128::<0x00>(w1, v1));
-                lane[3] = _mm512_xor_si512(lane[3], _mm512_clmulepi64_epi128::<0x11>(w1, v1));
-                lane[4] = _mm512_xor_si512(lane[4], _mm512_clmulepi64_epi128::<0x00>(ws, vs));
-                lane[5] = _mm512_xor_si512(lane[5], _mm512_clmulepi64_epi128::<0x11>(ws, vs));
+                lane[0] = _mm512_ternarylogic_epi64::<0x96>(
+                    lane[0],
+                    _mm512_clmulepi64_epi128::<0x00>(a0, v0_0),
+                    _mm512_clmulepi64_epi128::<0x00>(b0, v0_1),
+                );
+                lane[1] = _mm512_ternarylogic_epi64::<0x96>(
+                    lane[1],
+                    _mm512_clmulepi64_epi128::<0x11>(a0, v0_0),
+                    _mm512_clmulepi64_epi128::<0x11>(b0, v0_1),
+                );
+                lane[2] = _mm512_ternarylogic_epi64::<0x96>(
+                    lane[2],
+                    _mm512_clmulepi64_epi128::<0x00>(a1, v1_0),
+                    _mm512_clmulepi64_epi128::<0x00>(b1, v1_1),
+                );
+                lane[3] = _mm512_ternarylogic_epi64::<0x96>(
+                    lane[3],
+                    _mm512_clmulepi64_epi128::<0x11>(a1, v1_0),
+                    _mm512_clmulepi64_epi128::<0x11>(b1, v1_1),
+                );
+                lane[4] = _mm512_ternarylogic_epi64::<0x96>(
+                    lane[4],
+                    _mm512_clmulepi64_epi128::<0x00>(a_s, vs_0),
+                    _mm512_clmulepi64_epi128::<0x00>(b_s, vs_1),
+                );
+                lane[5] = _mm512_ternarylogic_epi64::<0x96>(
+                    lane[5],
+                    _mm512_clmulepi64_epi128::<0x11>(a_s, vs_0),
+                    _mm512_clmulepi64_epi128::<0x11>(b_s, vs_1),
+                );
             }
 
-            // Slot 64 (`HALF_SLOTS - 1`): 2 ZMM accumulators (8 output bytes each) over 22 input bytes!
-            let mut acc_last = [zero; 2];
+            // Slot 64 (`HALF_SLOTS - 1`) for both halves simultaneously sharing `m0`/`m1` loads!
+            let mut l0_acc = [zero; 2];
+            let mut l1_acc = [zero; 2];
             for t in (0..ACTIVE_POINTS).step_by(2) {
-                let b0 = _mm512_set1_epi8(last[t] as i8);
-                let b1 = _mm512_set1_epi8(last[t + 1] as i8);
+                let s00 = _mm512_set1_epi8(last0[t] as i8);
+                let s01 = _mm512_set1_epi8(last0[t + 1] as i8);
+                let s10 = _mm512_set1_epi8(last1[t] as i8);
+                let s11 = _mm512_set1_epi8(last1[t + 1] as i8);
                 let m0 = self.mats[t].as_ptr();
                 let m1 = self.mats[t + 1].as_ptr();
                 for q in 0..2 {
-                    let g0 = _mm512_gf2p8affine_epi64_epi8::<0>(b0, _mm512_loadu_si512(m0.add(8 * q).cast()));
-                    let g1 = _mm512_gf2p8affine_epi64_epi8::<0>(b1, _mm512_loadu_si512(m1.add(8 * q).cast()));
-                    acc_last[q] = _mm512_ternarylogic_epi64::<0x96>(acc_last[q], g0, g1);
+                    let mv0 = _mm512_loadu_si512(m0.add(8 * q).cast());
+                    let mv1 = _mm512_loadu_si512(m1.add(8 * q).cast());
+                    l0_acc[q] = _mm512_ternarylogic_epi64::<0x96>(
+                        l0_acc[q],
+                        _mm512_gf2p8affine_epi64_epi8::<0>(s00, mv0),
+                        _mm512_gf2p8affine_epi64_epi8::<0>(s01, mv1),
+                    );
+                    l1_acc[q] = _mm512_ternarylogic_epi64::<0x96>(
+                        l1_acc[q],
+                        _mm512_gf2p8affine_epi64_epi8::<0>(s10, mv0),
+                        _mm512_gf2p8affine_epi64_epi8::<0>(s11, mv1),
+                    );
                 }
             }
-            let lo = _mm_cvtsi128_si64(_mm512_cvtepi64_epi8(acc_last[0])) as u64;
-            let hi = _mm_cvtsi128_si64(_mm512_cvtepi64_epi8(acc_last[1])) as u64;
-            acc.last ^= eq.mul_unreduced(F128::new(lo, hi));
+            let lo0 = _mm_cvtsi128_si64(_mm512_cvtepi64_epi8(l0_acc[0])) as u64;
+            let hi0 = _mm_cvtsi128_si64(_mm512_cvtepi64_epi8(l0_acc[1])) as u64;
+            let lo1 = _mm_cvtsi128_si64(_mm512_cvtepi64_epi8(l1_acc[0])) as u64;
+            let hi1 = _mm_cvtsi128_si64(_mm512_cvtepi64_epi8(l1_acc[1])) as u64;
+            acc.last ^= eq_halves[0].mul_unreduced(F128::new(lo0, hi0));
+            acc.last ^= eq_halves[1].mul_unreduced(F128::new(lo1, hi1));
         }
     }
 }
@@ -476,7 +571,7 @@ impl SkipBlockTurbo {
         }
     }
 
-    /// Fused `run` + direct byte-plane `SkipEvalGfni128` + unreduced AVX-512 Karatsuba accumulation!
+    /// Fused `run` + direct `Eval_s ∘ CRT` + paired 2-halves unreduced AVX-512 Karatsuba accumulation!
     pub fn run_eval_acc(
         &mut self,
         ev: &SkipEvalGfni128,
@@ -490,6 +585,8 @@ impl SkipBlockTurbo {
                 std::array::from_fn(|m| _mm512_loadu_si512(EVAL[h][m].as_ptr().cast()))
             });
 
+            let mut planes0 = [zero; ACTIVE_POINTS];
+            let mut last0 = [0u8; ACTIVE_POINTS];
             for half in 0..2 {
                 self.acc = [[zero; HALF_SLOTS]; RESIDUES];
                 for r in 0..5 {
@@ -532,88 +629,62 @@ impl SkipBlockTurbo {
                         }
                     }
                 }
-                let (planes, last) = self.reconstruct_half_planes();
-                ev.eval_half_65_acc(&planes, &last, eq_halves[half], out_acc);
+                if half == 0 {
+                    (planes0, last0) = Self::extract_half_residues(&self.acc);
+                } else {
+                    let (planes1, last1) = Self::extract_half_residues(&self.acc);
+                    ev.eval_both_halves_65_acc(&planes0, &last0, &planes1, &last1, eq_halves, out_acc);
+                }
             }
         }
     }
 
+    /// Extract the 22 native residue byte-planes directly from `acc` via in-register
+    /// `transpose8` (ZERO `CRT` GFNI loop, ZERO `raw_planes` stack scatter/reload!).
     #[inline(never)]
-    unsafe fn reconstruct_half_planes(&self) -> ([__m512i; ACTIVE_POINTS], [u8; ACTIVE_POINTS]) {
+    unsafe fn extract_half_residues(
+        acc_half: &[[__m512i; HALF_SLOTS]; RESIDUES],
+    ) -> ([__m512i; ACTIVE_POINTS], [u8; ACTIVE_POINTS]) {
         unsafe {
             let zero = _mm512_setzero_si512();
             let cols_v = _mm512_set1_epi64(COLUMNS as i64);
-            let mut raw_planes = [[0u64; 8]; ACTIVE_POINTS];
-            for g in 0..8 {
-                let base = 8 * g;
-                let mut points = [[0u64; LANES]; RESIDUES];
-                for (pts, acc) in points.iter_mut().zip(&self.acc) {
-                    let mut residues = zero;
-                    for i in 0..8 {
-                        let at = _mm512_set1_epi64((0xffu64 << (8 * i)) as i64);
-                        let tr = _mm512_gf2p8affine_epi64_epi8::<0>(cols_v, acc[base + i]);
-                        residues = _mm512_xor_si512(residues, _mm512_gf2p8affine_epi64_epi8::<0>(at, tr));
-                    }
-                    _mm512_storeu_si512(pts.as_mut_ptr().cast(), residues);
-                }
-                let mut bytes = [zero; RESIDUES];
-                let pts_flat = points.as_flattened();
-                for pt in (0..ACTIVE_POINTS).step_by(2) {
-                    let pv0 = _mm512_set1_epi64(pts_flat[pt] as i64);
-                    let pv1 = _mm512_set1_epi64(pts_flat[pt + 1] as i64);
-                    let maps0 = &CRT[pt];
-                    let maps1 = &CRT[pt + 1];
-                    for r in 0..RESIDUES {
-                        let g0 = _mm512_gf2p8affine_epi64_epi8::<0>(pv0, _mm512_loadu_si512(maps0[r].as_ptr().cast()));
-                        let g1 = _mm512_gf2p8affine_epi64_epi8::<0>(pv1, _mm512_loadu_si512(maps1[r].as_ptr().cast()));
-                        bytes[r] = _mm512_ternarylogic_epi64::<0x96>(bytes[r], g0, g1);
-                    }
-                }
-                let mut bwords = [[0u64; LANES]; RESIDUES];
-                for (dst, &v) in bwords.iter_mut().zip(&bytes) {
-                    _mm512_storeu_si512(dst.as_mut_ptr().cast(), v);
-                }
-                let flat = bwords.as_flattened();
-                for b in 0..ACTIVE_POINTS {
-                    raw_planes[b][g] = flat[b];
-                }
-            }
-
-            // Group 8: only slot 64 (lane 0) is needed!
+            let at_v: [__m512i; 8] = std::array::from_fn(|i| _mm512_set1_epi64((0xffu64 << (8 * i)) as i64));
+            let mut planes = [zero; ACTIVE_POINTS];
             let mut last_bytes = [0u8; ACTIVE_POINTS];
-            {
-                let mut points = [[0u64; LANES]; RESIDUES];
-                let at0 = _mm512_set1_epi64(0xffi64);
-                for (pts, acc) in points.iter_mut().zip(&self.acc) {
-                    let tr = _mm512_gf2p8affine_epi64_epi8::<0>(cols_v, acc[64]);
-                    let residues = _mm512_gf2p8affine_epi64_epi8::<0>(at0, tr);
-                    _mm512_storeu_si512(pts.as_mut_ptr().cast(), residues);
-                }
-                let mut bytes = [zero; RESIDUES];
-                let pts_flat = points.as_flattened();
-                for pt in (0..ACTIVE_POINTS).step_by(2) {
-                    let pv0 = _mm512_set1_epi64(pts_flat[pt] as i64);
-                    let pv1 = _mm512_set1_epi64(pts_flat[pt + 1] as i64);
-                    let maps0 = &CRT[pt];
-                    let maps1 = &CRT[pt + 1];
-                    for r in 0..RESIDUES {
-                        let g0 = _mm512_gf2p8affine_epi64_epi8::<0>(pv0, _mm512_loadu_si512(maps0[r].as_ptr().cast()));
-                        let g1 = _mm512_gf2p8affine_epi64_epi8::<0>(pv1, _mm512_loadu_si512(maps1[r].as_ptr().cast()));
-                        bytes[r] = _mm512_ternarylogic_epi64::<0x96>(bytes[r], g0, g1);
+
+            for r_blk in 0..RESIDUES {
+                let acc = &acc_half[r_blk];
+                let rows: [__m512i; 8] = std::array::from_fn(|g| {
+                    let base = 8 * g;
+                    let mut res = zero;
+                    for pair in 0..4 {
+                        let i0 = 2 * pair;
+                        let i1 = i0 + 1;
+                        let t0 = _mm512_gf2p8affine_epi64_epi8::<0>(cols_v, acc[base + i0]);
+                        let t1 = _mm512_gf2p8affine_epi64_epi8::<0>(cols_v, acc[base + i1]);
+                        res = _mm512_ternarylogic_epi64::<0x96>(
+                            res,
+                            _mm512_gf2p8affine_epi64_epi8::<0>(at_v[i0], t0),
+                            _mm512_gf2p8affine_epi64_epi8::<0>(at_v[i1], t1),
+                        );
                     }
-                }
-                let mut bwords = [[0u64; LANES]; RESIDUES];
-                for (dst, &v) in bwords.iter_mut().zip(&bytes) {
-                    _mm512_storeu_si512(dst.as_mut_ptr().cast(), v);
-                }
-                let flat = bwords.as_flattened();
-                for b in 0..ACTIVE_POINTS {
-                    last_bytes[b] = (flat[b] & 0xff) as u8;
+                    res
+                });
+                let cols = transpose8(rows);
+                let pt_base = 8 * r_blk;
+                let take = (ACTIVE_POINTS - pt_base).min(8);
+                planes[pt_base..pt_base + take].copy_from_slice(&cols[..take]);
+
+                // Slot 64 (lane 0 byte 0 of each point in this residue block)
+                let tr64 = _mm512_gf2p8affine_epi64_epi8::<0>(cols_v, acc[64]);
+                let res64 = _mm512_gf2p8affine_epi64_epi8::<0>(at_v[0], tr64);
+                let mut words = [0u64; 8];
+                _mm512_storeu_si512(words.as_mut_ptr().cast(), res64);
+                for l in 0..take {
+                    last_bytes[pt_base + l] = (words[l] & 0xff) as u8;
                 }
             }
 
-            let planes: [__m512i; ACTIVE_POINTS] =
-                std::array::from_fn(|b| _mm512_loadu_si512(raw_planes[b].as_ptr().cast()));
             (planes, last_bytes)
         }
     }
