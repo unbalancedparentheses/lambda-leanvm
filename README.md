@@ -29,17 +29,17 @@ All numbers below are **directly measured live on a clean-idle AMD Ryzen 9 9950X
 - Latest CPU milestone report: [`notes/track1-cpu-turbo-m11.md`](notes/track1-cpu-turbo-m11.md) (and M2–M10 history in [`notes/`](notes/))
 - Live 9950X benchmark log (100% Track 1): [`notes/live-cpu-benchmark-9950x.md`](notes/live-cpu-benchmark-9950x.md)
 - Ready-to-apply upstream PR patches for `leanEthereum/leanVM`: [`upstream-prs/`](upstream-prs/README.md) (5 surgical patches verified with `git -C repos/leanVM apply --check`)
-- One-command verification & PGO scripts: [`scripts/bench.sh`](scripts/bench.sh) and [`scripts/build_pgo.sh`](scripts/build_pgo.sh)
+- One-command comparison & PGO scripts: [`scripts/bench.sh`](scripts/bench.sh) ([`scripts/compare.py`](scripts/compare.py)) and [`scripts/build_pgo.sh`](scripts/build_pgo.sh)
 
 ```bash
-# One-command check: repos/leanVM untouched + tests + 0-byte-diff verification
-./scripts/bench.sh --quick   # or --full / --ccd
+# One-command side-by-side comparison table (repos/leanVM untouched + tests + 0-byte-diff check)
+./scripts/bench.sh --quick --check-patches         # ~15s quick table
+./scripts/bench.sh --xmss                          # Full leanXMSS Rate 1/2 & 1/4 + RSS + 2-CCD trees
+./scripts/bench.sh --full --md bench.md --json bench.json
 
-# Build PGO-optimized binaries (4.291 s 2-CCD 11,200-sig tree, 0 byte diffs)
+# Build & compare PGO-optimized binaries (4.291 s 2-CCD 11,200-sig tree, 0 byte diffs)
 ./scripts/build_pgo.sh
-
-# Dry-run verify all 5 upstream PR patches against untouched repos/leanVM
-for p in upstream-prs/000*.patch; do git -C repos/leanVM apply --check "$(realpath "$p")"; done
+./scripts/bench.sh --xmss --pgo
 ```
 
 ---
