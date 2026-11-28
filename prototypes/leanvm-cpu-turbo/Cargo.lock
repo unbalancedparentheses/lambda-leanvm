@@ -3,6 +3,26 @@
 version = 4
 
 [[package]]
+name = "aggregation"
+version = "0.1.0"
+dependencies = [
+ "claims",
+ "fiat_shamir_prover",
+ "isa",
+ "keccak256",
+ "lean_da",
+ "lean_sphincs",
+ "lean_xmss",
+ "rand",
+ "stable_lean_vm_core",
+ "stable_pcs",
+ "stable_primitives",
+ "tracing",
+ "verifier",
+ "zkdsl_compiler",
+]
+
+[[package]]
 name = "allocator"
 version = "0.1.0"
 dependencies = [
@@ -26,6 +46,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "claims"
+version = "0.1.0"
+dependencies = [
+ "lean_sphincs",
+ "lean_xmss",
+]
+
+[[package]]
 name = "experimental_keccak_gkr"
 version = "0.1.0"
 dependencies = [
@@ -33,6 +61,20 @@ dependencies = [
  "experimental_pcs",
  "experimental_primitives",
  "fiat_shamir_prover",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_lean_vm_core"
+version = "0.1.0"
+dependencies = [
+ "experimental_keccak_gkr",
+ "experimental_parallel",
+ "experimental_pcs",
+ "experimental_primitives",
+ "fiat_shamir_prover",
+ "isa",
  "tracing",
  "verifier",
 ]
@@ -92,8 +134,58 @@ dependencies = [
 ]
 
 [[package]]
+name = "isa"
+version = "0.1.0"
+dependencies = [
+ "verifier",
+]
+
+[[package]]
 name = "keccak256"
 version = "0.1.0"
+
+[[package]]
+name = "lean_da"
+version = "0.1.0"
+dependencies = [
+ "keccak256",
+ "stable_pcs",
+ "stable_primitives",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "lean_sphincs"
+version = "0.1.0"
+dependencies = [
+ "keccak256",
+]
+
+[[package]]
+name = "lean_vm_turbo"
+version = "0.1.0"
+dependencies = [
+ "aggregation",
+ "allocator",
+ "experimental_keccak_gkr",
+ "experimental_lean_vm_core",
+ "experimental_parallel",
+ "experimental_pcs",
+ "experimental_primitives",
+ "fiat_shamir_prover",
+ "isa",
+ "leanvm-cpu-turbo",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "lean_xmss"
+version = "0.1.0"
+dependencies = [
+ "keccak256",
+]
 
 [[package]]
 name = "leanvm-cpu-turbo"
@@ -105,6 +197,7 @@ dependencies = [
  "experimental_pcs",
  "experimental_primitives",
  "fiat_shamir_prover",
+ "isa",
  "libc",
  "verifier",
 ]
@@ -194,6 +287,57 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "stable_keccak_gkr"
+version = "0.1.0"
+dependencies = [
+ "fiat_shamir_prover",
+ "stable_parallel",
+ "stable_pcs",
+ "stable_primitives",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "stable_lean_vm_core"
+version = "0.1.0"
+dependencies = [
+ "fiat_shamir_prover",
+ "isa",
+ "stable_keccak_gkr",
+ "stable_parallel",
+ "stable_pcs",
+ "stable_primitives",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "stable_parallel"
+version = "0.1.0"
+
+[[package]]
+name = "stable_pcs"
+version = "0.1.0"
+dependencies = [
+ "fiat_shamir_prover",
+ "stable_parallel",
+ "stable_primitives",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "stable_primitives"
+version = "0.1.0"
+dependencies = [
+ "fiat_shamir_prover",
+ "isa",
+ "keccak256",
+ "stable_parallel",
+]
 
 [[package]]
 name = "syn"
@@ -300,4 +444,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "zkdsl_compiler"
+version = "0.1.0"
+dependencies = [
+ "isa",
+ "keccak256",
+ "verifier",
 ]

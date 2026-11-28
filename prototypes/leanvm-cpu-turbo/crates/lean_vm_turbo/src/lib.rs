@@ -1,0 +1,40 @@
+//! 100% Byte-Identical Turbo `leanVM` Prover Crate (`TurboLeanVmProver: isa::Prover`).
+//!
+//! Includes EF's unmodified `constraints`, `gkr`, `leaf`, `tables`, `transcript`, and `cpu/{execute,
+//! hints, layout, segments, trace}` read-only via `#[path]`, and drops in our three Turbo CPU engines:
+//!   1. `witness.rs`: `MADV_HUGEPAGE` THP on the entire VM stacked witness (`alloc_stack`)
+//!   2. `keccak.rs`: Checkpointed `TurboWitness::from_committed` (`K=3`, 3.12× lower Keccak RAM,
+//!      fused AVX-512 Keccak) + `prove_gkr_turbo` (512-bit L1d-tiled `products`, 22-pt `skip`,
+//!      Cyclic-5 `F128` `tables` + `tail`)
+//!   3. `pcs.rs`: THP + zero-alloc AVX-512 `LeafHasher::Staged` `ntt_turbo` + zero-alloc AVX-512
+//!      `WritePairsScratch` & `_mm512_permutex2var_epi64` `pcs_turbo` + persistent `PcsWorkspace`!
+
+#[path = "../../../../../repos/leanVM/crates/experimental_prover/lean_vm_core/src/constraints.rs"]
+pub mod constraints;
+pub mod cpu;
+pub mod gkr;
+pub mod keccak;
+#[path = "../../../../../repos/leanVM/crates/experimental_prover/lean_vm_core/src/leaf.rs"]
+pub mod leaf;
+pub mod pcs;
+mod prover;
+#[path = "../../../../../repos/leanVM/crates/experimental_prover/lean_vm_core/src/tables.rs"]
+pub mod tables;
+#[path = "../../../../../repos/leanVM/crates/experimental_prover/lean_vm_core/src/transcript.rs"]
+pub mod transcript;
+pub mod witness;
+pub mod workspace;
+
+pub use cpu::{VmBreakdown, last_vm_breakdown};
+pub use prover::TurboLeanVmProver;
+
+pub(crate) const PAR_THRESHOLD: usize = 1 << 11;
+
+macro_rules! stage {
+    ($name:literal, $f:expr) => {
+        tracing::info_span!($name).in_scope($f)
+    };
+}
+pub(crate) use stage;
+
+pub(crate) use primitives::{log2_ceil_usize, log2_strict_usize};

@@ -289,13 +289,13 @@ impl F128Sums {
     }
 }
 
-struct Scratch {
+pub struct Scratch {
     table: Vec<MaybeUninit<u64>>,
     pads: Vec<u64>,
 }
 
 impl Scratch {
-    fn new(shape: Shape) -> Self {
+    pub fn new(shape: Shape) -> Self {
         let y_vars = (shape.n_log() - 4) + shape.seg_log();
         let rows = 1usize << (y_vars - SKIP);
         let table = uninit_huge_vec(rows * ROW + rows * ROW / 2);
@@ -1015,6 +1015,18 @@ pub fn prove_gkr_turbo(
     committed: &[F64],
     output: &OutputClaim,
 ) -> (Openings, GkrBreakdown) {
+    let mut scratch = Scratch::new(witness.shape);
+    prove_gkr_turbo_with_scratch(witness, ps, committed, output, &mut scratch)
+}
+
+/// Run the entire Turbo GKR proof reusing a persistent pre-faulted THP `Scratch`!
+pub fn prove_gkr_turbo_with_scratch(
+    witness: &TurboWitness,
+    ps: &mut ProverState,
+    committed: &[F64],
+    output: &OutputClaim,
+    scratch: &mut Scratch,
+) -> (Openings, GkrBreakdown) {
     let shape = witness.shape;
     let mut bd = GkrBreakdown::default();
 
@@ -1037,9 +1049,8 @@ pub fn prove_gkr_turbo(
     first.value += committed_value;
 
     let mut claim = first.clone();
-    let mut scratch = Scratch::new(shape);
     for step in 0..shape.depth() {
-        claim = prove_layer(ps, witness, &mut scratch, step, &claim, &mut bd);
+        claim = prove_layer(ps, witness, scratch, step, &claim, &mut bd);
     }
 
     let t = Instant::now();

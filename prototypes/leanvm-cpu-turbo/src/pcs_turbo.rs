@@ -21,7 +21,7 @@ use std::time::Instant;
 use fiat_shamir::merkle::Hash;
 use keccak_gkr::{Openings, Shape};
 use pcs::ntt::AdditiveNttF64;
-use pcs::stack_open::StackClaim;
+use pcs::stack_open::{RingSwitchOpen, StackClaim};
 use pcs::whir::{ProverConfig, eval_sk_at_vks};
 use primitives::bit_fold::{BLOCK as BF_ROWS, BitFold};
 use primitives::bits::bit_transpose_64bytes;
@@ -36,9 +36,9 @@ use verifier::{
     BATCH_GRINDING_BITS, FOLD_GRINDING_BITS, INITIAL_FOLDING_FACTOR, OOD_GRINDING_BITS, QUERY_GRINDING_BITS,
 };
 
-use crate::huge::{assume_init_vec, uninit_huge_vec};
+use crate::huge::{assume_init_vec, into_uninit_vec, take_or_alloc_huge, uninit_huge_vec};
 use crate::ntt_turbo::{
-    TurboCodeword, TurboCutTree, TurboMerkleBuilder, codeword_rows, encode_interleaved_thp, encode_lane_major_thp,
+    TurboCodeword, TurboCutTree, TurboMerkleBuilder, codeword_rows, encode_interleaved_thp, encode_lane_major_reusing,
     transpose_butterfly_lanes,
 };
 
@@ -67,6 +67,15 @@ fn profile_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("PROFILE").ok().as_deref() == Some("1"))
 }
 
+/// Persistent reusable THP buffers for steady-state validator proving (zero `mmap`/`munmap`!).
+#[derive(Default)]
+pub struct PcsWorkspace {
+    pub codeword_buf: Option<Vec<MaybeUninit<F64>>>,
+    pub stack_buf: Option<Vec<MaybeUninit<F64>>>,
+    pub pair_f: [Option<Vec<MaybeUninit<F128>>>; 2],
+    pub pair_g: [Option<Vec<MaybeUninit<F128>>>; 2],
+}
+
 /// Commit to `stack` (`50 * n` active words -> `row_words = 56`, THP-backed!) and sample OOD (`50` lanes!).
 pub fn commit_and_ood_turbo(
     ps: &mut ProverState,
@@ -74,9 +83,20 @@ pub fn commit_and_ood_turbo(
     stack: &[F64],
     log_inv_rate: usize,
 ) -> (TurboProverData, StackClaim) {
+    commit_and_ood_turbo_raw(ps, shape.stack_log(), stack, log_inv_rate, &mut None)
+}
+
+/// General Turbo PCS commit + OOD for any `(mu, stack, log_inv_rate)` — shared by standalone
+/// `keccak_gkr` AND full `leanVM` `lean_vm_turbo`!
+pub fn commit_and_ood_turbo_raw(
+    ps: &mut ProverState,
+    log_n: usize,
+    stack: &[F64],
+    log_inv_rate: usize,
+    codeword_reuse: &mut Option<Vec<MaybeUninit<F64>>>,
+) -> (TurboProverData, StackClaim) {
     let prof = profile_enabled();
     let t0 = Instant::now();
-    let log_n = shape.stack_log();
     let log_batch_size = INITIAL_FOLDING_FACTOR;
     let log_rows = log_n - log_batch_size;
     let n_lanes = stack.len() >> log_rows;
@@ -88,7 +108,7 @@ pub fn commit_and_ood_turbo(
     let tree = TurboMerkleBuilder::new(n_positions, row_words, 1usize << log_batch_size);
     let ntt = AdditiveNttF64::standard(k_code);
     let on_rows = |row, rows: &[F64]| tree.absorb(row, rows);
-    let codeword = encode_lane_major_thp(&ntt, stack, n_lanes, row_words, log_inv_rate, &on_rows);
+    let codeword = encode_lane_major_reusing(&ntt, stack, n_lanes, row_words, log_inv_rate, codeword_reuse, &on_rows);
     let merkle_tree = tree.finish();
     let root = merkle_tree.root();
     let t_ntt_merkle = t0.elapsed().as_secs_f64() * 1e3;
@@ -1005,14 +1025,24 @@ impl LaneRoundsTurbo {
         rows.chunks_exact(nt).skip(1).step_by(4).flatten().copied().collect()
     }
 
-    fn write_pairs(&self, folded: &Folded, needs: &[bool], fresh: &[bool]) -> (Pairs, Vec<F128>, Vec<(usize, F128)>) {
+    fn write_pairs(
+        &self,
+        folded: &Folded,
+        needs: &[bool],
+        fresh: &[bool],
+        f_reuse: &mut Option<Vec<MaybeUninit<F128>>>,
+        g_reuse: &mut Option<Vec<MaybeUninit<F128>>>,
+    ) -> (Pairs, Vec<F128>, Vec<(usize, F128)>) {
         let (nt, lb, terms) = (self.n_terms, self.lane_block, &self.terms);
         let (count, len) = (folded.count(), folded.len());
         let n_pairs = count.div_ceil(2);
         let (low, block) = (terms.low_vars, 1usize << terms.low_vars);
         let (group, head) = (1usize << (self.round - 1), self.round);
-        // THP-backed `f, g` buffers; use temporal stores when `f + g <= 32 MiB` so L3-resident rounds stay hot!
-        let (mut f, mut g) = (uninit_huge_vec::<F128>(n_pairs * len), uninit_huge_vec::<F128>(n_pairs * len));
+        // THP-backed `f, g` buffers (reused across ping-pong rounds & across proofs!); temporal when <= 32 MiB.
+        let (mut f, mut g) = (
+            take_or_alloc_huge::<F128>(f_reuse, n_pairs * len),
+            take_or_alloc_huge::<F128>(g_reuse, n_pairs * len),
+        );
         let use_stream = 2 * n_pairs * len * std::mem::size_of::<F128>() > (32 << 20);
         let (fp, gp) = (parallel::SendPtr(f.as_mut_ptr()), parallel::SendPtr(g.as_mut_ptr()));
         let live = |m: usize, slot: usize| match slot {
@@ -1112,7 +1142,7 @@ impl LaneRoundsTurbo {
         (Pairs::Stored { f, g, len }, pxf, own)
     }
 
-    fn table(&mut self) -> [F128; 4] {
+    fn table(&mut self, keep_stack: bool, ws: &mut PcsWorkspace) -> [F128; 4] {
         let (nt, n_pairs) = (self.n_terms, self.n_lanes.div_ceil(2));
         self.round += 1;
         let weighs = |l: usize, t: usize| self.a.get(l * nt + t).is_some_and(|a| !a.is_zero());
@@ -1137,12 +1167,33 @@ impl LaneRoundsTurbo {
                         l < self.n_lanes && ring(t) && needs[l / 2 * nt + t] && !weighs(l, t)
                     })
                     .collect();
-                let (written, pxf, own) = self.write_pairs(&self.view(&pairs, ch), &needs, &fresh);
+                let ping = self.round & 1;
+                let (written, pxf, own) = self.write_pairs(
+                    &self.view(&pairs, ch),
+                    &needs,
+                    &fresh,
+                    &mut ws.pair_f[ping],
+                    &mut ws.pair_g[ping],
+                );
                 for (i, v) in own {
                     self.p[i] = v;
                 }
-                if matches!(pairs, Pairs::Stack) {
-                    self.stack = Vec::new();
+                match pairs {
+                    Pairs::Stack => {
+                        if !keep_stack {
+                            let old_stack = std::mem::take(&mut self.stack);
+                            ws.stack_buf = Some(into_uninit_vec(old_stack));
+                        }
+                    }
+                    Pairs::Stored { f, g, .. } => {
+                        let pong = ping ^ 1;
+                        if ws.pair_f[pong].as_ref().is_none_or(|b| f.capacity() > b.capacity()) {
+                            ws.pair_f[pong] = Some(into_uninit_vec(f));
+                        }
+                        if ws.pair_g[pong].as_ref().is_none_or(|b| g.capacity() > b.capacity()) {
+                            ws.pair_g[pong] = Some(into_uninit_vec(g));
+                        }
+                    }
                 }
                 (written, pxf)
             }
@@ -1191,9 +1242,9 @@ impl LaneRoundsTurbo {
         self.n_lanes = n_pairs;
     }
 
-    fn finish(self) -> (Vec<F128>, Vec<F128>) {
-        let (pairs, ch) = self.folded.as_ref().unwrap();
-        let folded = self.view(pairs, *ch);
+    fn finish(mut self, ws: &mut PcsWorkspace) -> (Vec<F128>, Vec<F128>, Vec<F64>) {
+        let (pairs, ch) = self.folded.take().unwrap();
+        let folded = self.view(&pairs, ch);
         let (len, lb) = (folded.len(), self.lane_block);
         let cols = (1usize << 13).min(lb);
         let mut lane = uninit_huge_vec::<F128>(len);
@@ -1208,7 +1259,16 @@ impl LaneRoundsTurbo {
         }
         let lane = unsafe { assume_init_vec(lane) };
         let w = self.terms.lift(&self.a);
-        (lane, w)
+        if let Pairs::Stored { f, g, .. } = pairs {
+            let slot = (self.round & 1) ^ 1;
+            if ws.pair_f[slot].as_ref().is_none_or(|b| f.capacity() > b.capacity()) {
+                ws.pair_f[slot] = Some(into_uninit_vec(f));
+            }
+            if ws.pair_g[slot].as_ref().is_none_or(|b| g.capacity() > b.capacity()) {
+                ws.pair_g[slot] = Some(into_uninit_vec(g));
+            }
+        }
+        (lane, w, self.stack)
     }
 }
 
@@ -1477,7 +1537,7 @@ struct LigeroWitness {
 impl LigeroWitness {
     fn open(&self, queries: &[usize]) -> (Vec<F128>, Vec<fiat_shamir::merkle::MerklePath>) {
         let group = self.tree.group_positions(queries);
-        let group_rows = codeword_rows(&self.ntt, &self.codeword, &group);
+        let group_rows = codeword_rows(&self.ntt, &self.codeword, &[], &group);
         let row_words = 2 * self.num_interleaved;
         let row = |q| {
             let k = group.binary_search(&q).unwrap();
@@ -1782,11 +1842,43 @@ pub fn open_commitment_turbo(
     openings: Openings,
     ood: StackClaim,
 ) {
+    let mut ws = PcsWorkspace::default();
+    open_commitment_turbo_reusing(ps, shape, stack, prover_data, config, openings, ood, &mut ws);
+}
+
+/// Same as [`open_commitment_turbo`], reclaiming pre-faulted THP buffers into `ws` for steady-state proving!
+#[allow(clippy::too_many_arguments)]
+pub fn open_commitment_turbo_reusing(
+    ps: &mut ProverState,
+    shape: Shape,
+    stack: Vec<F64>,
+    prover_data: TurboProverData,
+    config: &ProverConfig,
+    openings: Openings,
+    ood: StackClaim,
+    ws: &mut PcsWorkspace,
+) {
     let log_n = shape.stack_log();
     let (ring, outputs) = openings.into_pcs_claims(0);
     let mut point_claims = Vec::with_capacity(2);
     point_claims.extend(outputs);
     point_claims.push(ood);
+    open_commitment_turbo_raw(ps, log_n, stack, prover_data, config, &point_claims, &ring, ws);
+}
+
+/// General Turbo PCS Opening for arbitrary `(log_n, stack, point_claims, ring)` — shared by standalone
+/// `keccak_gkr` AND full `leanVM` `lean_vm_turbo`!
+#[allow(clippy::too_many_arguments)]
+pub fn open_commitment_turbo_raw(
+    ps: &mut ProverState,
+    log_n: usize,
+    stack: Vec<F64>,
+    prover_data: TurboProverData,
+    config: &ProverConfig,
+    point_claims: &[StackClaim],
+    ring: &RingSwitchOpen,
+    ws: &mut PcsWorkspace,
+) {
 
     // 1. Ring switch (uses precomputed `s_hat_v` directly — zero read of truncated `stack`!).
     let rs_claims: Vec<(&[F128], [F64; DEGREE_E])> = ring
@@ -1923,9 +2015,10 @@ pub fn open_commitment_turbo(
     let mut lanes = LaneRoundsTurbo::new(stack, a, n_terms, terms, lane_block);
     let mut rounds = Vec::with_capacity(config.initial_k);
     let mut round_ms = [0.0f64; 8];
+    let keep_stack = matches!(prover_data.codeword, TurboCodeword::Nothing(..));
     for r_idx in 0..config.initial_k {
         let tr = Instant::now();
-        let tbl = lanes.table();
+        let tbl = lanes.table(keep_stack, ws);
         let ch = fold_round(ps, &tbl);
         let [u0, w, c0, c1] = tbl;
         claim = u0 + ch.beta * c0 + ch.alpha * (u0 + claim + ch.alpha * w + ch.beta * (c0 + c1));
@@ -1936,7 +2029,7 @@ pub fn open_commitment_turbo(
         }
     }
     let tf = Instant::now();
-    let (mut p, mut w) = lanes.finish();
+    let (mut p, mut w, mut kept_stack) = lanes.finish(ws);
     let finish_ms = tf.elapsed().as_secs_f64() * 1e3;
     let l0_total_ms = t_l0.elapsed().as_secs_f64() * 1e3;
     let t_levels = Instant::now();
@@ -2056,7 +2149,7 @@ pub fn open_commitment_turbo(
             Some(pd) => {
                 let row_words = pd.row_words;
                 let group = pd.merkle_tree.group_positions(&queries);
-                let group_rows = codeword_rows(&pd.ntt, &pd.codeword, &group);
+                let group_rows = codeword_rows(&pd.ntt, &pd.codeword, &kept_stack, &group);
                 let image = |q| {
                     let k = group.binary_search(&q).unwrap();
                     &group_rows[k * row_words..][row_words - n_lanes..row_words]
@@ -2067,6 +2160,12 @@ pub fn open_commitment_turbo(
                     rows.extend(image(q).iter().rev().map(|&k| F128::from(k)).chain(zeros));
                 }
                 ps.hint_merkle(pd.merkle_tree.open(&queries, row_words, num_interleaved_0, &group_rows, image));
+                if let Some(buf) = pd.codeword.into_uninit_buf() {
+                    ws.codeword_buf = Some(buf);
+                }
+                if !kept_stack.is_empty() {
+                    ws.stack_buf = Some(into_uninit_vec(std::mem::take(&mut kept_stack)));
+                }
                 rows
             }
             None => {

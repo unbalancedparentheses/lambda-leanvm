@@ -6,6 +6,13 @@ Chronological log of all verified research, engineering, hardware, and formal ve
 
 ## [Committed & Verified] — 2026-11-27
 
+### Track 1 CPU Turbo M3: Complete Drop-In Byte-Identical `TurboLeanVmProver` (`542.4 ms` / `2,581 sigs/s` `leanXMSS` Leaf, `4.94 s` `11,200`-Sig Tree, `828.2 ms` `N_LOG=20`, `0` Byte Diffs!)
+- Added full `isa::Prover` crate [`prototypes/leanvm-cpu-turbo/crates/lean_vm_turbo/`](prototypes/leanvm-cpu-turbo/crates/lean_vm_turbo/) (`leanvm_xmss_turbo` running EF's unmodified `aggregation::aggregate`/`verify`) + persistent THP `TurboWorkspace` + [`notes/track1-cpu-turbo-m3-full-xmss.md`](notes/track1-cpu-turbo-m3-full-xmss.md) (`0` compiler warnings, `repos/leanVM` untouched).
+- **100% BYTE-FOR-BYTE IDENTICAL (`0` byte diffs)** on BOTH standalone Keccak GKR AND full `leanVM` `leanXMSS` aggregation & `8→1` recursion:
+  - **`1,400` `leanXMSS` leaf (Rate 1/2, `289,096 B`):** **`542.4 ms` (`2,581.0 sigs/s`, `1.25×` vs EF live `678 ms`)**, **`-460 MiB` lower Peak RSS (`3.65 GiB` vs `4.11 GiB`)**; **full `11,200`-sig `8→1` tree (`320,184 B`): `4.936–4.980 s` (`2,249–2,269 sigs/s`)**!
+  - **`1,400` `leanXMSS` leaf (Rate 1/4, `208,436 B`):** **`650.0 ms` (`2,153.8 sigs/s`, `1.14×` vs EF live `740 ms`)**; **full `11,200`-sig `8→1` tree (`203,980 B`): `5.647 s` (`1,983.4 sigs/s`, `1.13×` vs EF live `6.359 s`)**!
+  - **Standalone `KECCAK_N_LOG=14/16/18/20` (`0` byte diffs):** `20.8 ms` (`1.33×`), `68.9 ms` (`1.20×`), **`216.5 ms` (`1.24×`)**, **`828.2 ms` (`1.266M perms/s`, `1.23×`)**!
+
 ### Track 4 M7: `180` `leanchecker`-Verified Lean 4 Theorems (`BEEP` `m=2` Over `E256` + Dual-Rate Rate-`1/2` QROM + Native Raw-Byte Verifier `warp_verify_raw`)
 - Added [`WarpLean/BeepDualRate.lean`](formal/warp-lean/WarpLean/BeepDualRate.lean), [`WarpLean/RawByteVerifier.lean`](formal/warp-lean/WarpLean/RawByteVerifier.lean), [`WarpLean/RawVerifyMain.lean`](formal/warp-lean/WarpLean/RawVerifyMain.lean), and [`notes/track4-milestone7-beep-e256-and-raw-verifier.md`](notes/track4-milestone7-beep-e256-and-raw-verifier.md).
 - **`180` `leanchecker`-verified theorems** across 15 zero-Mathlib modules (`0 sorry`, `0 warnings`, `0 native_decide`, standard axioms only):

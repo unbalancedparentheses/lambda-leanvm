@@ -26,7 +26,7 @@ use primitives::multilinear::eq_table;
 use primitives::stream::Stream;
 use verifier::keccak::{BITS, along};
 
-use crate::huge::{assume_init_vec, uninit_huge_vec};
+use crate::huge::{assume_init_vec, take_or_alloc_huge};
 
 pub const BLOCK: usize = 512;
 pub const BLOCK_WORDS: usize = 8;
@@ -47,10 +47,19 @@ struct Slot {
 
 impl TurboExtent {
     fn new(first: usize, blocks: usize, n_ckpts: usize) -> Self {
+        Self::new_reusing(first, blocks, n_ckpts, &mut None)
+    }
+
+    fn new_reusing(
+        first: usize,
+        blocks: usize,
+        n_ckpts: usize,
+        reuse: &mut Option<Vec<MaybeUninit<u64>>>,
+    ) -> Self {
         let len = blocks
             .checked_mul(n_ckpts * BLOCK_LEN)
             .expect("extent fits in memory");
-        let words = uninit_huge_vec(len);
+        let words = take_or_alloc_huge(reuse, len);
         Self { first, blocks, words }
     }
 
@@ -162,12 +171,24 @@ impl TurboWitness {
         full_stack: bool,
         ckpt_k: usize,
     ) -> (Self, Vec<F64>) {
+        Self::generate_reusing(shape, inputs, full_stack, ckpt_k, &mut None, &mut None)
+    }
+
+    /// Generate the checkpointed witness reusing pre-faulted THP buffers (`extent_reuse`, `committed_reuse`).
+    pub fn generate_reusing(
+        shape: Shape,
+        inputs: &[[u64; STATE_LANES]],
+        full_stack: bool,
+        ckpt_k: usize,
+        extent_reuse: &mut Option<Vec<MaybeUninit<u64>>>,
+        committed_reuse: &mut Option<Vec<MaybeUninit<F64>>>,
+    ) -> (Self, Vec<F64>) {
         assert!(shape.depth().is_multiple_of(ckpt_k) && ckpt_k >= 1);
         let n_ckpts = ROUNDS / ckpt_k;
         let n = shape.n();
         let active_slots = shape.slots();
         let total_words = if full_stack { 1usize << shape.stack_log() } else { active_slots * n };
-        let mut committed = uninit_huge_vec::<F64>(total_words);
+        let mut committed = take_or_alloc_huge::<F64>(committed_reuse, total_words);
 
         // Parallel streaming zero-fill of spare slots (if full_stack).
         if full_stack && total_words > active_slots * n {
@@ -197,7 +218,7 @@ impl TurboWitness {
             (pad_ext, pad_lanes)
         });
 
-        let mut extent = TurboExtent::new(0, written, n_ckpts);
+        let mut extent = TurboExtent::new_reusing(0, written, n_ckpts, extent_reuse);
         let slots: Vec<Slot> = (0..written).map(|g| extent.slot(g)).collect();
 
         parallel::map_reduce_with_state(
@@ -242,6 +263,69 @@ impl TurboWitness {
             padding: padding.map(|(ext, _)| ext),
         };
         (witness, committed)
+    }
+
+    /// Reclaim the underlying THP `extent` buffer for zero-syscall reuse in the next proof.
+    pub fn into_extent_buf(self) -> Vec<MaybeUninit<u64>> {
+        self.extent.words
+    }
+
+    /// Rebuild a checkpointed THP witness directly from `q_keccak`'s committed input lanes (`0..25*n`),
+    /// matching EF's `keccak_gkr::Witness::from_committed` with `3.12×` lower RAM (`K=3`) and fused AVX-512!
+    pub fn from_committed(shape: Shape, instances: usize, committed: &[F64], ckpt_k: usize) -> Self {
+        Self::from_committed_reusing(shape, instances, committed, ckpt_k, &mut None)
+    }
+
+    /// Same as [`Self::from_committed`], reusing a pre-faulted THP extent buffer!
+    pub fn from_committed_reusing(
+        shape: Shape,
+        instances: usize,
+        committed: &[F64],
+        ckpt_k: usize,
+        extent_reuse: &mut Option<Vec<MaybeUninit<u64>>>,
+    ) -> Self {
+        assert!(shape.depth().is_multiple_of(ckpt_k) && ckpt_k >= 1);
+        let n = shape.n();
+        assert!(instances <= n && committed.len() >= STATE_LANES * n);
+        let n_ckpts = ROUNDS / ckpt_k;
+        let written = instances.div_ceil(BLOCK);
+        let mut extent = TurboExtent::new_reusing(0, written, n_ckpts, extent_reuse);
+        let slots: Vec<Slot> = (0..written).map(|g| extent.slot(g)).collect();
+
+        parallel::map_reduce_with_state(
+            written,
+            || vec![[0u64; STATE_LANES]; BLOCK],
+            || (),
+            |inputs, (), g| {
+                // Read a lane at a time (contiguous 512-word chunks) to avoid 25-stream set aliasing.
+                for (lane, column) in committed[..STATE_LANES * n].chunks_exact(n).enumerate() {
+                    for (input, word) in inputs.iter_mut().zip(&column[g * BLOCK..][..BLOCK]) {
+                        input[lane] = word.0;
+                    }
+                }
+                with_advance_scratch(|scratch| unsafe {
+                    run_block_avx512(shape.depth(), ckpt_k, inputs, Some(slots[g]), scratch, |_, _, _| {});
+                });
+            },
+            |(), ()| (),
+        );
+
+        let padding = (written < shape.n_blocks()).then(|| {
+            let mut pad_ext = TurboExtent::new(written, 1, n_ckpts);
+            let slot = pad_ext.slot(written);
+            with_advance_scratch(|scratch| unsafe {
+                run_block_avx512(shape.depth(), ckpt_k, &[], Some(slot), scratch, |_, _, _| {});
+            });
+            pad_ext
+        });
+
+        Self {
+            shape,
+            ckpt_k,
+            extent,
+            written,
+            padding,
+        }
     }
 
     /// Compute the exact `OutputClaim` directly from the last checkpoint (`<= ckpt_k - 1` rounds + Chi+Iota).

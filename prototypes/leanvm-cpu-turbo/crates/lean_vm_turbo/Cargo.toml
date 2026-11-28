@@ -1,0 +1,18 @@
+[package]
+name = "lean_vm_turbo"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+leanvm-cpu-turbo = { path = "../.." }
+allocator = { path = "../../../../repos/leanVM/crates/allocator" }
+aggregation = { path = "../../../../repos/leanVM/crates/aggregation", features = ["signers-cache"] }
+experimental_lean_vm_core = { path = "../../../../repos/leanVM/crates/experimental_prover/lean_vm_core" }
+isa = { path = "../../../../repos/leanVM/crates/isa" }
+verifier = { path = "../../../../repos/leanVM/crates/verifier" }
+fiat_shamir = { package = "fiat_shamir_prover", path = "../../../../repos/leanVM/crates/fiat_shamir_prover" }
+parallel = { package = "experimental_parallel", path = "../../../../repos/leanVM/crates/experimental_prover/parallel" }
+primitives = { package = "experimental_primitives", path = "../../../../repos/leanVM/crates/experimental_prover/primitives" }
+pcs = { package = "experimental_pcs", path = "../../../../repos/leanVM/crates/experimental_prover/pcs" }
+keccak_gkr = { package = "experimental_keccak_gkr", path = "../../../../repos/leanVM/crates/experimental_prover/keccak_gkr" }
+tracing = "0.1.26"

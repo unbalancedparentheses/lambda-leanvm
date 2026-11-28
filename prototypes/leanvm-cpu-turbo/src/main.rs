@@ -5,6 +5,7 @@
 //!   1. `verifier::verify_keccak_batch(...) == Ok(())`
 //!   2. `turbo_proof.to_bytes() == ef_proof.to_bytes()` (0 byte differences!)
 
+use std::mem::MaybeUninit;
 use std::time::Instant;
 
 use keccak_gkr::{OutputClaim, Shape, Witness};
@@ -18,18 +19,17 @@ use verifier::{INITIAL_FOLDING_FACTOR, Proof};
 #[global_allocator]
 static GLOBAL: allocator::Jemalloc = allocator::Jemalloc;
 
-mod gkr_products;
-mod gkr_skip;
-mod gkr_tables;
-mod gkr_turbo;
-mod huge;
-mod ntt_turbo;
-mod pcs_turbo;
-mod witness_turbo;
+use leanvm_cpu_turbo::gkr_turbo::{GkrBreakdown, Scratch, prove_gkr_turbo_with_scratch};
+use leanvm_cpu_turbo::pcs_turbo::{PcsWorkspace, commit_and_ood_turbo_raw, open_commitment_turbo_reusing};
+use leanvm_cpu_turbo::witness_turbo::TurboWitness;
 
-use gkr_turbo::{GkrBreakdown, prove_gkr_turbo};
-use pcs_turbo::{commit_and_ood_turbo, open_commitment_turbo};
-use witness_turbo::TurboWitness;
+/// Persistent THP workspace reused across steady-state validator proofs (zero `mmap`/`munmap`!).
+#[derive(Default)]
+struct TurboWorkspace {
+    extent_buf: Option<Vec<MaybeUninit<u64>>>,
+    gkr_scratch: Option<Scratch>,
+    pcs: PcsWorkspace,
+}
 
 const LABEL: &[u8] = b"keccak-gkr-batch";
 const DEPTH: usize = 12;
@@ -138,18 +138,32 @@ fn prove_turbo(
     inputs: &[[u64; 25]],
     config: &ProverConfig,
     ckpt_k: usize,
+    ws: &mut TurboWorkspace,
 ) -> (Proof, StageTimes, GkrBreakdown) {
     let t_total = Instant::now();
 
     // Truncated 50-lane committed stack (`full_stack = false` -> 50 * n words instead of 64 * n!)
     let t = Instant::now();
-    let (witness, committed) = TurboWitness::generate(shape, inputs, false, ckpt_k);
+    let (witness, committed) = TurboWitness::generate_reusing(
+        shape,
+        inputs,
+        false,
+        ckpt_k,
+        &mut ws.extent_buf,
+        &mut ws.pcs.stack_buf,
+    );
     let witness_ms = t.elapsed().as_secs_f64() * 1e3;
 
     let mut ps = batch_transcript(shape, LOG_INV_RATE);
 
     let t = Instant::now();
-    let (prover_data, ood) = commit_and_ood_turbo(&mut ps, shape, &committed, LOG_INV_RATE);
+    let (prover_data, ood) = commit_and_ood_turbo_raw(
+        &mut ps,
+        shape.stack_log(),
+        &committed,
+        LOG_INV_RATE,
+        &mut ws.pcs.codeword_buf,
+    );
     let commit_ms = t.elapsed().as_secs_f64() * 1e3;
 
     let t = Instant::now();
@@ -159,11 +173,13 @@ fn prove_turbo(
     let output_ms = t.elapsed().as_secs_f64() * 1e3;
 
     let t = Instant::now();
-    let (openings, bd) = prove_gkr_turbo(&witness, &mut ps, &committed, &output);
+    let scratch = ws.gkr_scratch.get_or_insert_with(|| Scratch::new(shape));
+    let (openings, bd) = prove_gkr_turbo_with_scratch(&witness, &mut ps, &committed, &output, scratch);
+    ws.extent_buf = Some(witness.into_extent_buf());
     let gkr_ms = t.elapsed().as_secs_f64() * 1e3;
 
     let t = Instant::now();
-    open_commitment_turbo(&mut ps, shape, committed, prover_data, config, openings, ood);
+    open_commitment_turbo_reusing(&mut ps, shape, committed, prover_data, config, openings, ood, &mut ws.pcs);
     let open_ms = t.elapsed().as_secs_f64() * 1e3;
 
     let total_ms = t_total.elapsed().as_secs_f64() * 1e3;
@@ -245,6 +261,9 @@ fn main() {
         .collect();
     let config = config_for_rate(mu, LOG_INV_RATE).expect("WHIR configuration");
 
+    let persist = std::env::var("PERSIST").ok().as_deref() != Some("0");
+    let mut ws = TurboWorkspace::default();
+
     if only.as_deref() == Some("ef") {
         let (ef_proof, ef_t0) = prove_ef_baseline(shape, &inputs, &config);
         let iv = primitives::hash::hash(LABEL);
@@ -256,7 +275,7 @@ fn main() {
         return;
     }
     if only.as_deref() == Some("turbo") {
-        let (turbo_proof, tb_t0, bd0) = prove_turbo(shape, &inputs, &config, ckpt_k);
+        let (turbo_proof, tb_t0, bd0) = prove_turbo(shape, &inputs, &config, ckpt_k, &mut ws);
         let iv = primitives::hash::hash(LABEL);
         verifier::verify_keccak_batch(&iv, n_log, DEPTH, LOG_INV_RATE, &turbo_proof).expect("TURBO verify");
         println!(
@@ -272,7 +291,10 @@ fn main() {
 
     // Warmup + correctness check
     let (ef_proof, ef_t0) = prove_ef_baseline(shape, &inputs, &config);
-    let (turbo_proof, tb_t0, bd0) = prove_turbo(shape, &inputs, &config, ckpt_k);
+    if !persist {
+        ws = TurboWorkspace::default();
+    }
+    let (turbo_proof, tb_t0, bd0) = prove_turbo(shape, &inputs, &config, ckpt_k, &mut ws);
     verify_and_compare(n_log, &ef_proof, &turbo_proof);
 
     if repeat == 1 {
@@ -297,7 +319,10 @@ fn main() {
     let mut bd_sum = GkrBreakdown::default();
     for _ in 0..repeat {
         let (_, ef_t) = prove_ef_baseline(shape, &inputs, &config);
-        let (_, tb_t, bd) = prove_turbo(shape, &inputs, &config, ckpt_k);
+        if !persist {
+            ws = TurboWorkspace::default();
+        }
+        let (_, tb_t, bd) = prove_turbo(shape, &inputs, &config, ckpt_k, &mut ws);
         ef_sum.witness_ms += ef_t.witness_ms;
         ef_sum.commit_ms += ef_t.commit_ms;
         ef_sum.output_ms += ef_t.output_ms;

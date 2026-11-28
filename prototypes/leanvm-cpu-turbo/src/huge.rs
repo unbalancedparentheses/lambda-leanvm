@@ -43,3 +43,22 @@ pub unsafe fn assume_init_vec<T>(v: Vec<MaybeUninit<T>>) -> Vec<T> {
     let mut v = std::mem::ManuallyDrop::new(v);
     unsafe { Vec::from_raw_parts(v.as_mut_ptr().cast::<T>(), v.len(), v.capacity()) }
 }
+
+/// Convert an initialized `Vec<T>` back into `Vec<MaybeUninit<T>>` for zero-syscall buffer reuse.
+pub fn into_uninit_vec<T>(v: Vec<T>) -> Vec<MaybeUninit<T>> {
+    let mut v = std::mem::ManuallyDrop::new(v);
+    unsafe { Vec::from_raw_parts(v.as_mut_ptr().cast::<MaybeUninit<T>>(), v.len(), v.capacity()) }
+}
+
+/// Reuse `buf` if its capacity covers `len` (zero `mmap`/`munmap`/page-faults!), else allocate via THP.
+pub fn take_or_alloc_huge<T>(slot: &mut Option<Vec<MaybeUninit<T>>>, len: usize) -> Vec<MaybeUninit<T>> {
+    if let Some(mut v) = slot.take()
+        && v.capacity() >= len
+    {
+        unsafe {
+            v.set_len(len);
+        }
+        return v;
+    }
+    uninit_huge_vec(len)
+}

@@ -23,7 +23,7 @@ use primitives::simd::{load, load_prefix, store, store_prefix, transpose8, xor};
 use primitives::stream::Stream;
 use primitives::{cast_slice, cast_slice_mut, log2_strict_usize};
 
-use crate::huge::{assume_init_vec, uninit_huge_vec};
+use crate::huge::{assume_init_vec, into_uninit_vec, take_or_alloc_huge, uninit_huge_vec};
 
 const L2_WORDS: usize = 1 << 17; // 1 MiB
 const L3_WORDS: usize = 1 << 18; // 2 MiB
@@ -399,6 +399,10 @@ impl Plan {
         self.start < self.deep_start && self.num_ntts.is_multiple_of(8) && self.log_d - self.start - g >= LOG_BATCH
     }
 
+    fn rebuilds_from_lanes(&self) -> bool {
+        self.reads_lanes() && self.deep_start - self.start <= self.max_g
+    }
+
     fn log_sub(&self) -> usize {
         self.log_d - self.deep_start
     }
@@ -424,6 +428,18 @@ impl Plan {
 pub enum TurboCodeword {
     Whole(Vec<F64>, Plan),
     BeforeDeep(Vec<F64>, Plan),
+    /// Half-coset streamed for `> 1 GiB` codewords (e.g. Rate 1/4 `XMSS=1400`): zero codeword kept in RAM!
+    Nothing(Plan, usize),
+}
+
+impl TurboCodeword {
+    /// Reclaim the underlying THP buffer for zero-syscall reuse across proofs (if kept).
+    pub fn into_uninit_buf(self) -> Option<Vec<MaybeUninit<F64>>> {
+        match self {
+            Self::Whole(v, _) | Self::BeforeDeep(v, _) => Some(into_uninit_vec(v)),
+            Self::Nothing(..) => None,
+        }
+    }
 }
 
 /// Fill stage tile for 8 lanes × 8 residues using AVX-512 `transpose8`.
@@ -497,12 +513,103 @@ pub fn encode_lane_major_thp(
     log_inv_rate: usize,
     on_rows: &(dyn Fn(usize, &[F64]) + Sync),
 ) -> TurboCodeword {
+    encode_lane_major_reusing(ntt, msg, n_lanes, row_words, log_inv_rate, &mut None, on_rows)
+}
+
+const KEEP_CODEWORD_MAX_BYTES: usize = 1 << 30;
+
+/// Same as [`encode_lane_major_thp`], reusing a pre-faulted THP codeword buffer if provided.
+/// For codewords `> 1 GiB` (e.g., Rate 1/4 `XMSS=1400`), encodes half of the cosets at a time in a
+/// half-size THP buffer and drops it immediately (`TurboCodeword::Nothing`), cutting Peak RSS by ~2 GiB!
+pub fn encode_lane_major_reusing(
+    ntt: &AdditiveNttF64,
+    msg: &[F64],
+    n_lanes: usize,
+    row_words: usize,
+    log_inv_rate: usize,
+    buf_reuse: &mut Option<Vec<MaybeUninit<F64>>>,
+    on_rows: &(dyn Fn(usize, &[F64]) + Sync),
+) -> TurboCodeword {
     let msg_rows = msg.len() / n_lanes;
     let log_rows = log2_strict_usize(msg_rows);
     let log_d = log_rows + log_inv_rate;
     let plan = Plan::new(log_d, row_words, log_inv_rate);
     let total_words = (1usize << log_d) * row_words;
-    let mut buf = uninit_huge_vec::<F64>(total_words);
+    let total_bytes = total_words * std::mem::size_of::<F64>();
+
+    // Half-coset streaming path for > 1 GiB codewords (Rate 1/4 XMSS=1400):
+    // Holds only half the cosets in RAM, streams deep+Merkle, and drops buffer before `bus` runs!
+    if total_bytes > KEEP_CODEWORD_MAX_BYTES && plan.fuses_rows() && plan.rebuilds_from_lanes() {
+        let g = plan.deep_start - plan.start;
+        let log_step = log_d - plan.start - g;
+        let rows = 1usize << g;
+        let step = 1usize << log_step;
+        let n_cosets = 1usize << log_inv_rate;
+        let half_cosets = n_cosets / 2;
+        let half_words = half_cosets * msg_rows * row_words;
+        let width = BATCH * 8;
+        let group_len = rows * width;
+        let log_task = plan.log_task();
+        let outer = plan.log_d - log_task;
+        let task_len = plan.num_ntts << log_task;
+        let tasks_per_half = half_words / task_len;
+        let mut buf = uninit_huge_vec::<F64>(half_words);
+        let base = SendPtr(buf.as_mut_ptr().cast::<F64>());
+
+        for first_coset in (0..n_cosets).step_by(half_cosets).rev() {
+            parallel::for_each_chunk(step / BATCH, |lo, hi| {
+                with_scratch(2 * group_len, |all| {
+                    let (stage, scratch) = all.split_at_mut(group_len);
+                    let stream = Stream::new();
+                    for t in lo..hi {
+                        let r = t * BATCH;
+                        for octet in 0..row_words / 8 {
+                            fill_stage_tiles(stage, msg, r, log_step, msg_rows, n_lanes, row_words, octet);
+                            for local_blk in (0..half_cosets).rev() {
+                                let blk = first_coset + local_blk;
+                                run_layers(
+                                    ntt,
+                                    scratch,
+                                    Some(stage),
+                                    plan.start + g,
+                                    width,
+                                    plan.start,
+                                    plan.start,
+                                    blk,
+                                    None,
+                                );
+                                let dst0 = (local_blk * msg_rows + r) * row_words + 8 * octet;
+                                for (i, row) in scratch.chunks_exact(width).enumerate() {
+                                    for (k, piece) in row.chunks_exact(8).enumerate() {
+                                        unsafe {
+                                            let at = base.add(dst0 + (i * step + k) * row_words);
+                                            stream.copy_lines(at.cast::<Line>(), &cast_slice::<F64, Line>(piece)[0]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+
+            let ready = unsafe { buf.assume_init_ref() };
+            let first_task = (first_coset * msg_rows) >> log_task;
+            parallel::for_each_chunk(tasks_per_half, |lo, hi| {
+                with_scratch(task_len, |scratch| {
+                    for lt in lo..hi {
+                        let task = first_task + lt;
+                        let words = &ready[lt * task_len..(lt + 1) * task_len];
+                        run_layers(ntt, scratch, Some(words), plan.log_d, plan.num_ntts, plan.deep_start, outer, task, None);
+                        on_rows(task << log_task, scratch);
+                    }
+                });
+            });
+        }
+        return TurboCodeword::Nothing(plan, n_lanes);
+    }
+
+    let mut buf = take_or_alloc_huge::<F64>(buf_reuse, total_words);
     let base = SendPtr(buf.as_mut_ptr().cast::<F64>());
 
     let mut cur_layer = plan.start;
@@ -855,8 +962,8 @@ pub fn encode_interleaved_thp(
     }
 }
 
-/// Read back rows at sorted `positions` from a `TurboCodeword`.
-pub fn codeword_rows(ntt: &AdditiveNttF64, cw: &TurboCodeword, positions: &[usize]) -> Vec<F64> {
+/// Read back rows at sorted `positions` from a `TurboCodeword` (`msg` only used for `Nothing`).
+pub fn codeword_rows(ntt: &AdditiveNttF64, cw: &TurboCodeword, msg: &[F64], positions: &[usize]) -> Vec<F64> {
     match cw {
         TurboCodeword::Whole(words, plan) => {
             let n = plan.num_ntts;
@@ -897,6 +1004,107 @@ pub fn codeword_rows(ntt: &AdditiveNttF64, cw: &TurboCodeword, positions: &[usiz
                         plan.deep_start,
                         plan.deep_start,
                         sub_idx,
+                        Some(live),
+                    );
+                    for (dst_r, &p) in dst.chunks_exact_mut(n).zip(live.iter()) {
+                        dst_r.copy_from_slice(&scratch[p * n..][..n]);
+                    }
+                });
+            });
+            out
+        }
+        TurboCodeword::Nothing(plan, n_lanes) => {
+            let n = plan.num_ntts;
+            let log_sub = plan.log_sub();
+            let sub_len = plan.sub_len();
+            let g = plan.deep_start - plan.start;
+            let rows = 1usize << g;
+            let step = 1usize << log_sub;
+            let msg_rows = 1usize << (plan.log_d - plan.start);
+            let width = BATCH * 8;
+            let group_len = rows * width;
+
+            // Collect distinct queried sub-blocks, grouped by coset.
+            let mut subs: Vec<usize> = positions.iter().map(|q| q >> log_sub).collect();
+            subs.dedup();
+            let mut cosets: Vec<(usize, std::ops::Range<usize>, Vec<usize>)> = Vec::new();
+            let mut next = 0usize;
+            for run in subs.chunk_by(|a, b| (a >> g) == (b >> g)) {
+                let coset = run[0] >> g;
+                let keep_rows: Vec<usize> = run.iter().map(|s| s & (rows - 1)).collect();
+                cosets.push((coset, next..next + run.len(), keep_rows));
+                next += run.len();
+            }
+
+            // Rebuild ONLY the queried deep sub-blocks directly from `msg`!
+            let mut built = uninit_huge_vec::<F64>(subs.len() * sub_len);
+            let built_ptr = SendPtr(built.as_mut_ptr().cast::<F64>());
+            parallel::for_each_chunk(step / BATCH, |lo, hi| {
+                with_scratch(2 * group_len, |all| {
+                    let (stage, scratch) = all.split_at_mut(group_len);
+                    for t in lo..hi {
+                        let r = t * BATCH;
+                        for octet in 0..n / 8 {
+                            fill_stage_tiles(stage, msg, r, log_sub, msg_rows, *n_lanes, n, octet);
+                            for (coset, range, keep_rows) in &cosets {
+                                run_layers(
+                                    ntt,
+                                    scratch,
+                                    Some(stage),
+                                    plan.start + g,
+                                    width,
+                                    plan.start,
+                                    plan.start,
+                                    *coset,
+                                    Some(keep_rows),
+                                );
+                                for (idx, &row_i) in keep_rows.iter().enumerate() {
+                                    let row = &scratch[row_i * width..(row_i + 1) * width];
+                                    let sub_base = (range.start + idx) * sub_len + r * n + 8 * octet;
+                                    for (k, piece) in row.chunks_exact(8).enumerate() {
+                                        unsafe {
+                                            built_ptr
+                                                .add(sub_base + k * n)
+                                                .copy_from_nonoverlapping(piece.as_ptr(), 8);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+            let built = unsafe { assume_init_vec(built) };
+
+            // Finish only the queried rows of those rebuilt sub-blocks.
+            let places: Vec<usize> = positions.iter().map(|q| q & ((1 << log_sub) - 1)).collect();
+            let mut out = vec![F64::ZERO; positions.len() * n];
+            let mut rest = &mut out[..];
+            let mut at = 0usize;
+            let mut parts: Vec<_> = positions
+                .chunk_by(|a, b| a >> log_sub == b >> log_sub)
+                .enumerate()
+                .map(|(i, run)| {
+                    let (head, tail) = std::mem::take(&mut rest).split_at_mut(run.len() * n);
+                    rest = tail;
+                    let live = &places[at..at + run.len()];
+                    at += run.len();
+                    (head, i, run[0] >> log_sub, live)
+                })
+                .collect();
+            parallel::chunks_mut(&mut parts, 1, |_, part| {
+                let (dst, i, sub_idx, live) = &mut part[0];
+                let src = &built[*i * sub_len..(*i + 1) * sub_len];
+                with_scratch(sub_len, |scratch| {
+                    run_layers(
+                        ntt,
+                        scratch,
+                        Some(src),
+                        plan.log_d,
+                        n,
+                        plan.deep_start,
+                        plan.deep_start,
+                        *sub_idx,
                         Some(live),
                     );
                     for (dst_r, &p) in dst.chunks_exact_mut(n).zip(live.iter()) {
