@@ -6,6 +6,13 @@ Chronological log of all verified research, engineering, hardware, and formal ve
 
 ## [Committed & Verified] — 2026-11-27
 
+### Final Idle 9950X Live CPU Head-to-Head Verification & Top-Level Doc Sync
+- Completed zero-contention idle 9950X verification of Track 1 CPU Turbo M4 (`leanvm_xmss_turbo` + `leanvm-cpu-turbo`, **`0` byte diffs across all 8 workloads**):
+  - **Rate 1/2 `1,400` leaf:** **`535.0 ms`** (`2,616.7 sigs/s`, `521.1 ms` VM, `3.60 GiB` = `-510 MiB` RAM vs EF `4.10 GiB`); **`11,200`-sig `8→1` tree:** **`4.824 s` (`2,321.9 sigs/s`)** (`8→1` merge `558.3 ms`).
+  - **Rate 1/4 `1,400` leaf:** **`646.4 ms`** (`624.1 ms` 8-leaf avg); **`11,200`-sig `8→1` tree:** **`5.470 s` (`2,047.6 sigs/s`)** (`8→1` merge `476.9 ms`).
+  - **Standalone Keccak GKR + WHIR (`REPEAT=3`):** `N_LOG=14` `21.2 ms` (`1.33×`), `N_LOG=16` `55.7 ms` (`1.34×`), `N_LOG=18` `215.9 ms` (`1.25×`, `0.98 GiB`), **`N_LOG=20` `827.3 ms` (`1.267M perms/s`, `1.26×`, `3.59 GiB` = `2.01×` less RAM)**.
+- Synced [`notes/live-cpu-benchmark-9950x.md`](notes/live-cpu-benchmark-9950x.md), [`README.md`](README.md), [`docs/publications/ethresear-pqai-keccak-proving.md`](docs/publications/ethresear-pqai-keccak-proving.md), and [`docs/publications/keccak-warp-paper-draft.md`](docs/publications/keccak-warp-paper-draft.md) with all live idle 9950X numbers across Tracks 1–4.
+
 ### Track 2 M13: Direct-Spec BEEP WHIR Absorption (`0 ms` `combine_sc`) — `3.87 s` (`2,897 sigs/s`) `11,200` Sigs & `588 ms` (`2,380 sigs/s`, `0.94 GiB` RAM) `1,400` Sigs at FULL 128-Bit QROM!
 - Upgraded [`prototypes/keccak-warp-v1/`](prototypes/keccak-warp-v1/) + [`notes/track2-milestone13-direct-spec-whir-cpu.md`](notes/track2-milestone13-direct-spec-whir-cpu.md) (**31/31 unit tests PASS**, `0` warnings, full 100b/128b tamper suite, distributed `WARP-8` preserved intact).
 - **Eliminated `combine_sc` (`0.00 ms`, `0 B`)** via BEEP pure multilinear folding (`linear_fold = true`, `m=2` OOD over `E256`, ZERO MCA, ZERO `lvl.high`), Direct-Spec streaming L0 WHIR, 5-level L1d-fused pair-coset Additive NTT (`461 → 304 ms`), pruned sparse subtree NTT, and per-worker `thread_local!` GKR buffers (eliminating `>2,500` `mmap`/`munmap` syscalls, slashing 12-layer GKR `2,025 → 1,803 ms`).
