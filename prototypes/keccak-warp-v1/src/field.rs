@@ -119,6 +119,12 @@ impl K {
     }
 
     #[inline(always)]
+    pub const fn times_x(self) -> Self {
+        let mask = (((self.0 as i64) >> 63) as u64) & 0x1b;
+        Self((self.0 << 1) ^ mask)
+    }
+
+    #[inline(always)]
     pub fn square(self) -> Self {
         Self(reduce(spread(self.0)))
     }
@@ -212,6 +218,7 @@ impl MulAssign for K {
 // Intermediate Extension E128 = K[y] / (y^2 + x*y + 1)
 // =============================================================================
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct E128 {
     pub c0: u64,
@@ -333,6 +340,7 @@ impl MulAssign for E128 {
 // 256-Bit QROM Challenge Field E256 = E128[z] / (z^2 + x*z + y)
 // =============================================================================
 
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct E256 {
     pub c0: E128,
@@ -428,6 +436,39 @@ impl E256 {
             v = v.square();
         }
         v
+    }
+
+    /// Fast byte-LUT characteristic-2 square root in `GF(2^256)`: `32` lookups + XORs (~15 ns vs 1,000 ns!).
+    #[inline]
+    pub fn sqrt_fast(self) -> Self {
+        use std::sync::OnceLock;
+        static LUT: OnceLock<Box<[[E256; 256]; 32]>> = OnceLock::new();
+        let lut = LUT.get_or_init(|| {
+            let mut tables = Box::new([[E256::ZERO; 256]; 32]);
+            for byte_idx in 0..32 {
+                let mut basis = [E256::ZERO; 8];
+                for bit in 0..8 {
+                    let mut raw = [0u8; 32];
+                    raw[byte_idx] = 1u8 << bit;
+                    basis[bit] = E256::from_le_bytes(&raw).sqrt();
+                }
+                for v in 1..256usize {
+                    let lsb = v.trailing_zeros() as usize;
+                    tables[byte_idx][v] = tables[byte_idx][v & (v - 1)] + basis[lsb];
+                }
+            }
+            tables
+        });
+        let limbs = self.to_limbs();
+        let mut acc = E256::ZERO;
+        for w in 0..4 {
+            let lw = limbs[w];
+            let base = w * 8;
+            for k in 0..8 {
+                acc += lut[base + k][((lw >> (8 * k)) & 0xff) as usize];
+            }
+        }
+        acc
     }
 
     pub fn pow(self, mut exp: u64) -> Self {
@@ -604,9 +645,9 @@ mod e256x4_avx512 {
         }
     }
 
-    /// 4-wide `E128 * E128` using 3-`vpclmulqdq` Karatsuba + 1 single 8-wide GF(2^64) reduction!
+    /// 4-wide unreduced `E128 * E128` (`(lo_128, hi_128)` BEFORE GF(2^64) reduction — linear under XOR!).
     #[inline(always)]
-    pub unsafe fn e128x4_mul(a: __m512i, b: __m512i) -> __m512i {
+    pub unsafe fn e128x4_mul_unreduced(a: __m512i, b: __m512i) -> (__m512i, __m512i) {
         unsafe {
             let p0 = _mm512_clmulepi64_epi128::<0x00>(a, b);
             let p1 = _mm512_clmulepi64_epi128::<0x11>(a, b);
@@ -623,10 +664,16 @@ mod e256x4_avx512 {
             let lo_128 = _mm512_xor_si512(p0, p1);
             let mid = _mm512_ternarylogic_epi64(p_mid, p0, p1, 0x96);
             let hi_128 = _mm512_xor_si512(mid, p1_shl1);
+            (lo_128, hi_128)
+        }
+    }
 
+    /// Single 8-wide `GF(2^64)` reduction of an unreduced `(lo_128, hi_128)` `E128x4` accumulator!
+    #[inline(always)]
+    pub unsafe fn e128x4_reduce_unreduced(lo_128: __m512i, hi_128: __m512i) -> __m512i {
+        unsafe {
             let lo_vec = _mm512_unpacklo_epi64(lo_128, hi_128);
             let hi_vec = _mm512_unpackhi_epi64(lo_128, hi_128);
-
             let s63 = _mm512_srli_epi64::<63>(hi_vec);
             let s61 = _mm512_srli_epi64::<61>(hi_vec);
             let s60 = _mm512_srli_epi64::<60>(hi_vec);
@@ -636,6 +683,15 @@ mod e256x4_avx512 {
             let v4 = _mm512_slli_epi64::<4>(v);
             let t = _mm512_ternarylogic_epi64(lo_vec, v, v1, 0x96);
             _mm512_ternarylogic_epi64(t, v3, v4, 0x96)
+        }
+    }
+
+    /// 4-wide `E128 * E128` using 3-`vpclmulqdq` Karatsuba + 1 single 8-wide GF(2^64) reduction!
+    #[inline(always)]
+    pub unsafe fn e128x4_mul(a: __m512i, b: __m512i) -> __m512i {
+        unsafe {
+            let (lo_128, hi_128) = e128x4_mul_unreduced(a, b);
+            e128x4_reduce_unreduced(lo_128, hi_128)
         }
     }
 
@@ -731,6 +787,237 @@ mod e256x4_avx512 {
             store4(&mut out.c1, _mm512_xor_si512(mid, e128x4_times_x(p1)));
         }
         out
+    }
+}
+
+/// Unreduced 4-way AVX-512 `E256 * E256` Karatsuba accumulator: delays ALL `GF(2^64)` reductions,
+/// `times_x`, and `times_y` until `finish()` (2× fewer instructions in `quad_sums` & WHIR dot products!).
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+pub struct E256x4Acc {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq",
+        target_feature = "avx512vl"
+    ))]
+    p: [core::arch::x86_64::__m512i; 6],
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq",
+        target_feature = "avx512vl"
+    )))]
+    acc: E256x4,
+}
+
+impl E256x4Acc {
+    #[inline(always)]
+    pub fn zero() -> Self {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq",
+            target_feature = "avx512vl"
+        ))]
+        unsafe {
+            let z = core::arch::x86_64::_mm512_setzero_si512();
+            Self { p: [z; 6] }
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq",
+            target_feature = "avx512vl"
+        )))]
+        Self { acc: E256x4::ZERO }
+    }
+
+    #[inline(always)]
+    pub fn mul_acc(&mut self, a: E256x4, b: E256x4) {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq",
+            target_feature = "avx512vl"
+        ))]
+        unsafe {
+            use core::arch::x86_64::_mm512_xor_si512;
+            let a0 = e256x4_avx512::load4(&a.c0);
+            let a1 = e256x4_avx512::load4(&a.c1);
+            let b0 = e256x4_avx512::load4(&b.c0);
+            let b1 = e256x4_avx512::load4(&b.c1);
+            let (l0, h0) = e256x4_avx512::e128x4_mul_unreduced(a0, b0);
+            let (l1, h1) = e256x4_avx512::e128x4_mul_unreduced(a1, b1);
+            let (lm, hm) = e256x4_avx512::e128x4_mul_unreduced(
+                _mm512_xor_si512(a0, a1),
+                _mm512_xor_si512(b0, b1),
+            );
+            self.p[0] = _mm512_xor_si512(self.p[0], l0);
+            self.p[1] = _mm512_xor_si512(self.p[1], h0);
+            self.p[2] = _mm512_xor_si512(self.p[2], l1);
+            self.p[3] = _mm512_xor_si512(self.p[3], h1);
+            self.p[4] = _mm512_xor_si512(self.p[4], lm);
+            self.p[5] = _mm512_xor_si512(self.p[5], hm);
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq",
+            target_feature = "avx512vl"
+        )))]
+        {
+            self.acc = self.acc.mul_acc(a, b);
+        }
+    }
+
+    #[inline(always)]
+    pub fn finish(self) -> E256x4 {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq",
+            target_feature = "avx512vl"
+        ))]
+        unsafe {
+            use core::arch::x86_64::{_mm512_ternarylogic_epi64, _mm512_xor_si512};
+            let r0 = e256x4_avx512::e128x4_reduce_unreduced(self.p[0], self.p[1]);
+            let r1 = e256x4_avx512::e128x4_reduce_unreduced(self.p[2], self.p[3]);
+            let rm = e256x4_avx512::e128x4_reduce_unreduced(self.p[4], self.p[5]);
+            let mid = _mm512_ternarylogic_epi64(rm, r0, r1, 0x96);
+            let mut out = E256x4::ZERO;
+            e256x4_avx512::store4(&mut out.c0, _mm512_xor_si512(r0, e256x4_avx512::e128x4_times_y(r1)));
+            e256x4_avx512::store4(&mut out.c1, _mm512_xor_si512(mid, e256x4_avx512::e128x4_times_x(r1)));
+            out
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq",
+            target_feature = "avx512vl"
+        )))]
+        self.acc
+    }
+
+    #[inline(always)]
+    pub fn hsum(self) -> E256 {
+        self.finish().hsum()
+    }
+}
+
+/// Unreduced 4-way AVX-512 `E256 * [K; 4]` accumulator: ONLY 4 `vpclmulqdq` + 4 XORs per step
+/// (delays ALL `GF(2^64)` reductions until `finish()` — 3× fewer instructions in WHIR L0!).
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+pub struct E256x4KAcc {
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq",
+        target_feature = "avx512vl"
+    ))]
+    p: [core::arch::x86_64::__m512i; 4],
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "vpclmulqdq",
+        target_feature = "avx512vl"
+    )))]
+    acc: E256x4,
+}
+
+impl E256x4KAcc {
+    #[inline(always)]
+    pub fn zero() -> Self {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq",
+            target_feature = "avx512vl"
+        ))]
+        unsafe {
+            let z = core::arch::x86_64::_mm512_setzero_si512();
+            Self { p: [z; 4] }
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq",
+            target_feature = "avx512vl"
+        )))]
+        Self { acc: E256x4::ZERO }
+    }
+
+    #[inline(always)]
+    pub fn mul_k4_acc(&mut self, a: E256x4, k: [K; 4]) {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq",
+            target_feature = "avx512vl"
+        ))]
+        unsafe {
+            use core::arch::x86_64::{_mm512_clmulepi64_epi128, _mm512_set_epi64, _mm512_xor_si512};
+            let k_rep = _mm512_set_epi64(
+                k[3].0 as i64,
+                k[3].0 as i64,
+                k[2].0 as i64,
+                k[2].0 as i64,
+                k[1].0 as i64,
+                k[1].0 as i64,
+                k[0].0 as i64,
+                k[0].0 as i64,
+            );
+            let a0 = e256x4_avx512::load4(&a.c0);
+            let a1 = e256x4_avx512::load4(&a.c1);
+            self.p[0] = _mm512_xor_si512(self.p[0], _mm512_clmulepi64_epi128::<0x00>(a0, k_rep));
+            self.p[1] = _mm512_xor_si512(self.p[1], _mm512_clmulepi64_epi128::<0x11>(a0, k_rep));
+            self.p[2] = _mm512_xor_si512(self.p[2], _mm512_clmulepi64_epi128::<0x00>(a1, k_rep));
+            self.p[3] = _mm512_xor_si512(self.p[3], _mm512_clmulepi64_epi128::<0x11>(a1, k_rep));
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq",
+            target_feature = "avx512vl"
+        )))]
+        {
+            self.acc = self.acc.add(a.mul_k4(k));
+        }
+    }
+
+    #[inline(always)]
+    pub fn finish(self) -> E256x4 {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq",
+            target_feature = "avx512vl"
+        ))]
+        unsafe {
+            let mut out = E256x4::ZERO;
+            e256x4_avx512::store4(
+                &mut out.c0,
+                e256x4_avx512::e128x4_reduce_unreduced(self.p[0], self.p[1]),
+            );
+            e256x4_avx512::store4(
+                &mut out.c1,
+                e256x4_avx512::e128x4_reduce_unreduced(self.p[2], self.p[3]),
+            );
+            out
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq",
+            target_feature = "avx512vl"
+        )))]
+        self.acc
+    }
+
+    #[inline(always)]
+    pub fn hsum(self) -> E256 {
+        self.finish().hsum()
     }
 }
 
@@ -1115,8 +1402,35 @@ mod tests {
                 assert_eq!(got_tx2[i], a[i].times_x2());
                 assert_eq!(got_mk4[i], a[i] * ks[i]);
                 assert_eq!(got_mks[i], a[i] * ks[0]);
+                assert_eq!(a[i].sqrt_fast(), a[i].sqrt());
             }
             assert_eq!(va.hsum(), a[0] + a[1] + a[2] + a[3]);
         }
+
+        // Verify unreduced AVX-512 accumulators (`E256x4Acc` & `E256x4KAcc`) match scalar bit-exact!
+        let mut acc_ee = E256x4Acc::zero();
+        let mut acc_ek = E256x4KAcc::zero();
+        let mut want_ee = [E256::ZERO; 4];
+        let mut want_ek = [E256::ZERO; 4];
+        for _ in 0..64 {
+            let a = [rand_e256(), rand_e256(), rand_e256(), rand_e256()];
+            let b = [rand_e256(), rand_e256(), rand_e256(), rand_e256()];
+            let ks = [
+                K(a[0].c0.c0 ^ b[1].c1.c1),
+                K(a[1].c0.c1 ^ b[2].c1.c0),
+                K(a[2].c1.c0 ^ b[3].c0.c1),
+                K(a[3].c1.c1 ^ b[0].c0.c0),
+            ];
+            acc_ee.mul_acc(E256x4::from_array(a), E256x4::from_array(b));
+            acc_ek.mul_k4_acc(E256x4::from_array(a), ks);
+            for i in 0..4 {
+                want_ee[i] += a[i] * b[i];
+                want_ek[i] += a[i] * ks[i];
+            }
+        }
+        assert_eq!(acc_ee.finish().to_array(), want_ee);
+        assert_eq!(acc_ek.finish().to_array(), want_ek);
+        assert_eq!(acc_ee.hsum(), want_ee[0] + want_ee[1] + want_ee[2] + want_ee[3]);
+        assert_eq!(acc_ek.hsum(), want_ek[0] + want_ek[1] + want_ek[2] + want_ek[3]);
     }
 }

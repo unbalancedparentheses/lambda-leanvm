@@ -607,11 +607,11 @@ fn main() {
         .stack_size(8 * 1024 * 1024)
         .build_global();
     println!(
-        "Keccak-WARP-v1 Milestone 13 End-to-End CPU Benchmark (Ryzen 9 9950X, Rayon threads = {})",
+        "Keccak-WARP-v1 Milestone 14 End-to-End CPU Benchmark (Ryzen 9 9950X, Rayon threads = {})",
         rayon::current_num_threads()
     );
     println!(
-        "Direct-Spec Fused BEEP Linear WHIR (0 ms combine_sc!) + Pair-Fused Sparse NTT + Checkpointed BW (ZERO projections!)"
+        "Turbo HC2 (512-bit P1 + 3-Cofactor Cyclic-5) + Unreduced E256x4Acc/KAcc + Zero-Copy Lane-Major Keccak-384 (ZERO projections!)"
     );
     bench_e256_simd();
 

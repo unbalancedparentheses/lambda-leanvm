@@ -7,7 +7,7 @@
 use rayon::prelude::*;
 
 use crate::codec::{ByteReader, ByteWriter, CodecError};
-use crate::field::{E256, E256x4, K, powers_e256};
+use crate::field::{E256, E256x4, E256x4Acc, E256x4KAcc, K, powers_e256};
 use crate::frs::{FrsL0Spec, K4};
 use crate::keccak384::{
     Digest384, Transcript, add_keccak_count, hash_leaf_384_raw, hash_leaf_384_x8_raw,
@@ -440,10 +440,10 @@ fn dot_e256_par(a: &[E256], b: &[E256]) -> E256 {
         a.par_chunks(4096)
             .zip(b.par_chunks(4096))
             .map(|(ac, bc)| {
-                let mut acc = E256x4::ZERO;
+                let mut acc = E256x4Acc::zero();
                 let mut i = 0;
                 while i + 4 <= ac.len() {
-                    acc = acc.mul_acc(E256x4::from_slice(&ac[i..]), E256x4::from_slice(&bc[i..]));
+                    acc.mul_acc(E256x4::from_slice(&ac[i..]), E256x4::from_slice(&bc[i..]));
                     i += 4;
                 }
                 let mut s = acc.hsum();
@@ -637,14 +637,14 @@ fn times_x_novel_transpose(e: &[E256], roots: &[K]) -> Vec<E256> {
     out
 }
 
-/// Serial AVX-512 `E256x4::mul_k4` dot product (used inside chunk-parallel loops).
+/// Serial AVX-512 `E256x4KAcc` unreduced dot product (used inside chunk-parallel loops).
 #[inline(always)]
 fn dot_e256_k_seq(e: &[E256], f: &[K]) -> E256 {
     debug_assert_eq!(e.len(), f.len());
-    let mut acc = E256x4::ZERO;
+    let mut acc = E256x4KAcc::zero();
     let mut i = 0;
     while i + 4 <= e.len() {
-        acc = acc.add(E256x4::from_slice(&e[i..]).mul_k4([f[i], f[i + 1], f[i + 2], f[i + 3]]));
+        acc.mul_k4_acc(E256x4::from_slice(&e[i..]), [f[i], f[i + 1], f[i + 2], f[i + 3]]);
         i += 4;
     }
     let mut s = acc.hsum();
@@ -653,6 +653,40 @@ fn dot_e256_k_seq(e: &[E256], f: &[K]) -> E256 {
         i += 1;
     }
     s
+}
+
+/// Reshape `src` into `2^{k_next}` lanes (`out[m][j] = src[(j << k_next) | m]`) in ONE sequential
+/// parallel read pass over `src` (eliminates `lanes_next_cnt`-way strided DRAM re-reads!).
+fn reshape_lsb_lanes(src: &[E256], k_next: usize) -> Vec<Vec<E256>> {
+    let lanes_cnt = 1usize << k_next;
+    let next_len = src.len() >> k_next;
+    debug_assert_eq!(src.len(), lanes_cnt * next_len);
+    if next_len < 2048 || lanes_cnt <= 2 {
+        return (0..lanes_cnt)
+            .into_par_iter()
+            .map(|m| (0..next_len).map(|j| src[(j << k_next) | m]).collect())
+            .collect();
+    }
+    let mut out: Vec<Vec<E256>> = (0..lanes_cnt)
+        .map(|_| unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(next_len) })
+        .collect();
+    let ptrs: Vec<usize> = out.iter_mut().map(|v| v.as_mut_ptr() as usize).collect();
+    let chunk_j = 1024usize.min(next_len);
+    let n_chunks = next_len / chunk_j;
+    (0..n_chunks).into_par_iter().for_each(|cid| {
+        let j0 = cid * chunk_j;
+        let src_chunk = &src[(j0 << k_next)..((j0 + chunk_j) << k_next)];
+        for j_rel in 0..chunk_j {
+            let row = &src_chunk[(j_rel << k_next)..((j_rel + 1) << k_next)];
+            let j_abs = j0 + j_rel;
+            for m in 0..lanes_cnt {
+                unsafe {
+                    *(ptrs[m] as *mut E256).add(j_abs) = row[m];
+                }
+            }
+        }
+    });
+    out
 }
 
 /// `X * H` in the monomial basis (`sum_c h_c X^c`): exact 1-slot right shift (ZERO field muls!).
@@ -1191,8 +1225,237 @@ fn add_delta_pquad_e256(
     }
 }
 
+/// Zero-spill 4-accumulator `E256x4KAcc` helper for `p_quad` slots `(0,0), (0,1), (0,2), (1,0)`
+/// (`16` ZMM accumulators < 32 ZMMs -> ZERO register spills!).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn accum_pquad_k_16_lo4(
+    r00: &[E256; SLOTS_PER_PERM],
+    r10: &[E256; SLOTS_PER_PERM],
+    r01: &[E256; SLOTS_PER_PERM],
+    r11: &[E256; SLOTS_PER_PERM],
+    p00: &[K],
+    p10: &[K],
+    p01: &[K],
+    p11: &[K],
+    a00: &mut E256x4KAcc,
+    a01: &mut E256x4KAcc,
+    a0x: &mut E256x4KAcc,
+    a10: &mut E256x4KAcc,
+) {
+    let mut l00 = *a00;
+    let mut l01 = *a01;
+    let mut l0x = *a0x;
+    let mut l10 = *a10;
+    for c in 0..16 {
+        let off = c * 4;
+        let w00 = E256x4::from_slice(&r00[off..]);
+        let w10 = E256x4::from_slice(&r10[off..]);
+        let w01 = E256x4::from_slice(&r01[off..]);
+        let w0x = w00.add(w00.add(w01).times_x());
+        let f00 = [p00[off], p00[off + 1], p00[off + 2], p00[off + 3]];
+        let f10 = [p10[off], p10[off + 1], p10[off + 2], p10[off + 3]];
+        let f01 = [p01[off], p01[off + 1], p01[off + 2], p01[off + 3]];
+        let f0x = core::array::from_fn(|u| f00[u] + (f00[u] + f01[u]).times_x());
+        l00.mul_k4_acc(w00, f00);
+        l01.mul_k4_acc(w01, f01);
+        l0x.mul_k4_acc(w0x, f0x);
+        l10.mul_k4_acc(w10, f10);
+    }
+    let _ = (r11, p11);
+    *a00 = l00;
+    *a01 = l01;
+    *a0x = l0x;
+    *a10 = l10;
+}
+
+/// Zero-spill 4-accumulator `E256x4KAcc` helper for `p_quad` slots `(1,2), (2,0), (2,1), (2,2)`!
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn accum_pquad_k_16_hi4(
+    r00: &[E256; SLOTS_PER_PERM],
+    r10: &[E256; SLOTS_PER_PERM],
+    r01: &[E256; SLOTS_PER_PERM],
+    r11: &[E256; SLOTS_PER_PERM],
+    p00: &[K],
+    p10: &[K],
+    p01: &[K],
+    p11: &[K],
+    a1x: &mut E256x4KAcc,
+    ax0: &mut E256x4KAcc,
+    ax1: &mut E256x4KAcc,
+    axx: &mut E256x4KAcc,
+) {
+    let mut l1x = *a1x;
+    let mut lx0 = *ax0;
+    let mut lx1 = *ax1;
+    let mut lxx = *axx;
+    for c in 0..16 {
+        let off = c * 4;
+        let w00 = E256x4::from_slice(&r00[off..]);
+        let w10 = E256x4::from_slice(&r10[off..]);
+        let w01 = E256x4::from_slice(&r01[off..]);
+        let w11 = E256x4::from_slice(&r11[off..]);
+        let w0x = w00.add(w00.add(w01).times_x());
+        let w1x = w10.add(w10.add(w11).times_x());
+        let wx0 = w00.add(w00.add(w10).times_x());
+        let wx1 = w01.add(w01.add(w11).times_x());
+        let wxx = w0x.add(w0x.add(w1x).times_x());
+
+        let f00 = [p00[off], p00[off + 1], p00[off + 2], p00[off + 3]];
+        let f10 = [p10[off], p10[off + 1], p10[off + 2], p10[off + 3]];
+        let f01 = [p01[off], p01[off + 1], p01[off + 2], p01[off + 3]];
+        let f11 = [p11[off], p11[off + 1], p11[off + 2], p11[off + 3]];
+        let f0x: [K; 4] = core::array::from_fn(|u| f00[u] + (f00[u] + f01[u]).times_x());
+        let f1x: [K; 4] = core::array::from_fn(|u| f10[u] + (f10[u] + f11[u]).times_x());
+        let fx0: [K; 4] = core::array::from_fn(|u| f00[u] + (f00[u] + f10[u]).times_x());
+        let fx1: [K; 4] = core::array::from_fn(|u| f01[u] + (f01[u] + f11[u]).times_x());
+        let fxx: [K; 4] = core::array::from_fn(|u| f0x[u] + (f0x[u] + f1x[u]).times_x());
+
+        l1x.mul_k4_acc(w1x, f1x);
+        lx0.mul_k4_acc(wx0, fx0);
+        lx1.mul_k4_acc(wx1, fx1);
+        lxx.mul_k4_acc(wxx, fxx);
+    }
+    *a1x = l1x;
+    *ax0 = lx0;
+    *ax1 = lx1;
+    *axx = lxx;
+}
+
+/// Zero-spill 2-accumulator `E256x4Acc` helpers (`12` ZMMs live -> ZERO register spills!)
+/// for `p_quad[3][3]` over 16 L1d-hot `E256x4` chunks (`4 × 16 × 128 B = 8 KiB` each)!
+#[inline(never)]
+fn accum_pquad_ee_16_p01(
+    wf: &[[E256x4; 16]; 4],
+    pf: &[[E256x4; 16]; 4],
+    a00: &mut E256x4Acc,
+    a01: &mut E256x4Acc,
+) {
+    let mut l0 = *a00;
+    let mut l1 = *a01;
+    for c in 0..16 {
+        l0.mul_acc(wf[0][c], pf[0][c]);
+        l1.mul_acc(wf[2][c], pf[2][c]);
+    }
+    *a00 = l0;
+    *a01 = l1;
+}
+
+#[inline(never)]
+fn accum_pquad_ee_16_p23(
+    wf: &[[E256x4; 16]; 4],
+    pf: &[[E256x4; 16]; 4],
+    a0x: &mut E256x4Acc,
+    a10: &mut E256x4Acc,
+) {
+    let mut l0 = *a0x;
+    let mut l1 = *a10;
+    for c in 0..16 {
+        let w00 = wf[0][c];
+        let w0x = w00.add(w00.add(wf[2][c]).times_x());
+        let f00 = pf[0][c];
+        let f0x = f00.add(f00.add(pf[2][c]).times_x());
+        l0.mul_acc(w0x, f0x);
+        l1.mul_acc(wf[1][c], pf[1][c]);
+    }
+    *a0x = l0;
+    *a10 = l1;
+}
+
+#[inline(never)]
+fn accum_pquad_ee_16_p45(
+    wf: &[[E256x4; 16]; 4],
+    pf: &[[E256x4; 16]; 4],
+    a1x: &mut E256x4Acc,
+    ax0: &mut E256x4Acc,
+) {
+    let mut l0 = *a1x;
+    let mut l1 = *ax0;
+    for c in 0..16 {
+        let w00 = wf[0][c];
+        let w10 = wf[1][c];
+        let w1x = w10.add(w10.add(wf[3][c]).times_x());
+        let wx0 = w00.add(w00.add(w10).times_x());
+        let f00 = pf[0][c];
+        let f10 = pf[1][c];
+        let f1x = f10.add(f10.add(pf[3][c]).times_x());
+        let fx0 = f00.add(f00.add(f10).times_x());
+        l0.mul_acc(w1x, f1x);
+        l1.mul_acc(wx0, fx0);
+    }
+    *a1x = l0;
+    *ax0 = l1;
+}
+
+#[inline(never)]
+fn accum_pquad_ee_16_p67(
+    wf: &[[E256x4; 16]; 4],
+    pf: &[[E256x4; 16]; 4],
+    ax1: &mut E256x4Acc,
+    axx: &mut E256x4Acc,
+) {
+    let mut l0 = *ax1;
+    let mut l1 = *axx;
+    for c in 0..16 {
+        let w00 = wf[0][c];
+        let w10 = wf[1][c];
+        let w01 = wf[2][c];
+        let w11 = wf[3][c];
+        let wx1 = w01.add(w01.add(w11).times_x());
+        let w0x = w00.add(w00.add(w01).times_x());
+        let w1x = w10.add(w10.add(w11).times_x());
+        let wxx = w0x.add(w0x.add(w1x).times_x());
+
+        let f00 = pf[0][c];
+        let f10 = pf[1][c];
+        let f01 = pf[2][c];
+        let f11 = pf[3][c];
+        let fx1 = f01.add(f01.add(f11).times_x());
+        let f0x = f00.add(f00.add(f01).times_x());
+        let f1x = f10.add(f10.add(f11).times_x());
+        let fxx = f0x.add(f0x.add(f1x).times_x());
+
+        l0.mul_acc(wx1, fx1);
+        l1.mul_acc(wxx, fxx);
+    }
+    *ax1 = l0;
+    *axx = l1;
+}
+
+#[inline(always)]
+fn accum_pquad_ee_16(
+    wf: &[[E256x4; 16]; 4],
+    pf: &[[E256x4; 16]; 4],
+    acc: &mut [[E256x4Acc; 3]; 3],
+) {
+    let mut a00 = acc[0][0];
+    let mut a01 = acc[0][1];
+    accum_pquad_ee_16_p01(wf, pf, &mut a00, &mut a01);
+    acc[0][0] = a00;
+    acc[0][1] = a01;
+
+    let mut a0x = acc[0][2];
+    let mut a10 = acc[1][0];
+    accum_pquad_ee_16_p23(wf, pf, &mut a0x, &mut a10);
+    acc[0][2] = a0x;
+    acc[1][0] = a10;
+
+    let mut a1x = acc[1][2];
+    let mut ax0 = acc[2][0];
+    accum_pquad_ee_16_p45(wf, pf, &mut a1x, &mut ax0);
+    acc[1][2] = a1x;
+    acc[2][0] = ax0;
+
+    let mut ax1 = acc[2][1];
+    let mut axx = acc[2][2];
+    accum_pquad_ee_16_p67(wf, pf, &mut ax1, &mut axx);
+    acc[2][1] = ax1;
+    acc[2][2] = axx;
+}
+
 /// Milestone 13 BEEP Pure Multilinear L0 Pass 0 (`Rounds 0 & 1`, `0 B` RAM, `0` `times_x_novel`!):
-/// Only `8` `E256x4::mul_k4` ops per 4 lanes (`4×` faster than affine `31`-dot pass!).
+/// Split into two 4-accumulator `E256x4KAcc` helpers (`16` ZMMs each -> ZERO register spills!).
 fn stream_linear_r01_from_k(
     eval: &DirectL0WeightEval,
     wk: &[K],
@@ -1213,7 +1476,7 @@ fn stream_linear_r01_from_k(
     let mut p_quad = (0..total_tasks)
         .into_par_iter()
         .fold(
-            || [[E256x4::ZERO; 3]; 3],
+            || [[E256x4KAcc::zero(); 3]; 3],
             |mut acc, task| {
                 let g = task / chunks_per_grp;
                 let cid = task % chunks_per_grp;
@@ -1226,6 +1489,8 @@ fn stream_linear_r01_from_k(
                 let mut r10 = [E256::ZERO; SLOTS_PER_PERM];
                 let mut r01 = [E256::ZERO; SLOTS_PER_PERM];
                 let mut r11 = [E256::ZERO; SLOTS_PER_PERM];
+                let (mut a00, mut a01, mut a0x, mut a10) = (acc[0][0], acc[0][1], acc[0][2], acc[1][0]);
+                let (mut a1x, mut ax0, mut ax1, mut axx) = (acc[1][2], acc[2][0], acc[2][1], acc[2][2]);
                 for r in 0..chunk_rows {
                     let tl = t_base + r;
                     eval.build_dense_row((4 * g) * perms_per_lane + tl, &mut r00);
@@ -1233,39 +1498,21 @@ fn stream_linear_r01_from_k(
                     eval.build_dense_row((4 * g + 2) * perms_per_lane + tl, &mut r01);
                     eval.build_dense_row((4 * g + 3) * perms_per_lane + tl, &mut r11);
                     let j_off = tl * SLOTS_PER_PERM;
-                    for c in 0..16 {
-                        let off = c * 4;
-                        let w00 = E256x4::from_slice(&r00[off..]);
-                        let w10 = E256x4::from_slice(&r10[off..]);
-                        let w01 = E256x4::from_slice(&r01[off..]);
-                        let w11 = E256x4::from_slice(&r11[off..]);
-                        let w0x = w00.add(w00.add(w01).times_x());
-                        let w1x = w10.add(w10.add(w11).times_x());
-                        let wx0 = w00.add(w00.add(w10).times_x());
-                        let wx1 = w01.add(w01.add(w11).times_x());
-                        let wxx = w0x.add(w0x.add(w1x).times_x());
-
-                        let j = j_off + off;
-                        let f00: [K; 4] = [p00[j], p00[j + 1], p00[j + 2], p00[j + 3]];
-                        let f10: [K; 4] = [p10[j], p10[j + 1], p10[j + 2], p10[j + 3]];
-                        let f01: [K; 4] = [p01[j], p01[j + 1], p01[j + 2], p01[j + 3]];
-                        let f11: [K; 4] = [p11[j], p11[j + 1], p11[j + 2], p11[j + 3]];
-                        let f0x: [K; 4] = core::array::from_fn(|u| f00[u] + (f00[u] + f01[u]) * K::X);
-                        let f1x: [K; 4] = core::array::from_fn(|u| f10[u] + (f10[u] + f11[u]) * K::X);
-                        let fx0: [K; 4] = core::array::from_fn(|u| f00[u] + (f00[u] + f10[u]) * K::X);
-                        let fx1: [K; 4] = core::array::from_fn(|u| f01[u] + (f01[u] + f11[u]) * K::X);
-                        let fxx: [K; 4] = core::array::from_fn(|u| f0x[u] + (f0x[u] + f1x[u]) * K::X);
-
-                        acc[0][0] = acc[0][0].add(w00.mul_k4(f00));
-                        acc[0][1] = acc[0][1].add(w01.mul_k4(f01));
-                        acc[0][2] = acc[0][2].add(w0x.mul_k4(f0x));
-                        acc[1][0] = acc[1][0].add(w10.mul_k4(f10));
-                        acc[1][2] = acc[1][2].add(w1x.mul_k4(f1x));
-                        acc[2][0] = acc[2][0].add(wx0.mul_k4(fx0));
-                        acc[2][1] = acc[2][1].add(wx1.mul_k4(fx1));
-                        acc[2][2] = acc[2][2].add(wxx.mul_k4(fxx));
-                    }
+                    let k00 = &p00[j_off..j_off + SLOTS_PER_PERM];
+                    let k10 = &p10[j_off..j_off + SLOTS_PER_PERM];
+                    let k01 = &p01[j_off..j_off + SLOTS_PER_PERM];
+                    let k11 = &p11[j_off..j_off + SLOTS_PER_PERM];
+                    accum_pquad_k_16_lo4(&r00, &r10, &r01, &r11, k00, k10, k01, k11, &mut a00, &mut a01, &mut a0x, &mut a10);
+                    accum_pquad_k_16_hi4(&r00, &r10, &r01, &r11, k00, k10, k01, k11, &mut a1x, &mut ax0, &mut ax1, &mut axx);
                 }
+                acc[0][0] = a00;
+                acc[0][1] = a01;
+                acc[0][2] = a0x;
+                acc[1][0] = a10;
+                acc[1][2] = a1x;
+                acc[2][0] = ax0;
+                acc[2][1] = ax1;
+                acc[2][2] = axx;
                 acc
             },
         )
@@ -1357,7 +1604,7 @@ fn stream_linear_r23_from_k(
     let mut p_quad = (0..total_tasks)
         .into_par_iter()
         .fold(
-            || [[E256x4::ZERO; 3]; 3],
+            || [[E256x4Acc::zero(); 3]; 3],
             |mut acc, task| {
                 let sg = task / chunks_per_sg;
                 let cid = task % chunks_per_sg;
@@ -1370,6 +1617,7 @@ fn stream_linear_r23_from_k(
                     let base_lane = 16 * sg;
                     for q in 0..4 {
                         let l0 = base_lane + 4 * q;
+                        let mut wf_acc = [E256x4Acc::zero(); 16];
                         eval.build_dense_row(l0 * perms_per_lane + tl, &mut tmp);
                         if use_unit0 {
                             for c in 0..16 {
@@ -1378,68 +1626,58 @@ fn stream_linear_r23_from_k(
                         } else {
                             let c0 = wc4[0];
                             for c in 0..16 {
-                                wf[q][c] = c0.mul(E256x4::from_slice(&tmp[c * 4..]));
+                                wf_acc[c].mul_acc(c0, E256x4::from_slice(&tmp[c * 4..]));
                             }
                         }
                         for u in 1..4 {
                             eval.build_dense_row((l0 + u) * perms_per_lane + tl, &mut tmp);
                             let cu = wc4[u];
                             for c in 0..16 {
-                                wf[q][c] = wf[q][c].mul_acc(cu, E256x4::from_slice(&tmp[c * 4..]));
+                                wf_acc[c].mul_acc(cu, E256x4::from_slice(&tmp[c * 4..]));
+                            }
+                        }
+                        if use_unit0 {
+                            for c in 0..16 {
+                                wf[q][c] = wf[q][c].add(wf_acc[c].finish());
+                            }
+                        } else {
+                            for c in 0..16 {
+                                wf[q][c] = wf_acc[c].finish();
                             }
                         }
                     }
-                    for c in 0..16 {
-                        let j = j_off + c * 4;
-                        let mut pf = [E256x4::ZERO; 4];
-                        for q in 0..4 {
-                            let l0 = base_lane + 4 * q;
+                    let mut pf = [[E256x4::ZERO; 16]; 4];
+                    for q in 0..4 {
+                        let l0 = base_lane + 4 * q;
+                        for c in 0..16 {
+                            let j = j_off + c * 4;
                             let o0 = l0 * msg_len + j;
-                            let mut pv = if use_unit0 {
+                            let mut pk = E256x4KAcc::zero();
+                            if !use_unit0 {
+                                pk.mul_k4_acc(wc4[0], [wk[o0], wk[o0 + 1], wk[o0 + 2], wk[o0 + 3]]);
+                            }
+                            for u in 1..4 {
+                                let off = (l0 + u) * msg_len + j;
+                                pk.mul_k4_acc(
+                                    wc4[u],
+                                    [wk[off], wk[off + 1], wk[off + 2], wk[off + 3]],
+                                );
+                            }
+                            let sum_k = pk.finish();
+                            pf[q][c] = if use_unit0 {
                                 E256x4::from_array([
                                     E256::from(wk[o0]),
                                     E256::from(wk[o0 + 1]),
                                     E256::from(wk[o0 + 2]),
                                     E256::from(wk[o0 + 3]),
                                 ])
+                                .add(sum_k)
                             } else {
-                                wc4[0].mul_k4([wk[o0], wk[o0 + 1], wk[o0 + 2], wk[o0 + 3]])
+                                sum_k
                             };
-                            for u in 1..4 {
-                                let off = (l0 + u) * msg_len + j;
-                                pv = pv.add(wc4[u].mul_k4([
-                                    wk[off],
-                                    wk[off + 1],
-                                    wk[off + 2],
-                                    wk[off + 3],
-                                ]));
-                            }
-                            pf[q] = pv;
                         }
-                        // Bit order: `q=0 -> (0,0), q=1 -> (1,0), q=2 -> (0,1), q=3 -> (1,1)`!
-                        let (w00, w10, w01, w11) = (wf[0][c], wf[1][c], wf[2][c], wf[3][c]);
-                        let w0x = w00.add(w00.add(w01).times_x());
-                        let w1x = w10.add(w10.add(w11).times_x());
-                        let wx0 = w00.add(w00.add(w10).times_x());
-                        let wx1 = w01.add(w01.add(w11).times_x());
-                        let wxx = w0x.add(w0x.add(w1x).times_x());
-
-                        let (f00, f10, f01, f11) = (pf[0], pf[1], pf[2], pf[3]);
-                        let f0x = f00.add(f00.add(f01).times_x());
-                        let f1x = f10.add(f10.add(f11).times_x());
-                        let fx0 = f00.add(f00.add(f10).times_x());
-                        let fx1 = f01.add(f01.add(f11).times_x());
-                        let fxx = f0x.add(f0x.add(f1x).times_x());
-
-                        acc[0][0] = acc[0][0].mul_acc(w00, f00);
-                        acc[0][1] = acc[0][1].mul_acc(w01, f01);
-                        acc[0][2] = acc[0][2].mul_acc(w0x, f0x);
-                        acc[1][0] = acc[1][0].mul_acc(w10, f10);
-                        acc[1][2] = acc[1][2].mul_acc(w1x, f1x);
-                        acc[2][0] = acc[2][0].mul_acc(wx0, fx0);
-                        acc[2][1] = acc[2][1].mul_acc(wx1, fx1);
-                        acc[2][2] = acc[2][2].mul_acc(wxx, fxx);
                     }
+                    accum_pquad_ee_16(&wf, &pf, &mut acc);
                 }
                 acc
             },
@@ -1536,7 +1774,7 @@ fn stream_linear_r0_only_from_k(
     let (mut g0, mut gx) = (0..n_chunks)
         .into_par_iter()
         .fold(
-            || (E256x4::ZERO, E256x4::ZERO),
+            || (E256x4KAcc::zero(), E256x4KAcc::zero()),
             |(mut ag0, mut agx), cid| {
                 let t_base = cid * chunk_rows;
                 let mut r0 = [E256::ZERO; SLOTS_PER_PERM];
@@ -1554,10 +1792,10 @@ fn stream_linear_r0_only_from_k(
                         let j = j_off + off;
                         let f0 = [p0[j], p0[j + 1], p0[j + 2], p0[j + 3]];
                         let fx: [K; 4] = core::array::from_fn(|u| {
-                            f0[u] + (f0[u] + p1[j + u]) * K::X
+                            f0[u] + (f0[u] + p1[j + u]).times_x()
                         });
-                        ag0 = ag0.add(w0.mul_k4(f0));
-                        agx = agx.add(wx.mul_k4(fx));
+                        ag0.mul_k4_acc(w0, f0);
+                        agx.mul_k4_acc(wx, fx);
                     }
                 }
                 (ag0, agx)
@@ -1628,8 +1866,8 @@ fn materialize_linear_after_stream(
                     let j_off = tl * SLOTS_PER_PERM;
                     let dst_w = &mut dw[r * SLOTS_PER_PERM..(r + 1) * SLOTS_PER_PERM];
                     let dst_p = &mut dp[r * SLOTS_PER_PERM..(r + 1) * SLOTS_PER_PERM];
-                    let mut acc_w = [E256x4::ZERO; 16];
-                    let mut acc_p = [E256x4::ZERO; 16];
+                    let mut acc_w = [E256x4Acc::zero(); 16];
+                    let mut acc_p = [E256x4KAcc::zero(); 16];
                     for u in 0..group_sz {
                         let lane = q * group_sz + u;
                         eval.build_dense_row(lane * perms_per_lane + tl, &mut tmp);
@@ -1637,19 +1875,17 @@ fn materialize_linear_after_stream(
                         let lane_off = lane * msg_len + j_off;
                         for c in 0..16 {
                             let off = c * 4;
-                            acc_w[c] = acc_w[c].mul_acc(cu, E256x4::from_slice(&tmp[off..]));
+                            acc_w[c].mul_acc(cu, E256x4::from_slice(&tmp[off..]));
                             let k_off = lane_off + off;
-                            acc_p[c] = acc_p[c].add(cu.mul_k4([
-                                wk[k_off],
-                                wk[k_off + 1],
-                                wk[k_off + 2],
-                                wk[k_off + 3],
-                            ]));
+                            acc_p[c].mul_k4_acc(
+                                cu,
+                                [wk[k_off], wk[k_off + 1], wk[k_off + 2], wk[k_off + 3]],
+                            );
                         }
                     }
                     for c in 0..16 {
-                        acc_w[c].write_slice(&mut dst_w[c * 4..]);
-                        acc_p[c].write_slice(&mut dst_p[c * 4..]);
+                        acc_w[c].finish().write_slice(&mut dst_w[c * 4..]);
+                        acc_p[c].finish().write_slice(&mut dst_p[c * 4..]);
                     }
                 }
             });
@@ -1707,7 +1943,7 @@ fn materialize_and_pquad_linear_r23_from_k(
         let sg_quad = (0..n_chunks)
             .into_par_iter()
             .fold(
-                || [[E256x4::ZERO; 3]; 3],
+                || [[E256x4Acc::zero(); 3]; 3],
                 |mut acc, cid| {
                     let t_base = cid * chunk_rows;
                     let mut tmp = [E256::ZERO; SLOTS_PER_PERM];
@@ -1717,10 +1953,8 @@ fn materialize_and_pquad_linear_r23_from_k(
                         let tl = t_base + r;
                         let j_off = tl * SLOTS_PER_PERM;
                         for q in 0..4 {
-                            for c in 0..16 {
-                                wf[q][c] = E256x4::ZERO;
-                                pf[q][c] = E256x4::ZERO;
-                            }
+                            let mut w_acc = [E256x4Acc::zero(); 16];
+                            let mut p_acc = [E256x4KAcc::zero(); 16];
                             for u in 0..4 {
                                 let lane = base_lane + 4 * q + u;
                                 eval.build_dense_row(lane * perms_per_lane + tl, &mut tmp);
@@ -1728,14 +1962,12 @@ fn materialize_and_pquad_linear_r23_from_k(
                                 let lane_off = lane * msg_len + j_off;
                                 for c in 0..16 {
                                     let off = c * 4;
-                                    wf[q][c] = wf[q][c].mul_acc(cu, E256x4::from_slice(&tmp[off..]));
+                                    w_acc[c].mul_acc(cu, E256x4::from_slice(&tmp[off..]));
                                     let k_off = lane_off + off;
-                                    pf[q][c] = pf[q][c].add(cu.mul_k4([
-                                        wk[k_off],
-                                        wk[k_off + 1],
-                                        wk[k_off + 2],
-                                        wk[k_off + 3],
-                                    ]));
+                                    p_acc[c].mul_k4_acc(
+                                        cu,
+                                        [wk[k_off], wk[k_off + 1], wk[k_off + 2], wk[k_off + 3]],
+                                    );
                                 }
                             }
                             let dst_w = unsafe {
@@ -1751,34 +1983,15 @@ fn materialize_and_pquad_linear_r23_from_k(
                                 )
                             };
                             for c in 0..16 {
-                                wf[q][c].write_slice(&mut dst_w[c * 4..]);
-                                pf[q][c].write_slice(&mut dst_p[c * 4..]);
+                                let wv = w_acc[c].finish();
+                                let pv = p_acc[c].finish();
+                                wf[q][c] = wv;
+                                pf[q][c] = pv;
+                                wv.write_slice(&mut dst_w[c * 4..]);
+                                pv.write_slice(&mut dst_p[c * 4..]);
                             }
                         }
-                        for c in 0..16 {
-                            let (w00, w10, w01, w11) = (wf[0][c], wf[1][c], wf[2][c], wf[3][c]);
-                            let w0x = w00.add(w00.add(w01).times_x());
-                            let w1x = w10.add(w10.add(w11).times_x());
-                            let wx0 = w00.add(w00.add(w10).times_x());
-                            let wx1 = w01.add(w01.add(w11).times_x());
-                            let wxx = w0x.add(w0x.add(w1x).times_x());
-
-                            let (f00, f10, f01, f11) = (pf[0][c], pf[1][c], pf[2][c], pf[3][c]);
-                            let f0x = f00.add(f00.add(f01).times_x());
-                            let f1x = f10.add(f10.add(f11).times_x());
-                            let fx0 = f00.add(f00.add(f10).times_x());
-                            let fx1 = f01.add(f01.add(f11).times_x());
-                            let fxx = f0x.add(f0x.add(f1x).times_x());
-
-                            acc[0][0] = acc[0][0].mul_acc(w00, f00);
-                            acc[0][1] = acc[0][1].mul_acc(w01, f01);
-                            acc[0][2] = acc[0][2].mul_acc(w0x, f0x);
-                            acc[1][0] = acc[1][0].mul_acc(w10, f10);
-                            acc[1][2] = acc[1][2].mul_acc(w1x, f1x);
-                            acc[2][0] = acc[2][0].mul_acc(wx0, fx0);
-                            acc[2][1] = acc[2][1].mul_acc(wx1, fx1);
-                            acc[2][2] = acc[2][2].mul_acc(wxx, fxx);
-                        }
+                        accum_pquad_ee_16(&wf, &pf, &mut acc);
                     }
                     acc
                 },
@@ -1873,15 +2086,12 @@ fn fold_4to1_inplace_e256(vecs: &mut Vec<Vec<E256>>, alphas2: &[E256], msg_len: 
                 .for_each(|((c0, c1), (c2, c3))| {
                     let mut i = 0;
                     while i + 4 <= c0.len() {
-                        let u0 = E256x4::from_slice(&c0[i..]);
-                        let u1 = E256x4::from_slice(&c1[i..]);
-                        let u2 = E256x4::from_slice(&c2[i..]);
-                        let u3 = E256x4::from_slice(&c3[i..]);
-                        e0.mul(u0)
-                            .mul_acc(e1, u1)
-                            .mul_acc(e2, u2)
-                            .mul_acc(e3, u3)
-                            .write_slice(&mut c0[i..]);
+                        let mut a = E256x4Acc::zero();
+                        a.mul_acc(e0, E256x4::from_slice(&c0[i..]));
+                        a.mul_acc(e1, E256x4::from_slice(&c1[i..]));
+                        a.mul_acc(e2, E256x4::from_slice(&c2[i..]));
+                        a.mul_acc(e3, E256x4::from_slice(&c3[i..]));
+                        a.finish().write_slice(&mut c0[i..]);
                         i += 4;
                     }
                     while i < c0.len() {
@@ -1896,15 +2106,12 @@ fn fold_4to1_inplace_e256(vecs: &mut Vec<Vec<E256>>, alphas2: &[E256], msg_len: 
             let (v0, v1, v2, v3) = (&mut head[0], &rest[0], &rest[1], &rest[2]);
             let mut j = 0;
             while j + 4 <= msg_len {
-                let u0 = E256x4::from_slice(&v0[j..]);
-                let u1 = E256x4::from_slice(&v1[j..]);
-                let u2 = E256x4::from_slice(&v2[j..]);
-                let u3 = E256x4::from_slice(&v3[j..]);
-                e0.mul(u0)
-                    .mul_acc(e1, u1)
-                    .mul_acc(e2, u2)
-                    .mul_acc(e3, u3)
-                    .write_slice(&mut v0[j..]);
+                let mut a = E256x4Acc::zero();
+                a.mul_acc(e0, E256x4::from_slice(&v0[j..]));
+                a.mul_acc(e1, E256x4::from_slice(&v1[j..]));
+                a.mul_acc(e2, E256x4::from_slice(&v2[j..]));
+                a.mul_acc(e3, E256x4::from_slice(&v3[j..]));
+                a.finish().write_slice(&mut v0[j..]);
                 j += 4;
             }
             while j < msg_len {
@@ -1955,7 +2162,7 @@ fn fold_4to1_and_pquad_linear_e256(
         let sg_quad = (0..n_chunks)
             .into_par_iter()
             .fold(
-                || [[E256x4::ZERO; 3]; 3],
+                || [[E256x4Acc::zero(); 3]; 3],
                 |mut acc, cid| {
                     let start = cid * chunk;
                     let end = (start + chunk).min(msg_len);
@@ -1965,19 +2172,21 @@ fn fold_4to1_and_pquad_linear_e256(
                         let mut pf = [E256x4::ZERO; 4];
                         for q in 0..4 {
                             unsafe {
-                                let w0 = E256x4::from_slice(core::slice::from_raw_parts((w_ptrs[4 * q] as *const E256).add(i), 4));
-                                let w1 = E256x4::from_slice(core::slice::from_raw_parts((w_ptrs[4 * q + 1] as *const E256).add(i), 4));
-                                let w2 = E256x4::from_slice(core::slice::from_raw_parts((w_ptrs[4 * q + 2] as *const E256).add(i), 4));
-                                let w3 = E256x4::from_slice(core::slice::from_raw_parts((w_ptrs[4 * q + 3] as *const E256).add(i), 4));
-                                let fw = e0.mul(w0).mul_acc(e1, w1).mul_acc(e2, w2).mul_acc(e3, w3);
+                                let mut aw = E256x4Acc::zero();
+                                aw.mul_acc(e0, E256x4::from_slice(core::slice::from_raw_parts((w_ptrs[4 * q] as *const E256).add(i), 4)));
+                                aw.mul_acc(e1, E256x4::from_slice(core::slice::from_raw_parts((w_ptrs[4 * q + 1] as *const E256).add(i), 4)));
+                                aw.mul_acc(e2, E256x4::from_slice(core::slice::from_raw_parts((w_ptrs[4 * q + 2] as *const E256).add(i), 4)));
+                                aw.mul_acc(e3, E256x4::from_slice(core::slice::from_raw_parts((w_ptrs[4 * q + 3] as *const E256).add(i), 4)));
+                                let fw = aw.finish();
                                 fw.write_slice(core::slice::from_raw_parts_mut((w_ptrs[4 * q] as *mut E256).add(i), 4));
                                 wf[q] = fw;
 
-                                let f0 = E256x4::from_slice(core::slice::from_raw_parts((p_ptrs[4 * q] as *const E256).add(i), 4));
-                                let f1 = E256x4::from_slice(core::slice::from_raw_parts((p_ptrs[4 * q + 1] as *const E256).add(i), 4));
-                                let f2 = E256x4::from_slice(core::slice::from_raw_parts((p_ptrs[4 * q + 2] as *const E256).add(i), 4));
-                                let f3 = E256x4::from_slice(core::slice::from_raw_parts((p_ptrs[4 * q + 3] as *const E256).add(i), 4));
-                                let fp = e0.mul(f0).mul_acc(e1, f1).mul_acc(e2, f2).mul_acc(e3, f3);
+                                let mut ap = E256x4Acc::zero();
+                                ap.mul_acc(e0, E256x4::from_slice(core::slice::from_raw_parts((p_ptrs[4 * q] as *const E256).add(i), 4)));
+                                ap.mul_acc(e1, E256x4::from_slice(core::slice::from_raw_parts((p_ptrs[4 * q + 1] as *const E256).add(i), 4)));
+                                ap.mul_acc(e2, E256x4::from_slice(core::slice::from_raw_parts((p_ptrs[4 * q + 2] as *const E256).add(i), 4)));
+                                ap.mul_acc(e3, E256x4::from_slice(core::slice::from_raw_parts((p_ptrs[4 * q + 3] as *const E256).add(i), 4)));
+                                let fp = ap.finish();
                                 fp.write_slice(core::slice::from_raw_parts_mut((p_ptrs[4 * q] as *mut E256).add(i), 4));
                                 pf[q] = fp;
                             }
@@ -1996,14 +2205,14 @@ fn fold_4to1_and_pquad_linear_e256(
                         let fx1 = f01.add(f01.add(f11).times_x());
                         let fxx = f0x.add(f0x.add(f1x).times_x());
 
-                        acc[0][0] = acc[0][0].mul_acc(w00, f00);
-                        acc[0][1] = acc[0][1].mul_acc(w01, f01);
-                        acc[0][2] = acc[0][2].mul_acc(w0x, f0x);
-                        acc[1][0] = acc[1][0].mul_acc(w10, f10);
-                        acc[1][2] = acc[1][2].mul_acc(w1x, f1x);
-                        acc[2][0] = acc[2][0].mul_acc(wx0, fx0);
-                        acc[2][1] = acc[2][1].mul_acc(wx1, fx1);
-                        acc[2][2] = acc[2][2].mul_acc(wxx, fxx);
+                        acc[0][0].mul_acc(w00, f00);
+                        acc[0][1].mul_acc(w01, f01);
+                        acc[0][2].mul_acc(w0x, f0x);
+                        acc[1][0].mul_acc(w10, f10);
+                        acc[1][2].mul_acc(w1x, f1x);
+                        acc[2][0].mul_acc(wx0, fx0);
+                        acc[2][1].mul_acc(wx1, fx1);
+                        acc[2][2].mul_acc(wxx, fxx);
                         i += 4;
                     }
                     acc
@@ -2137,8 +2346,25 @@ fn run_linear_fold_rounds_e256(
                     .map(|(cid, _)| {
                         let base = cid * 4096;
                         let end = (base + 4096).min(msg_len);
-                        let mut acc = [[E256x4::ZERO; 3]; 3];
+                        let mut acc = [[E256x4Acc::zero(); 3]; 3];
+                        let mut wf = [[E256x4::ZERO; 16]; 4];
+                        let mut pf = [[E256x4::ZERO; 16]; 4];
                         let mut i = base;
+                        while i + 64 <= end {
+                            for c in 0..16 {
+                                let off = i + c * 4;
+                                wf[0][c] = E256x4::from_slice(&w00s[off..]);
+                                wf[1][c] = E256x4::from_slice(&w10s[off..]);
+                                wf[2][c] = E256x4::from_slice(&w01s[off..]);
+                                wf[3][c] = E256x4::from_slice(&w11s[off..]);
+                                pf[0][c] = E256x4::from_slice(&f00s[off..]);
+                                pf[1][c] = E256x4::from_slice(&f10s[off..]);
+                                pf[2][c] = E256x4::from_slice(&f01s[off..]);
+                                pf[3][c] = E256x4::from_slice(&f11s[off..]);
+                            }
+                            accum_pquad_ee_16(&wf, &pf, &mut acc);
+                            i += 64;
+                        }
                         while i + 4 <= end {
                             let w00 = E256x4::from_slice(&w00s[i..]);
                             let w10 = E256x4::from_slice(&w10s[i..]);
@@ -2160,14 +2386,14 @@ fn run_linear_fold_rounds_e256(
                             let fx1 = f01.add(f01.add(f11).times_x());
                             let fxx = f0x.add(f0x.add(f1x).times_x());
 
-                            acc[0][0] = acc[0][0].mul_acc(w00, f00);
-                            acc[0][1] = acc[0][1].mul_acc(w01, f01);
-                            acc[0][2] = acc[0][2].mul_acc(w0x, f0x);
-                            acc[1][0] = acc[1][0].mul_acc(w10, f10);
-                            acc[1][2] = acc[1][2].mul_acc(w1x, f1x);
-                            acc[2][0] = acc[2][0].mul_acc(wx0, fx0);
-                            acc[2][1] = acc[2][1].mul_acc(wx1, fx1);
-                            acc[2][2] = acc[2][2].mul_acc(wxx, fxx);
+                            acc[0][0].mul_acc(w00, f00);
+                            acc[0][1].mul_acc(w01, f01);
+                            acc[0][2].mul_acc(w0x, f0x);
+                            acc[1][0].mul_acc(w10, f10);
+                            acc[1][2].mul_acc(w1x, f1x);
+                            acc[2][0].mul_acc(wx0, fx0);
+                            acc[2][1].mul_acc(wx1, fx1);
+                            acc[2][2].mul_acc(wxx, fxx);
                             i += 4;
                         }
                         let mut out = [[E256::ZERO; 3]; 3];
@@ -2212,7 +2438,7 @@ fn run_linear_fold_rounds_e256(
                         &cur_lanes[4 * g + 2],
                         &cur_lanes[4 * g + 3],
                     );
-                    let mut acc = [[E256x4::ZERO; 3]; 3];
+                    let mut acc = [[E256x4Acc::zero(); 3]; 3];
                     let mut j = 0;
                     while j + 4 <= msg_len {
                         let w00 = E256x4::from_slice(&w00s[j..]);
@@ -2235,14 +2461,14 @@ fn run_linear_fold_rounds_e256(
                         let fx1 = f01.add(f01.add(f11).times_x());
                         let fxx = f0x.add(f0x.add(f1x).times_x());
 
-                        acc[0][0] = acc[0][0].mul_acc(w00, f00);
-                        acc[0][1] = acc[0][1].mul_acc(w01, f01);
-                        acc[0][2] = acc[0][2].mul_acc(w0x, f0x);
-                        acc[1][0] = acc[1][0].mul_acc(w10, f10);
-                        acc[1][2] = acc[1][2].mul_acc(w1x, f1x);
-                        acc[2][0] = acc[2][0].mul_acc(wx0, fx0);
-                        acc[2][1] = acc[2][1].mul_acc(wx1, fx1);
-                        acc[2][2] = acc[2][2].mul_acc(wxx, fxx);
+                        acc[0][0].mul_acc(w00, f00);
+                        acc[0][1].mul_acc(w01, f01);
+                        acc[0][2].mul_acc(w0x, f0x);
+                        acc[1][0].mul_acc(w10, f10);
+                        acc[1][2].mul_acc(w1x, f1x);
+                        acc[2][0].mul_acc(wx0, fx0);
+                        acc[2][1].mul_acc(wx1, fx1);
+                        acc[2][2].mul_acc(wxx, fxx);
                         j += 4;
                     }
                     let mut out = [[E256::ZERO; 3]; 3];
@@ -2330,8 +2556,8 @@ fn run_linear_fold_rounds_e256(
                     .zip(w1.par_chunks(4096))
                     .zip(p0.par_chunks(4096).zip(p1.par_chunks(4096)))
                     .map(|((w0c, w1c), (p0c, p1c))| {
-                        let mut a0 = E256x4::ZERO;
-                        let mut ax = E256x4::ZERO;
+                        let mut a0 = E256x4Acc::zero();
+                        let mut ax = E256x4Acc::zero();
                         let mut i = 0;
                         while i + 4 <= w0c.len() {
                             let vw0 = E256x4::from_slice(&w0c[i..]);
@@ -2340,8 +2566,8 @@ fn run_linear_fold_rounds_e256(
                             let vp1 = E256x4::from_slice(&p1c[i..]);
                             let vwx = vw0.add(vw0.add(vw1).times_x());
                             let vpx = vp0.add(vp0.add(vp1).times_x());
-                            a0 = a0.mul_acc(vw0, vp0);
-                            ax = ax.mul_acc(vwx, vpx);
+                            a0.mul_acc(vw0, vp0);
+                            ax.mul_acc(vwx, vpx);
                             i += 4;
                         }
                         (a0.hsum(), ax.hsum())
@@ -2357,8 +2583,8 @@ fn run_linear_fold_rounds_e256(
                 .map(|m| {
                     let (p0, p1) = (&cur_lanes[2 * m], &cur_lanes[2 * m + 1]);
                     let (w0, w1) = (&cur_weights[2 * m], &cur_weights[2 * m + 1]);
-                    let mut a0 = E256x4::ZERO;
-                    let mut ax = E256x4::ZERO;
+                    let mut a0 = E256x4Acc::zero();
+                    let mut ax = E256x4Acc::zero();
                     let mut j = 0;
                     while j + 4 <= msg_len {
                         let vw0 = E256x4::from_slice(&w0[j..]);
@@ -2367,8 +2593,8 @@ fn run_linear_fold_rounds_e256(
                         let vp1 = E256x4::from_slice(&p1[j..]);
                         let vwx = vw0.add(vw0.add(vw1).times_x());
                         let vpx = vp0.add(vp0.add(vp1).times_x());
-                        a0 = a0.mul_acc(vw0, vp0);
-                        ax = ax.mul_acc(vwx, vpx);
+                        a0.mul_acc(vw0, vp0);
+                        ax.mul_acc(vwx, vpx);
                         j += 4;
                     }
                     let (mut lg0, mut lgx) = (a0.hsum(), ax.hsum());
@@ -3563,10 +3789,7 @@ fn prove_whir_decider_core(
         let next_stride = lanes_next_cnt * 32;
 
         // Reshape `low` so `m` is the LSB `k_next` bits of index `c`: `next_lanes[m][j] = low[(j << k_next) | m]`!
-        let next_lanes: Vec<Vec<E256>> = (0..lanes_next_cnt)
-            .into_par_iter()
-            .map(|m| (0..next_msg_len).map(|j| low[(j << k_next) | m]).collect())
-            .collect();
+        let next_lanes = reshape_lsb_lanes(low, k_next);
         let mut next_leaf_bytes: Vec<u8> =
             unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(next_block_len * next_stride) };
         let mut next_leaf_digests: Vec<Digest384> =
@@ -3840,15 +4063,13 @@ fn prove_whir_decider_core(
                         .collect();
 
                     for dst in chunk.iter_mut() {
-                        let mut f4 = E256x4::ZERO;
+                        let mut f4 = E256x4KAcc::zero();
                         for q in 0..nr4 {
                             let cg = cur_g4[q];
-                            f4 = f4.add(lam_r4[q].mul_k4([
-                                K(cg.0[0]),
-                                K(cg.0[1]),
-                                K(cg.0[2]),
-                                K(cg.0[3]),
-                            ]));
+                            f4.mul_k4_acc(
+                                lam_r4[q],
+                                [K(cg.0[0]), K(cg.0[1]), K(cg.0[2]), K(cg.0[3])],
+                            );
                             cur_g4[q] = cg.mul_k4(gamma_pows4[q]);
                         }
                         let mut f_val = f4.hsum();
@@ -3857,15 +4078,13 @@ fn prove_whir_decider_core(
                             cur_g_rem[idx] *= gamma_pows[r];
                         }
 
-                        let mut g4 = E256x4::ZERO;
+                        let mut g4 = E256x4KAcc::zero();
                         for q in 0..nb4 {
                             let cx = cur_x4[q];
-                            g4 = g4.add(scaled_b4[q].mul_k4([
-                                K(cx.0[0]),
-                                K(cx.0[1]),
-                                K(cx.0[2]),
-                                K(cx.0[3]),
-                            ]));
+                            g4.mul_k4_acc(
+                                scaled_b4[q],
+                                [K(cx.0[0]), K(cx.0[1]), K(cx.0[2]), K(cx.0[3])],
+                            );
                             cur_x4[q] = cx.mul_k4(x_bases4[q]);
                         }
                         let mut g_val = g4.hsum();
@@ -3939,17 +4158,17 @@ fn prove_whir_decider_core(
                         .collect();
                     let mut i = 0;
                     while i + 4 <= chunk.len() {
-                        let mut acc = E256x4::from_slice(&chunk[i..]);
+                        let mut acc = E256x4KAcc::zero();
                         for qi in 0..nq {
                             let bl = &bases_lo[qi];
-                            acc = acc.add(scales[qi].mul_k4([
-                                bl[i],
-                                bl[i + 1],
-                                bl[i + 2],
-                                bl[i + 3],
-                            ]));
+                            acc.mul_k4_acc(
+                                scales[qi],
+                                [bl[i], bl[i + 1], bl[i + 2], bl[i + 3]],
+                            );
                         }
-                        acc.write_slice(&mut chunk[i..]);
+                        E256x4::from_slice(&chunk[i..])
+                            .add(acc.finish())
+                            .write_slice(&mut chunk[i..]);
                         i += 4;
                     }
                     while i < chunk.len() {
@@ -3975,10 +4194,7 @@ fn prove_whir_decider_core(
         }
 
         // Reshape `w_low` into `next_weights[m][j] = w_low[(j << k_next) | m]`!
-        let next_weights: Vec<Vec<E256>> = (0..lanes_next_cnt)
-            .into_par_iter()
-            .map(|m| (0..next_msg_len).map(|j| w_low[(j << k_next) | m]).collect())
-            .collect();
+        let next_weights = reshape_lsb_lanes(&w_low, k_next);
 
         intermediate.push(WhirIntermediateLevel {
             fold_msgs,

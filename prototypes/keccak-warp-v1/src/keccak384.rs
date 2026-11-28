@@ -389,6 +389,80 @@ pub fn hash_leaf_384_x8_raw(payloads: &[&[u8]; 8]) -> ([Digest384; 8], u64) {
     }
 }
 
+/// Zero-copy, zero-transpose 8-way AVX-512 Keccak-384 Merkle leaf hashing DIRECTLY from
+/// lane-major `enc[lane * lane_stride + col_base .. col_base + 8]` (`K = u64` elements)!
+/// Bit-exact with `hash_leaf_384_x8_raw` on the `8` transposed `lanes * 8`-byte columns,
+/// eliminating ALL `bufs` byte copies and `words` transposes!
+#[inline]
+pub fn hash_leaf_384_x8_from_lanes_k(
+    enc: &[crate::field::K],
+    lanes: usize,
+    lane_stride: usize,
+    col_base: usize,
+) -> ([Digest384; 8], u64) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    unsafe {
+        use core::arch::x86_64::{
+            __m512i, _mm512_loadu_si512, _mm512_set1_epi64, _mm512_setzero_si512,
+            _mm512_storeu_si512, _mm512_xor_si512,
+        };
+        let mut s = [_mm512_setzero_si512(); 25];
+        let base_ptr = enc.as_ptr().add(col_base) as *const u64;
+        let full_blocks = lanes / 13;
+        let rem_words = lanes % 13;
+        let mut perms = 0u64;
+
+        let mut lane_idx = 0usize;
+        for _ in 0..full_blocks {
+            for w in 0..13 {
+                let v = _mm512_loadu_si512(base_ptr.add((lane_idx + w) * lane_stride) as *const __m512i);
+                s[w] = _mm512_xor_si512(s[w], v);
+            }
+            keccak_f1600_x8_transposed(&mut s);
+            lane_idx += 13;
+            perms += 8;
+        }
+
+        // Final padded block: `rem_words <= 12`, so `0x00` domain byte + `0x01` pad + `0x80` pad
+        // ALWAYS fit cleanly in ONE single 13-word rate block!
+        for w in 0..rem_words {
+            let v = _mm512_loadu_si512(base_ptr.add((lane_idx + w) * lane_stride) as *const __m512i);
+            s[w] = _mm512_xor_si512(s[w], v);
+        }
+        s[rem_words] = _mm512_xor_si512(s[rem_words], _mm512_set1_epi64(0x0000_0000_0000_0100u64 as i64));
+        s[12] = _mm512_xor_si512(s[12], _mm512_set1_epi64(0x8000_0000_0000_0000u64 as i64));
+        keccak_f1600_x8_transposed(&mut s);
+        perms += 8;
+
+        let mut out_words = [[0u64; 8]; 6];
+        for w in 0..6 {
+            _mm512_storeu_si512(out_words[w].as_mut_ptr() as *mut __m512i, s[w]);
+        }
+        let mut out = [[0u8; DIGEST_BYTES]; 8];
+        for k in 0..8 {
+            for w in 0..6 {
+                out[k][w * 8..(w + 1) * 8].copy_from_slice(&out_words[w][k].to_le_bytes());
+            }
+        }
+        (out, perms)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx512f")))]
+    {
+        let mut cw = vec![crate::field::K::ZERO; 8 * lanes];
+        for lane in 0..lanes {
+            let off = lane * lane_stride + col_base;
+            for k in 0..8 {
+                cw[k * lanes + lane] = enc[off + k];
+            }
+        }
+        let raw = crate::field::k_slice_as_le_bytes(&cw);
+        let leaf_stride = lanes * 8;
+        let refs: [&[u8]; 8] =
+            core::array::from_fn(|k| &raw[k * leaf_stride..(k + 1) * leaf_stride]);
+        hash_leaf_384_x8_raw(&refs)
+    }
+}
+
 /// Core sponge for Keccak-384 (`domain_byte = 0x01`) or FIPS-202 SHA3-384 (`domain_byte = 0x06`).
 fn sponge_384(data: &[u8], domain_byte: u8) -> Digest384 {
     let mut state = [0u64; 25];
@@ -822,6 +896,27 @@ mod tests {
                 let (exp, _) = hash_leaf_384_raw(refs[i]);
                 assert_eq!(out_x8[i], exp, "leaf x8 mismatch at stride={stride}, i={i}");
             }
+        }
+
+        // Test zero-copy lane-major `hash_leaf_384_x8_from_lanes_k` across all lane counts (including 12, 13, 16, 32, 64)!
+        for &lanes in &[1usize, 4, 12, 13, 16, 32, 64] {
+            let lane_stride = 24usize;
+            let col_base = 8usize;
+            let enc: Vec<crate::field::K> = (0..(lanes * lane_stride))
+                .map(|idx| crate::field::K((idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A))
+                .collect();
+            let (got, perms_got) = hash_leaf_384_x8_from_lanes_k(&enc, lanes, lane_stride, col_base);
+            let mut bufs = vec![vec![0u8; lanes * 8]; 8];
+            for k in 0..8 {
+                for l in 0..lanes {
+                    bufs[k][l * 8..(l + 1) * 8]
+                        .copy_from_slice(&enc[l * lane_stride + col_base + k].0.to_le_bytes());
+                }
+            }
+            let refs: [&[u8]; 8] = core::array::from_fn(|k| bufs[k].as_slice());
+            let (want, perms_want) = hash_leaf_384_x8_raw(&refs);
+            assert_eq!(got, want, "from_lanes_k mismatch at lanes={lanes}");
+            assert_eq!(perms_got, perms_want, "from_lanes_k perms mismatch at lanes={lanes}");
         }
     }
 

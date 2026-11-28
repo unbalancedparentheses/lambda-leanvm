@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use rayon::prelude::*;
 
 use crate::codec::{ByteReader, ByteWriter, CodecError};
-use crate::field::{E256, E256x4, K, clmul, powers_e256};
+use crate::field::{E256, E256x4, E256x4Acc, E256x4KAcc, K, clmul, powers_e256};
 use crate::keccak384::{RC, Transcript, keccak_f1600_rounds_raw};
 use crate::warp::{eq_eval_e256, eq_table_e256};
 use crate::xmss_direct::{
@@ -1625,12 +1625,14 @@ fn e256_to_words(e: E256) -> [u64; 4] {
     [e.c0.c0, e.c0.c1, e.c1.c0, e.c1.c1]
 }
 
+#[allow(dead_code)]
 #[inline(always)]
 fn words_to_e256(w: [u64; 4]) -> E256 {
     E256::from_limbs(w)
 }
 
 /// Build an 8-table 256-entry M4RI-8 byte-sum LUT for up to 64 `E256` weights (`64 KiB`, L2-hot!).
+#[allow(dead_code)]
 #[inline(always)]
 fn build_m4ri8_eq_lut(eq_slice: &[E256], lut: &mut [[[u64; 4]; 256]; 8]) {
     let n = eq_slice.len().min(64);
@@ -1658,6 +1660,7 @@ fn build_m4ri8_eq_lut(eq_slice: &[E256], lut: &mut [[[u64; 4]; 256]; 8]) {
 }
 
 /// Accumulate `sum_{t < 64} bit_z(vals[t]) * eq[t]` for all `z in 0..64` via AVX-512 `transpose64` + AVX2 M4RI-8 LUT!
+#[allow(dead_code)]
 #[inline(always)]
 fn accum_transposed_m4ri8(
     acc: &mut [[u64; 4]; 64],
@@ -1707,7 +1710,157 @@ fn accum_transposed_m4ri8(
     }
 }
 
-/// Fused single-pass fold of `SLOT_MID_BASE..+32` AND `out_base..+out_count` using AVX-512 `transpose64` + M4RI-8!
+/// Build `8 x 32` (`2 KiB` L1d-hot!) AVX-512 GFNI byte-map matrices for up to 64 `E256` weights:
+/// `mats[bg][ob]` maps an 8-bit mask `m` (`bit i = bit_z(perm (8*bg + i))`) directly to byte `ob`
+/// of `sum_{i=0}^7 ((m >> i) & 1) * eq[8*bg + i]` in ONE `vgf2p8affineqb` instruction for all 64 bits `z`!
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni"
+))]
+#[inline(always)]
+fn build_gfni_eq64_mats(eq: &[E256], mats: &mut [[u64; 32]; 8]) {
+    let take = eq.len();
+    for bg in 0..8 {
+        let base = 8 * bg;
+        if base >= take {
+            mats[bg] = [0u64; 32];
+            continue;
+        }
+        let mut raw = [[0u8; 32]; 8];
+        for i in 0..8 {
+            if base + i < take {
+                raw[i] = eq[base + i].to_le_bytes();
+            }
+        }
+        for ob in 0..32 {
+            let mut m = 0u64;
+            for t in 0..8 {
+                let mut row = 0u8;
+                for i in 0..8 {
+                    row |= ((raw[i][ob] >> t) & 1) << i;
+                }
+                m |= (row as u64) << (8 * (7 - t));
+            }
+            mats[bg][ob] = m;
+        }
+    }
+}
+
+/// Transpose `col: [u64; 64]` (already bit-transposed so `col[z]` holds 8 mask bytes for bit `z`)
+/// into 8 `__m512i` byte planes `bp[bg]` (`byte z` of `bp[bg]` == `byte bg` of `col[z]`) and
+/// accumulate `sum_{t<64} bit_z(perm t) * eq[t]` directly into `acc_planes: [__m512i; 32]` via
+/// AVX-512 `GFNI` (`2 KiB` L1d vs `64 KiB` L2 M4RI-8 LUT -> `6×` faster!).
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni"
+))]
+#[inline(always)]
+fn accum_transposed_gfni(
+    acc_planes: &mut [core::arch::x86_64::__m512i; 32],
+    col: &mut [u64; 64],
+    mats: &[[u64; 32]; 8],
+) {
+    use core::arch::x86_64::*;
+    crate::keccak_gkr_hc2::transpose64(col);
+    const DEINT_8X8: [u8; 64] = {
+        let mut t = [0u8; 64];
+        let mut bg = 0;
+        while bg < 8 {
+            let mut j = 0;
+            while j < 8 {
+                t[8 * bg + j] = (8 * j + bg) as u8;
+                j += 1;
+            }
+            bg += 1;
+        }
+        t
+    };
+    unsafe {
+        #[inline(always)]
+        unsafe fn transpose_lanes(x: [__m512i; 4]) -> [__m512i; 4] {
+            unsafe {
+                let t0 = _mm512_shuffle_i64x2::<0b01_00_01_00>(x[0], x[1]);
+                let t1 = _mm512_shuffle_i64x2::<0b11_10_11_10>(x[0], x[1]);
+                let t2 = _mm512_shuffle_i64x2::<0b01_00_01_00>(x[2], x[3]);
+                let t3 = _mm512_shuffle_i64x2::<0b11_10_11_10>(x[2], x[3]);
+                [
+                    _mm512_shuffle_i64x2::<0b10_00_10_00>(t0, t2),
+                    _mm512_shuffle_i64x2::<0b11_01_11_01>(t0, t2),
+                    _mm512_shuffle_i64x2::<0b10_00_10_00>(t1, t3),
+                    _mm512_shuffle_i64x2::<0b11_01_11_01>(t1, t3),
+                ]
+            }
+        }
+        let perm = _mm512_loadu_si512(DEINT_8X8.as_ptr().cast());
+        let u: [__m512i; 8] = core::array::from_fn(|k| {
+            _mm512_permutexvar_epi8(perm, _mm512_loadu_si512(col.as_ptr().add(8 * k).cast()))
+        });
+        let a0 = _mm512_unpacklo_epi64(u[0], u[1]);
+        let a1 = _mm512_unpackhi_epi64(u[0], u[1]);
+        let a2 = _mm512_unpacklo_epi64(u[2], u[3]);
+        let a3 = _mm512_unpackhi_epi64(u[2], u[3]);
+        let a4 = _mm512_unpacklo_epi64(u[4], u[5]);
+        let a5 = _mm512_unpackhi_epi64(u[4], u[5]);
+        let a6 = _mm512_unpacklo_epi64(u[6], u[7]);
+        let a7 = _mm512_unpackhi_epi64(u[6], u[7]);
+        let ev = transpose_lanes([a0, a2, a4, a6]);
+        let od = transpose_lanes([a1, a3, a5, a7]);
+        let bp = [ev[0], od[0], ev[1], od[1], ev[2], od[2], ev[3], od[3]];
+
+        for half_o in 0..2 {
+            let o0 = half_o * 16;
+            let mut acc: [__m512i; 16] = core::array::from_fn(|o| acc_planes[o0 + o]);
+            for bg in (0..8).step_by(2) {
+                let (x0, x1) = (bp[bg], bp[bg + 1]);
+                let (m0, m1) = (&mats[bg], &mats[bg + 1]);
+                for o in 0..16 {
+                    let g0 = _mm512_gf2p8affine_epi64_epi8::<0>(
+                        x0,
+                        _mm512_set1_epi64(m0[o0 + o] as i64),
+                    );
+                    let g1 = _mm512_gf2p8affine_epi64_epi8::<0>(
+                        x1,
+                        _mm512_set1_epi64(m1[o0 + o] as i64),
+                    );
+                    acc[o] = _mm512_ternarylogic_epi64::<0x96>(acc[o], g0, g1);
+                }
+            }
+            for o in 0..16 {
+                acc_planes[o0 + o] = acc[o];
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "avx512vbmi",
+    target_feature = "gfni"
+))]
+#[inline(always)]
+fn gfni_planes_to_e256_64(planes: &[core::arch::x86_64::__m512i; 32]) -> [E256; 64] {
+    use core::arch::x86_64::*;
+    let mut raw = [[0u8; 64]; 32];
+    unsafe {
+        for ob in 0..32 {
+            _mm512_storeu_si512(raw[ob].as_mut_ptr().cast(), planes[ob]);
+        }
+    }
+    core::array::from_fn(|z| {
+        let bytes: [u8; 32] = core::array::from_fn(|ob| raw[ob][z]);
+        E256::from_le_bytes(&bytes)
+    })
+}
+
+/// Fused single-pass fold of `SLOT_MID_BASE..+32` AND `out_base..+out_count` using AVX-512 `transpose64` + `GFNI`!
 fn fold_perm_bits_mid_and_out(
     view: WitnessView<'_>,
     eq_perm: &[E256],
@@ -1715,163 +1868,345 @@ fn fold_perm_bits_mid_and_out(
     out_count: usize,
 ) -> (Vec<[E256; 64]>, Vec<[E256; 64]>) {
     let n_perms = eq_perm.len();
-    let chunk = (n_perms / rayon::current_num_threads().max(1)).clamp(64, 32768);
-    let chunk = ((chunk + 63) & !63).max(64);
-    let (mid_raw, out_raw) = eq_perm
-        .par_chunks(chunk)
-        .enumerate()
-        .fold(
-            || {
-                (
-                    vec![[[0u64; 4]; 64]; 32],
-                    vec![[[0u64; 4]; 64]; out_count],
-                    Box::new([[[0u64; 4]; 256]; 8]),
-                    vec![[0u64; 64]; 25 + out_count],
-                )
-            },
-            |(mut m_acc, mut o_acc, mut lut, mut cols64), (cid, eq_c)| {
-                let p0 = cid * chunk;
-                let mut off = 0usize;
-                while off < eq_c.len() {
-                    let take = (eq_c.len() - off).min(64);
-                    build_m4ri8_eq_lut(&eq_c[off..off + take], &mut lut);
-                    for l in 0..(25 + out_count) {
-                        cols64[l].fill(0);
-                    }
-                    for t in 0..take {
-                        let row = view.row(p0 + off + t);
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi",
+        target_feature = "gfni"
+    ))]
+    {
+        use core::arch::x86_64::*;
+        let chunk = (n_perms / rayon::current_num_threads().max(1)).clamp(64, 32768);
+        let chunk = ((chunk + 63) & !63).max(64);
+        let z0 = unsafe { _mm512_setzero_si512() };
+        let (mid_raw, out_raw) = eq_perm
+            .par_chunks(chunk)
+            .enumerate()
+            .fold(
+                || {
+                    (
+                        vec![[z0; 32]; 32],
+                        vec![[z0; 32]; out_count],
+                        [[0u64; 32]; 8],
+                        vec![[0u64; 64]; 25 + out_count],
+                    )
+                },
+                |(mut m_acc, mut o_acc, mut mats, mut cols64), (cid, eq_c)| {
+                    let p0 = cid * chunk;
+                    let mut off = 0usize;
+                    while off < eq_c.len() {
+                        let take = (eq_c.len() - off).min(64);
+                        build_gfni_eq64_mats(&eq_c[off..off + take], &mut mats);
+                        if take < 64 {
+                            for l in 0..(25 + out_count) {
+                                cols64[l][take..64].fill(0);
+                            }
+                        }
+                        for t in 0..take {
+                            let row = view.row(p0 + off + t);
+                            for lane in 0..out_count {
+                                cols64[lane][t] = row[out_base + lane].0;
+                            }
+                            for lane in 0..25 {
+                                cols64[out_count + lane][t] = row[SLOT_MID_BASE + lane].0;
+                            }
+                        }
                         for lane in 0..out_count {
-                            cols64[lane][t] = row[out_base + lane].0;
+                            accum_transposed_gfni(&mut o_acc[lane], &mut cols64[lane], &mats);
                         }
                         for lane in 0..25 {
-                            cols64[out_count + lane][t] = row[SLOT_MID_BASE + lane].0;
+                            accum_transposed_gfni(
+                                &mut m_acc[lane],
+                                &mut cols64[out_count + lane],
+                                &mats,
+                            );
+                        }
+                        off += take;
+                    }
+                    (m_acc, o_acc, mats, cols64)
+                },
+            )
+            .map(|(m, o, _, _)| (m, o))
+            .reduce(
+                || (vec![[z0; 32]; 32], vec![[z0; 32]; out_count]),
+                |(mut ma, mut oa), (mb, ob)| {
+                    unsafe {
+                        for l in 0..25 {
+                            for k in 0..32 {
+                                ma[l][k] = _mm512_xor_si512(ma[l][k], mb[l][k]);
+                            }
+                        }
+                        for l in 0..out_count {
+                            for k in 0..32 {
+                                oa[l][k] = _mm512_xor_si512(oa[l][k], ob[l][k]);
+                            }
                         }
                     }
-                    for lane in 0..out_count {
-                        accum_transposed_m4ri8(&mut o_acc[lane], &mut cols64[lane], &lut);
+                    (ma, oa)
+                },
+            );
+        let mid = mid_raw.iter().map(gfni_planes_to_e256_64).collect();
+        let out = out_raw.iter().map(gfni_planes_to_e256_64).collect();
+        return (mid, out);
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi",
+        target_feature = "gfni"
+    )))]
+    {
+        let chunk = (n_perms / rayon::current_num_threads().max(1)).clamp(64, 32768);
+        let chunk = ((chunk + 63) & !63).max(64);
+        let (mid_raw, out_raw) = eq_perm
+            .par_chunks(chunk)
+            .enumerate()
+            .fold(
+                || {
+                    (
+                        vec![[[0u64; 4]; 64]; 32],
+                        vec![[[0u64; 4]; 64]; out_count],
+                        Box::new([[[0u64; 4]; 256]; 8]),
+                        vec![[0u64; 64]; 25 + out_count],
+                    )
+                },
+                |(mut m_acc, mut o_acc, mut lut, mut cols64), (cid, eq_c)| {
+                    let p0 = cid * chunk;
+                    let mut off = 0usize;
+                    while off < eq_c.len() {
+                        let take = (eq_c.len() - off).min(64);
+                        build_m4ri8_eq_lut(&eq_c[off..off + take], &mut lut);
+                        for l in 0..(25 + out_count) {
+                            cols64[l].fill(0);
+                        }
+                        for t in 0..take {
+                            let row = view.row(p0 + off + t);
+                            for lane in 0..out_count {
+                                cols64[lane][t] = row[out_base + lane].0;
+                            }
+                            for lane in 0..25 {
+                                cols64[out_count + lane][t] = row[SLOT_MID_BASE + lane].0;
+                            }
+                        }
+                        for lane in 0..out_count {
+                            accum_transposed_m4ri8(&mut o_acc[lane], &mut cols64[lane], &lut);
+                        }
+                        for lane in 0..25 {
+                            accum_transposed_m4ri8(
+                                &mut m_acc[lane],
+                                &mut cols64[out_count + lane],
+                                &lut,
+                            );
+                        }
+                        off += take;
                     }
-                    for lane in 0..25 {
-                        accum_transposed_m4ri8(
-                            &mut m_acc[lane],
-                            &mut cols64[out_count + lane],
-                            &lut,
-                        );
-                    }
-                    off += take;
-                }
-                (m_acc, o_acc, lut, cols64)
-            },
-        )
-        .map(|(m, o, _, _)| (m, o))
-        .reduce(
-            || (vec![[[0u64; 4]; 64]; 32], vec![[[0u64; 4]; 64]; out_count]),
-            |(mut ma, mut oa), (mb, ob)| {
-                for l in 0..25 {
-                    for z in 0..64 {
-                        for k in 0..4 {
-                            ma[l][z][k] ^= mb[l][z][k];
+                    (m_acc, o_acc, lut, cols64)
+                },
+            )
+            .map(|(m, o, _, _)| (m, o))
+            .reduce(
+                || (vec![[[0u64; 4]; 64]; 32], vec![[[0u64; 4]; 64]; out_count]),
+                |(mut ma, mut oa), (mb, ob)| {
+                    for l in 0..25 {
+                        for z in 0..64 {
+                            for k in 0..4 {
+                                ma[l][z][k] ^= mb[l][z][k];
+                            }
                         }
                     }
-                }
-                for l in 0..out_count {
-                    for z in 0..64 {
-                        for k in 0..4 {
-                            oa[l][z][k] ^= ob[l][z][k];
+                    for l in 0..out_count {
+                        for z in 0..64 {
+                            for k in 0..4 {
+                                oa[l][z][k] ^= ob[l][z][k];
+                            }
                         }
                     }
-                }
-                (ma, oa)
-            },
-        );
-    let mid = mid_raw
-        .into_iter()
-        .map(|lane| core::array::from_fn(|z| words_to_e256(lane[z])))
-        .collect();
-    let out = out_raw
-        .into_iter()
-        .map(|lane| core::array::from_fn(|z| words_to_e256(lane[z])))
-        .collect();
-    (mid, out)
+                    (ma, oa)
+                },
+            );
+        let mid = mid_raw
+            .into_iter()
+            .map(|lane| core::array::from_fn(|z| words_to_e256(lane[z])))
+            .collect();
+        let out = out_raw
+            .into_iter()
+            .map(|lane| core::array::from_fn(|z| words_to_e256(lane[z])))
+            .collect();
+        (mid, out)
+    }
 }
 
 /// Compute `T[i][seg][lane][z] = sum_{pack} eq_pack[pack] * bit_z(Q((pack<<4)|i, (seg<<5)|lane))`
 /// for `i in 0..16, seg in 0..2, lane in 0..32` (`1,024` entries of `[E256; 64]`).
-/// Uses ONE sequential DRAM pass per 64-pack tile into an L2-resident `[16][64][64]` buffer +
-/// AVX-512 `transpose64` + AVX2 M4RI-8 `eq_pack` LUT (`16×` fewer DRAM passes!).
+/// Uses ONE sequential DRAM pass per 64-pack tile + AVX-512 `transpose64` + `GFNI` (`2 KiB` L1d!).
 fn fold_pack_bits_1024(view: WitnessView<'_>, eq_pack: &[E256]) -> Vec<[E256; 64]> {
     let n_packs = eq_pack.len();
-    let chunk_packs = (n_packs / rayon::current_num_threads().max(1)).clamp(64, 8192);
-    let chunk_packs = ((chunk_packs + 63) & !63).max(64);
-    let (raw, _) = eq_pack
-        .par_chunks(chunk_packs)
-        .enumerate()
-        .fold(
-            || {
-                (
-                    vec![[[0u64; 4]; 64]; 1024],
-                    Box::new([[[0u64; 4]; 256]; 8]),
-                    vec![[0u64; 64]; 1024],
-                    vec![0u64; 1024],
-                    vec![0u64; 1024],
-                )
-            },
-            |(mut acc, mut lut, mut tile_cols, mut any_mask, mut used_mask), (cid, eq_chunk)| {
-                let p_base = cid * chunk_packs;
-                let mut tile_off = 0usize;
-                while tile_off < eq_chunk.len() {
-                    let tile_len = (eq_chunk.len() - tile_off).min(64);
-                    build_m4ri8_eq_lut(&eq_chunk[tile_off..tile_off + tile_len], &mut lut);
-                    let tile_p0 = p_base + tile_off;
-                    if tile_len < 64 {
-                        for col in tile_cols.iter_mut() {
-                            col[tile_len..64].fill(0);
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi",
+        target_feature = "gfni"
+    ))]
+    {
+        use core::arch::x86_64::*;
+        // Keep `chunk_packs >= 2048` so small `b = 18` uses `8` chunks (`16 MiB` total acc vs `64 MiB`!)
+        // and `b = 21` uses `16-32` chunks (`16` threads × `2 MiB`)!
+        let target_chunks = (n_packs / 2048).clamp(1, rayon::current_num_threads().min(16).max(1));
+        let chunk_packs = (((n_packs / target_chunks) + 63) & !63).max(64);
+        let z0 = unsafe { _mm512_setzero_si512() };
+        let (raw, _) = eq_pack
+            .par_chunks(chunk_packs)
+            .enumerate()
+            .fold(
+                || {
+                    (
+                        vec![[z0; 32]; 1024],
+                        [[0u64; 32]; 8],
+                        vec![[0u64; 64]; 1024],
+                        vec![0u64; 1024],
+                        vec![0u64; 1024],
+                    )
+                },
+                |(mut acc, mut mats, mut tile_cols, mut any_mask, mut used_mask),
+                 (cid, eq_chunk)| {
+                    let p_base = cid * chunk_packs;
+                    let mut tile_off = 0usize;
+                    while tile_off < eq_chunk.len() {
+                        let tile_len = (eq_chunk.len() - tile_off).min(64);
+                        build_gfni_eq64_mats(&eq_chunk[tile_off..tile_off + tile_len], &mut mats);
+                        let tile_p0 = p_base + tile_off;
+                        if tile_len < 64 {
+                            for col in tile_cols.iter_mut() {
+                                col[tile_len..64].fill(0);
+                            }
                         }
+                        any_mask.fill(0);
+                        for t in 0..tile_len {
+                            let perm_base = (tile_p0 + t) << 4;
+                            for i in 0..16 {
+                                let row = view.row(perm_base | i);
+                                let idx_base = i << 6;
+                                for slot in 0..64 {
+                                    let v = row[slot].0;
+                                    tile_cols[idx_base + slot][t] = v;
+                                    any_mask[idx_base + slot] |= v;
+                                }
+                            }
+                        }
+                        for idx in 0..1024 {
+                            if any_mask[idx] != 0 {
+                                used_mask[idx] |= any_mask[idx];
+                                accum_transposed_gfni(&mut acc[idx], &mut tile_cols[idx], &mats);
+                            }
+                        }
+                        tile_off += tile_len;
                     }
-                    any_mask.fill(0);
-                    // ONE strictly sequential sweep over `64 * 16 = 1,024` consecutive rows (`512 KiB`)!
-                    for t in 0..tile_len {
-                        let perm_base = (tile_p0 + t) << 4;
-                        for i in 0..16 {
-                            let row = view.row(perm_base | i);
-                            let idx_base = i << 6;
-                            for slot in 0..64 {
-                                let v = row[slot].0;
-                                tile_cols[idx_base + slot][t] = v;
-                                any_mask[idx_base + slot] |= v;
+                    (acc, mats, tile_cols, any_mask, used_mask)
+                },
+            )
+            .map(|(acc, _, _, _, used)| (acc, used))
+            .reduce(
+                || (vec![[z0; 32]; 1024], vec![0u64; 1024]),
+                |(mut a, mut ua), (b, ub)| {
+                    unsafe {
+                        for idx in 0..1024 {
+                            if ub[idx] != 0 {
+                                ua[idx] |= ub[idx];
+                                for k in 0..32 {
+                                    a[idx][k] = _mm512_xor_si512(a[idx][k], b[idx][k]);
+                                }
                             }
                         }
                     }
+                    (a, ua)
+                },
+            );
+        return raw.iter().map(gfni_planes_to_e256_64).collect();
+    }
+    #[cfg(not(all(
+        target_arch = "x86_64",
+        target_feature = "avx512f",
+        target_feature = "avx512bw",
+        target_feature = "avx512vbmi",
+        target_feature = "gfni"
+    )))]
+    {
+        let chunk_packs = (n_packs / rayon::current_num_threads().max(1)).clamp(64, 8192);
+        let chunk_packs = ((chunk_packs + 63) & !63).max(64);
+        let (raw, _) = eq_pack
+            .par_chunks(chunk_packs)
+            .enumerate()
+            .fold(
+                || {
+                    (
+                        vec![[[0u64; 4]; 64]; 1024],
+                        Box::new([[[0u64; 4]; 256]; 8]),
+                        vec![[0u64; 64]; 1024],
+                        vec![0u64; 1024],
+                        vec![0u64; 1024],
+                    )
+                },
+                |(mut acc, mut lut, mut tile_cols, mut any_mask, mut used_mask),
+                 (cid, eq_chunk)| {
+                    let p_base = cid * chunk_packs;
+                    let mut tile_off = 0usize;
+                    while tile_off < eq_chunk.len() {
+                        let tile_len = (eq_chunk.len() - tile_off).min(64);
+                        build_m4ri8_eq_lut(&eq_chunk[tile_off..tile_off + tile_len], &mut lut);
+                        let tile_p0 = p_base + tile_off;
+                        if tile_len < 64 {
+                            for col in tile_cols.iter_mut() {
+                                col[tile_len..64].fill(0);
+                            }
+                        }
+                        any_mask.fill(0);
+                        for t in 0..tile_len {
+                            let perm_base = (tile_p0 + t) << 4;
+                            for i in 0..16 {
+                                let row = view.row(perm_base | i);
+                                let idx_base = i << 6;
+                                for slot in 0..64 {
+                                    let v = row[slot].0;
+                                    tile_cols[idx_base + slot][t] = v;
+                                    any_mask[idx_base + slot] |= v;
+                                }
+                            }
+                        }
+                        for idx in 0..1024 {
+                            if any_mask[idx] != 0 {
+                                used_mask[idx] |= any_mask[idx];
+                                accum_transposed_m4ri8(&mut acc[idx], &mut tile_cols[idx], &lut);
+                            }
+                        }
+                        tile_off += tile_len;
+                    }
+                    (acc, lut, tile_cols, any_mask, used_mask)
+                },
+            )
+            .map(|(acc, _, _, _, used)| (acc, used))
+            .reduce(
+                || (vec![[[0u64; 4]; 64]; 1024], vec![0u64; 1024]),
+                |(mut a, mut ua), (b, ub)| {
                     for idx in 0..1024 {
-                        if any_mask[idx] != 0 {
-                            used_mask[idx] |= any_mask[idx];
-                            accum_transposed_m4ri8(&mut acc[idx], &mut tile_cols[idx], &lut);
-                        }
-                    }
-                    tile_off += tile_len;
-                }
-                (acc, lut, tile_cols, any_mask, used_mask)
-            },
-        )
-        .map(|(acc, _, _, _, used)| (acc, used))
-        .reduce(
-            || (vec![[[0u64; 4]; 64]; 1024], vec![0u64; 1024]),
-            |(mut a, mut ua), (b, ub)| {
-                for idx in 0..1024 {
-                    if ub[idx] != 0 {
-                        ua[idx] |= ub[idx];
-                        for z in 0..64 {
-                            for k in 0..4 {
-                                a[idx][z][k] ^= b[idx][z][k];
+                        if ub[idx] != 0 {
+                            ua[idx] |= ub[idx];
+                            for z in 0..64 {
+                                for k in 0..4 {
+                                    a[idx][z][k] ^= b[idx][z][k];
+                                }
                             }
                         }
                     }
-                }
-                (a, ua)
-            },
-        );
-    raw.into_iter()
-        .map(|lane| core::array::from_fn(|z| words_to_e256(lane[z])))
-        .collect()
+                    (a, ua)
+                },
+            );
+        raw.into_iter()
+            .map(|lane| core::array::from_fn(|z| words_to_e256(lane[z])))
+            .collect()
+    }
 }
 
 /// Run the full 12-layer Depth-12 Standard 24-Round Keccak-f[1600] GKR Prover (XMSS 2-lane 128-bit output)!
@@ -3862,9 +4197,8 @@ pub struct BatchedWeightSpec {
 pub struct DirectL0WeightEval {
     sh: BatchedSharedTables,
     n_perms: usize,
-    w_shift: E256,
-    w_shift_g: E256,
-    g_we_scaled: [E256; 8],
+    w_shift4: E256x4,
+    g_we_scaled4: [E256x4; 2],
     /// Pre-scaled slot tables (`mid_out_s4` fuses `cm*eq_mid_s + co*eq_out_s` when `p_mid[..b] == p_out[..b]`!).
     same_mid_out_p: bool,
     mid_s4: [E256x4; 16],
@@ -3886,37 +4220,49 @@ impl DirectL0WeightEval {
         let ep4 = E256x4::splat(self.sh.eq_end_p[t]);
         if self.same_mid_out_p {
             for c in 0..16 {
-                let mut v = ep4.mul(self.end_s4[c]);
+                let mut acc = E256x4Acc::zero();
+                acc.mul_acc(ep4, self.end_s4[c]);
                 if self.mid_nz[c] {
-                    v = v.mul_acc(mp4, self.mid_s4[c]);
+                    acc.mul_acc(mp4, self.mid_s4[c]);
                 }
-                v.write_slice(&mut row[c * 4..]);
+                acc.finish().write_slice(&mut row[c * 4..]);
             }
         } else {
             let op4 = E256x4::splat(self.sh.eq_out_p[t]);
             for c in 0..16 {
-                let mut v = ep4.mul(self.end_s4[c]);
+                let mut acc = E256x4Acc::zero();
+                acc.mul_acc(ep4, self.end_s4[c]);
                 if self.mid_nz[c] {
-                    v = v.mul_acc(mp4, self.mid_s4[c]);
+                    acc.mul_acc(mp4, self.mid_s4[c]);
                 }
                 if self.out_nz[c] {
-                    v = v.mul_acc(op4, self.out_s4[c]);
+                    acc.mul_acc(op4, self.out_s4[c]);
                 }
-                v.write_slice(&mut row[c * 4..]);
+                acc.finish().write_slice(&mut row[c * 4..]);
             }
         }
         self.sh.rs_lut.apply_row64_in_place(row);
+        // Pack all 12 shift + wiring `E256` multiplies into 3 AVX-512 `E256x4::mul`s (`6.4×` faster!)
         let es = self.sh.eq_sh_p[t];
-        row[SLOT_PREV0] += self.w_shift * es;
-        row[SLOT_PREV1] += self.w_shift_g * es;
-        if t + 1 < self.n_perms {
-            let es_next = self.sh.eq_sh_p[t + 1];
-            row[SLOT_OUT0] += self.w_shift * es_next;
-            row[SLOT_OUT1] += self.w_shift_g * es_next;
-        }
-        let ew = self.sh.eq_wp_p[t];
-        for k in 0..8 {
-            row[WIRE_SLOTS[k]] += ew * self.g_we_scaled[k];
+        let es_next = if t + 1 < self.n_perms {
+            self.sh.eq_sh_p[t + 1]
+        } else {
+            E256::ZERO
+        };
+        let sh_vals = self
+            .w_shift4
+            .mul(E256x4::from_array([es, es, es_next, es_next]))
+            .to_array();
+        row[SLOT_PREV0] += sh_vals[0];
+        row[SLOT_PREV1] += sh_vals[1];
+        row[SLOT_OUT0] += sh_vals[2];
+        row[SLOT_OUT1] += sh_vals[3];
+        let ew4 = E256x4::splat(self.sh.eq_wp_p[t]);
+        let w0 = ew4.mul(self.g_we_scaled4[0]).to_array();
+        let w1 = ew4.mul(self.g_we_scaled4[1]).to_array();
+        for k in 0..4 {
+            row[WIRE_SLOTS[k]] += w0[k];
+            row[WIRE_SLOTS[4 + k]] += w1[k];
         }
     }
 }
@@ -4002,12 +4348,17 @@ impl BatchedWeightSpec {
             }
         }
 
+        let w_shift4 = E256x4::from_array([w_shift, w_shift_g, w_shift, w_shift_g]);
+        let g_we_scaled4 = [
+            E256x4::from_slice(&g_we_scaled[0..4]),
+            E256x4::from_slice(&g_we_scaled[4..8]),
+        ];
+
         DirectL0WeightEval {
             sh,
             n_perms,
-            w_shift,
-            w_shift_g,
-            g_we_scaled,
+            w_shift4,
+            g_we_scaled4,
             same_mid_out_p,
             mid_s4,
             out_s4,
@@ -5014,15 +5365,18 @@ pub fn prove_batched_circuits_with_arena(
     let one4 = E256x4::splat(E256::ONE);
     let eval_c4 = |v: [E256x4; 8]| -> E256x4 {
         let [in4, in5, in6, in7, prev0, prev1, s45, s67] = v;
-        let t45 = gw4[0]
-            .mul(in4.add(prev0))
-            .mul_acc(gw4[1], in5.add(prev1))
-            .mul_acc(gw4[4], s45.add(one4));
-        let t67 = gw4[2]
-            .mul(in6.add(prev0))
-            .mul_acc(gw4[3], in7.add(prev1))
-            .mul_acc(gw4[5], s67.add(one4));
-        s45.mul(t45).mul_acc(s67, t67)
+        let mut t45 = E256x4Acc::zero();
+        t45.mul_acc(gw4[0], in4.add(prev0));
+        t45.mul_acc(gw4[1], in5.add(prev1));
+        t45.mul_acc(gw4[4], s45.add(one4));
+        let mut t67 = E256x4Acc::zero();
+        t67.mul_acc(gw4[2], in6.add(prev0));
+        t67.mul_acc(gw4[3], in7.add(prev1));
+        t67.mul_acc(gw4[5], s67.add(one4));
+        let mut out = E256x4Acc::zero();
+        out.mul_acc(s45, t45.finish());
+        out.mul_acc(s67, t67.finish());
+        out.finish()
     };
 
     let mut wire_sc = Vec::with_capacity(b_tot);
@@ -5031,7 +5385,7 @@ pub fn prove_batched_circuits_with_arena(
     let mut half = n_perms_tot / 2;
 
     // Round 0 directly on base-field `K` witness rows in ONE single pass over `view` (ZERO `537 MiB`
-    // initial `cols` copy, `6x` faster `K` arithmetic via `E256x4::mul_k4`, half-size `cols`!).
+    // initial `cols` copy, `E256x4KAcc` + `E256x4Acc` unreduced accumulation!).
     let mut cols: [Vec<E256>; 8] = if half >= 2048 {
         let eval_c_k4 = |v: [[K; 4]; 8]| -> E256x4 {
             let [in4, in5, in6, in7, prev0, prev1, s45, s67] = v;
@@ -5041,13 +5395,14 @@ pub fn prove_batched_circuits_with_arena(
             let k3 = core::array::from_fn(|r| s67[r] * (in7[r] + prev1[r]));
             let k4 = core::array::from_fn(|r| s45[r] * (s45[r] + K::ONE));
             let k5 = core::array::from_fn(|r| s67[r] * (s67[r] + K::ONE));
-            gw4[0]
-                .mul_k4(k0)
-                .add(gw4[1].mul_k4(k1))
-                .add(gw4[2].mul_k4(k2))
-                .add(gw4[3].mul_k4(k3))
-                .add(gw4[4].mul_k4(k4))
-                .add(gw4[5].mul_k4(k5))
+            let mut acc = E256x4KAcc::zero();
+            acc.mul_k4_acc(gw4[0], k0);
+            acc.mul_k4_acc(gw4[1], k1);
+            acc.mul_k4_acc(gw4[2], k2);
+            acc.mul_k4_acc(gw4[3], k3);
+            acc.mul_k4_acc(gw4[4], k4);
+            acc.mul_k4_acc(gw4[5], k5);
+            acc.finish()
         };
         let (ew_lo, ew_hi) = eq_w.split_at(half);
         let (g0, gx, gx1) = ew_lo
@@ -5056,9 +5411,9 @@ pub fn prove_batched_circuits_with_arena(
             .enumerate()
             .map(|(cid, (el, eh))| {
                 let base = cid * 4096;
-                let mut a0 = E256x4::ZERO;
-                let mut ax = E256x4::ZERO;
-                let mut ax1 = E256x4::ZERO;
+                let mut a0 = E256x4Acc::zero();
+                let mut ax = E256x4Acc::zero();
+                let mut ax1 = E256x4Acc::zero();
                 let mut i = 0;
                 while i + 4 <= el.len() {
                     let e0 = E256x4::from_slice(&el[i..]);
@@ -5077,15 +5432,15 @@ pub fn prove_batched_circuits_with_arena(
                             let s = WIRE_SLOTS[k];
                             let c0 = r0[s];
                             let dc = c0 + r1[s];
-                            let cx = c0 + dc * K::X;
+                            let cx = c0 + dc.times_x();
                             v0[k][r] = c0;
                             vx[k][r] = cx;
                             vx1[k][r] = cx + dc;
                         }
                     }
-                    a0 = a0.mul_acc(e0, eval_c_k4(v0));
-                    ax = ax.mul_acc(ex, eval_c_k4(vx));
-                    ax1 = ax1.mul_acc(ex1, eval_c_k4(vx1));
+                    a0.mul_acc(e0, eval_c_k4(v0));
+                    ax.mul_acc(ex, eval_c_k4(vx));
+                    ax1.mul_acc(ex1, eval_c_k4(vx1));
                     i += 4;
                 }
                 (a0.hsum(), ax.hsum(), ax1.hsum())
@@ -5188,9 +5543,9 @@ pub fn prove_batched_circuits_with_arena(
                 .enumerate()
                 .map(|(cid, (el, eh))| {
                     let base = cid * 4096;
-                    let mut a0 = E256x4::ZERO;
-                    let mut ax = E256x4::ZERO;
-                    let mut ax1 = E256x4::ZERO;
+                    let mut a0 = E256x4Acc::zero();
+                    let mut ax = E256x4Acc::zero();
+                    let mut ax1 = E256x4Acc::zero();
                     let mut i = 0;
                     while i + 4 <= el.len() {
                         let e0 = E256x4::from_slice(&el[i..]);
@@ -5210,9 +5565,9 @@ pub fn prove_batched_circuits_with_arena(
                             vx[k] = cx;
                             vx1[k] = cx.add(dc);
                         }
-                        a0 = a0.mul_acc(e0, eval_c4(v0));
-                        ax = ax.mul_acc(ex, eval_c4(vx));
-                        ax1 = ax1.mul_acc(ex1, eval_c4(vx1));
+                        a0.mul_acc(e0, eval_c4(v0));
+                        ax.mul_acc(ex, eval_c4(vx));
+                        ax1.mul_acc(ex1, eval_c4(vx1));
                         i += 4;
                     }
                     (a0.hsum(), ax.hsum(), ax1.hsum())

@@ -4,6 +4,16 @@ Chronological log of all verified research, engineering, hardware, and formal ve
 
 ---
 
+## [Committed & Verified] — 2026-11-28
+
+### Track 2 M14: First `3,000+ sigs/s` CPU-Only at FULL 128-Bit QROM (`3.64 s` / `3,079 sigs/s` `11,200` Sigs, `530 ms` / `2,643 sigs/s` `1,400` Sigs in `0.94 GiB` RAM!)
+- Upgraded [`prototypes/keccak-warp-v1/`](prototypes/keccak-warp-v1/) (`src/{field,keccak384,keccak_gkr,keccak_gkr_hc2,warp,whir_decider,bin/e2e_xmss}.rs`) + [`notes/track2-milestone14-turbo-hc2-and-unreduced-e256.md`](notes/track2-milestone14-turbo-hc2-and-unreduced-e256.md) (**31/31 unit tests PASS**, `0` warnings, distributed `WARP-8` & all 100b/128b QROM invariants preserved 100% intact).
+- **Headline 9950X CPU results (strictly standard 24-round Ethereum Keccak-$f[1600]$, `E256` + `Keccak-384`, `BEEP m=2` ZERO MCA, full 20-bit PoW, ZERO projections):**
+  - **`1,400` `leanXMSS` sigs (`Direct Rate-1/2`, 128b QROM):** **`529.63 ms` (`2,643.4 sigs/s`)**, `766.8 KiB`, `10.34 ms` verify, **`0.94 GiB` Peak RSS** (**beats even our own 62b `TurboLeanVmProver` M4 `535.0 ms` AND is `1.40×` faster / `3.52×` less RAM than live EF `leanvm-bench` `740 ms` / `3.31 GiB`!**).
+  - **`11,200` `leanXMSS` sigs (`Direct Rate-1/2` `STORE_CW=1`, 128b QROM):** **`3,637.31 ms` (`3,079.2 sigs/s` — `1.75×` faster than live 62b EF `6.36 s` tree!)**, **`1,000.06 KiB` (`< 1 MiB`)**, `31.86 ms` verify (`6.21 GiB` RAM); **`NOSTORE` (`4.21 GiB` RAM): `3,812.25 ms` (`2,937.9 sigs/s`)**; **`NOSTORE + K=12` (`3.43 GiB` RAM): `3,877.43 ms` (`2,888.5 sigs/s` — `1.64×` faster than EF in matching RAM!)**.
+  - **`11,200` `leanXMSS` sigs PQ-Wrapped (`+1` Q Lean 4 margin, 128b QROM):** `Rate-1/2` **`4,302.64 ms` (`2,603.1 sigs/s`, `974.58 KiB`, `4.22 GiB` RAM)**; `Rate-1/4` **`4,967.54 ms` (`2,254.6 sigs/s`, `738.64 KiB` = `67.5 B/sig`, `4.58 GiB` RAM)**.
+- **Core CPU engineering breakthroughs:** Unreduced AVX-512 `VPCLMULQDQ` accumulators (`E256x4Acc` 6-ZMM / `E256x4KAcc` 4-ZMM), LUT `E256::sqrt_fast()`, Montgomery batch inversion + 3-cofactor Cyclic-5 per-row L1d tiling, `2 KiB` L1d AVX-512 `GFNI` bit-folding (`-59 ms`), vectorized `DirectL0WeightEval` (`6.4×` faster), zero-spill `#[inline(never)]` `p_quad` helpers (`WHIR -122.2 ms`), and zero-copy AVX-512 `hash_leaf_384_x8_from_lanes_k` (`145M` Keccak-$f[1600]$/s leaf hashing) + non-temporal `stream_copy_u64`.
+
 ## [Committed & Verified] — 2026-11-27
 
 ### Final Idle 9950X Live CPU Head-to-Head Verification & Top-Level Doc Sync

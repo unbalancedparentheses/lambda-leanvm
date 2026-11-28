@@ -7,7 +7,8 @@ use crate::codec::{ByteReader, ByteWriter, CodecError};
 use crate::field::{E256, E256x4, K, k_slice_as_le_bytes, powers_e256};
 use crate::frs::{BinaryFrsPfa, FrsL0Spec};
 use crate::keccak384::{
-    DIGEST_BYTES, Digest384, Transcript, add_keccak_count, hash_leaf_384_raw, hash_leaf_384_x8_raw,
+    DIGEST_BYTES, Digest384, Transcript, add_keccak_count, hash_leaf_384_raw,
+    hash_leaf_384_x8_from_lanes_k, hash_leaf_384_x8_raw,
 };
 use crate::keccak_gkr::{BatchWeightSpec, BatchedWeightSpec};
 use crate::merkle::{MerkleTree, PrunedMerklePublic, PrunedOpening};
@@ -329,7 +330,6 @@ pub fn commit_witness_only_with_scratch(
     let lanes = params.lanes();
     let msg_len = params.lane_msg_len();
     let block_len = params.block_len();
-    let leaf_stride = params.input_leaf_bytes();
 
     let mut codeword_cols: Vec<K> =
         unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(block_len * lanes) };
@@ -361,28 +361,40 @@ pub fn commit_witness_only_with_scratch(
                 .par_chunks_mut(8 * lanes)
                 .zip(dig_sub.par_chunks_mut(8))
                 .enumerate()
-                .map(|(bid, (cw_grp, dig_grp))| {
-                    let col_base = bid * 8;
-                    for lane in 0..lanes {
-                        let off = lane * msg_len + col_base;
-                        let src = &enc[off..off + 8];
-                        cw_grp[lane] = src[0];
-                        cw_grp[lanes + lane] = src[1];
-                        cw_grp[2 * lanes + lane] = src[2];
-                        cw_grp[3 * lanes + lane] = src[3];
-                        cw_grp[4 * lanes + lane] = src[4];
-                        cw_grp[5 * lanes + lane] = src[5];
-                        cw_grp[6 * lanes + lane] = src[6];
-                        cw_grp[7 * lanes + lane] = src[7];
-                    }
-                    let raw = k_slice_as_le_bytes(cw_grp);
-                    let refs: [&[u8]; 8] =
-                        core::array::from_fn(|k| &raw[k * leaf_stride..(k + 1) * leaf_stride]);
-                    let (digs, perms) = hash_leaf_384_x8_raw(&refs);
-                    dig_grp.copy_from_slice(&digs);
-                    perms
-                })
+                .map_init(
+                    || vec![K::ZERO; 8 * lanes],
+                    |tmp, (bid, (cw_grp, dig_grp))| {
+                        let col_base = bid * 8;
+                        let (digs, perms) =
+                            hash_leaf_384_x8_from_lanes_k(enc, lanes, msg_len, col_base);
+                        dig_grp.copy_from_slice(&digs);
+                        for lane in 0..lanes {
+                            let off = lane * msg_len + col_base;
+                            let src = &enc[off..off + 8];
+                            tmp[lane] = src[0];
+                            tmp[lanes + lane] = src[1];
+                            tmp[2 * lanes + lane] = src[2];
+                            tmp[3 * lanes + lane] = src[3];
+                            tmp[4 * lanes + lane] = src[4];
+                            tmp[5 * lanes + lane] = src[5];
+                            tmp[6 * lanes + lane] = src[6];
+                            tmp[7 * lanes + lane] = src[7];
+                        }
+                        unsafe {
+                            crate::keccak_gkr_hc2::stream_copy_u64(
+                                cw_grp.as_mut_ptr().cast::<u64>(),
+                                tmp.as_ptr().cast::<u64>(),
+                                8 * lanes,
+                            );
+                        }
+                        perms
+                    },
+                )
                 .sum();
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+            unsafe {
+                core::arch::x86_64::_mm_sfence();
+            }
             total_perms += p_c;
             dt_hash_ns += t1.elapsed().as_nanos();
         }
@@ -438,28 +450,40 @@ pub fn commit_witness_only_with_scratch(
                 .par_chunks_mut(8 * lanes)
                 .zip(dig_sub.par_chunks_mut(8))
                 .enumerate()
-                .map(|(bid, (cw_grp, dig_grp))| {
-                    let col_base = bid * 8;
-                    for lane in 0..lanes {
-                        let off = lane * sub_len + col_base;
-                        let src = &enc[off..off + 8];
-                        cw_grp[lane] = src[0];
-                        cw_grp[lanes + lane] = src[1];
-                        cw_grp[2 * lanes + lane] = src[2];
-                        cw_grp[3 * lanes + lane] = src[3];
-                        cw_grp[4 * lanes + lane] = src[4];
-                        cw_grp[5 * lanes + lane] = src[5];
-                        cw_grp[6 * lanes + lane] = src[6];
-                        cw_grp[7 * lanes + lane] = src[7];
-                    }
-                    let raw = k_slice_as_le_bytes(cw_grp);
-                    let refs: [&[u8]; 8] =
-                        core::array::from_fn(|k| &raw[k * leaf_stride..(k + 1) * leaf_stride]);
-                    let (digs, perms) = hash_leaf_384_x8_raw(&refs);
-                    dig_grp.copy_from_slice(&digs);
-                    perms
-                })
+                .map_init(
+                    || vec![K::ZERO; 8 * lanes],
+                    |tmp, (bid, (cw_grp, dig_grp))| {
+                        let col_base = bid * 8;
+                        let (digs, perms) =
+                            hash_leaf_384_x8_from_lanes_k(enc, lanes, sub_len, col_base);
+                        dig_grp.copy_from_slice(&digs);
+                        for lane in 0..lanes {
+                            let off = lane * sub_len + col_base;
+                            let src = &enc[off..off + 8];
+                            tmp[lane] = src[0];
+                            tmp[lanes + lane] = src[1];
+                            tmp[2 * lanes + lane] = src[2];
+                            tmp[3 * lanes + lane] = src[3];
+                            tmp[4 * lanes + lane] = src[4];
+                            tmp[5 * lanes + lane] = src[5];
+                            tmp[6 * lanes + lane] = src[6];
+                            tmp[7 * lanes + lane] = src[7];
+                        }
+                        unsafe {
+                            crate::keccak_gkr_hc2::stream_copy_u64(
+                                cw_grp.as_mut_ptr().cast::<u64>(),
+                                tmp.as_ptr().cast::<u64>(),
+                                8 * lanes,
+                            );
+                        }
+                        perms
+                    },
+                )
                 .sum();
+            #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+            unsafe {
+                core::arch::x86_64::_mm_sfence();
+            }
             total_perms += p_hc;
             dt_hash_ns += t1.elapsed().as_nanos();
         }
@@ -520,10 +544,8 @@ pub fn commit_witness_only_with_scratch(
                     cw_grp[6 * lanes + lane] = src[6];
                     cw_grp[7 * lanes + lane] = src[7];
                 }
-                let raw = k_slice_as_le_bytes(cw_grp);
-                let refs: [&[u8]; 8] =
-                    core::array::from_fn(|k| &raw[k * leaf_stride..(k + 1) * leaf_stride]);
-                let (digs, perms) = hash_leaf_384_x8_raw(&refs);
+                let (digs, perms) =
+                    hash_leaf_384_x8_from_lanes_k(enc, lanes, block_len, col_base);
                 dig_grp.copy_from_slice(&digs);
                 perms
             })
@@ -599,7 +621,6 @@ pub fn commit_witness_rs_no_store(
     let lanes = params.lanes();
     let msg_len = params.lane_msg_len();
     let block_len = params.block_len();
-    let leaf_stride = params.input_leaf_bytes();
 
     if params.log_inv_rate < 1 || msg_len < 16 {
         return commit_witness_only(params, ntt, witness);
@@ -630,30 +651,12 @@ pub fn commit_witness_rs_no_store(
             let p_c: u64 = dig_sub
                 .par_chunks_mut(8)
                 .enumerate()
-                .map_init(
-                    || vec![K::ZERO; 8 * lanes],
-                    |cw_grp, (bid, dig_grp)| {
-                        let col_base = bid * 8;
-                        for lane in 0..lanes {
-                            let off = lane * msg_len + col_base;
-                            let src = &enc[off..off + 8];
-                            cw_grp[lane] = src[0];
-                            cw_grp[lanes + lane] = src[1];
-                            cw_grp[2 * lanes + lane] = src[2];
-                            cw_grp[3 * lanes + lane] = src[3];
-                            cw_grp[4 * lanes + lane] = src[4];
-                            cw_grp[5 * lanes + lane] = src[5];
-                            cw_grp[6 * lanes + lane] = src[6];
-                            cw_grp[7 * lanes + lane] = src[7];
-                        }
-                        let raw = k_slice_as_le_bytes(cw_grp);
-                        let refs: [&[u8]; 8] =
-                            core::array::from_fn(|k| &raw[k * leaf_stride..(k + 1) * leaf_stride]);
-                        let (digs, perms) = hash_leaf_384_x8_raw(&refs);
-                        dig_grp.copy_from_slice(&digs);
-                        perms
-                    },
-                )
+                .map(|(bid, dig_grp)| {
+                    let (digs, perms) =
+                        hash_leaf_384_x8_from_lanes_k(enc, lanes, msg_len, bid * 8);
+                    dig_grp.copy_from_slice(&digs);
+                    perms
+                })
                 .sum();
             total_perms += p_c;
             dt_hash_ns += t1.elapsed().as_nanos();
@@ -681,30 +684,12 @@ pub fn commit_witness_rs_no_store(
             let p_hc: u64 = dig_sub
                 .par_chunks_mut(8)
                 .enumerate()
-                .map_init(
-                    || vec![K::ZERO; 8 * lanes],
-                    |cw_grp, (bid, dig_grp)| {
-                        let col_base = bid * 8;
-                        for lane in 0..lanes {
-                            let off = lane * sub_len + col_base;
-                            let src = &enc[off..off + 8];
-                            cw_grp[lane] = src[0];
-                            cw_grp[lanes + lane] = src[1];
-                            cw_grp[2 * lanes + lane] = src[2];
-                            cw_grp[3 * lanes + lane] = src[3];
-                            cw_grp[4 * lanes + lane] = src[4];
-                            cw_grp[5 * lanes + lane] = src[5];
-                            cw_grp[6 * lanes + lane] = src[6];
-                            cw_grp[7 * lanes + lane] = src[7];
-                        }
-                        let raw = k_slice_as_le_bytes(cw_grp);
-                        let refs: [&[u8]; 8] =
-                            core::array::from_fn(|k| &raw[k * leaf_stride..(k + 1) * leaf_stride]);
-                        let (digs, perms) = hash_leaf_384_x8_raw(&refs);
-                        dig_grp.copy_from_slice(&digs);
-                        perms
-                    },
-                )
+                .map(|(bid, dig_grp)| {
+                    let (digs, perms) =
+                        hash_leaf_384_x8_from_lanes_k(enc, lanes, sub_len, bid * 8);
+                    dig_grp.copy_from_slice(&digs);
+                    perms
+                })
                 .sum();
             total_perms += p_hc;
             dt_hash_ns += t1.elapsed().as_nanos();
@@ -2577,7 +2562,6 @@ pub fn commit_input(
     let lanes = params.lanes();
     let msg_len = params.lane_msg_len();
     let block_len = params.block_len();
-    let leaf_stride = params.input_leaf_bytes();
 
     // 1. Encode each lane in parallel via additive NTT
     let encoded_rows: Vec<Vec<K>> = (0..lanes)
@@ -2589,6 +2573,7 @@ pub fn commit_input(
         .collect();
 
     // 2. Parallel column-major transpose + byte serialization
+    let leaf_stride = params.input_leaf_bytes();
     let mut codeword_cols = vec![K::ZERO; block_len * lanes];
     let mut leaf_bytes = vec![0u8; block_len * leaf_stride];
     codeword_cols
