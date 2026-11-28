@@ -6,9 +6,36 @@ use keccak_gkr::{Openings, Shape};
 use pcs::ood::ood_sample;
 use pcs::stack_open::{RingSwitchOpen, StackClaim, open_batch_mixed_whir_stacked};
 use pcs::whir::{ProverConfig, ProverData, commit};
-use primitives::field::{F64, F128};
+use primitives::field::{F64, F128, F128Unreduced, Weights8, dot_base};
+use primitives::multilinear::packed_eq;
 use primitives::transcript::ProverState;
 use verifier::INITIAL_FOLDING_FACTOR;
+
+/// Portable fallback for `PackedEqTurbo` on non-AVX-512 targets (`x86-64-v3`).
+pub struct PackedEqTurbo {
+    low: Vec<Weights8>,
+}
+
+impl PackedEqTurbo {
+    pub fn new(point: &[F128]) -> Self {
+        Self { low: packed_eq(point) }
+    }
+
+    #[inline]
+    pub fn dot_row(&self, row: &[F64]) -> F128 {
+        dot_base(&self.low, row).reduce()
+    }
+
+    #[inline]
+    pub fn eval_rows(&self, col: &[F64], high: &[F128], r0: usize, r1: usize, low_vars: usize) -> F128 {
+        let mut acc = F128Unreduced::ZERO;
+        for r in r0..r1 {
+            let d = dot_base(&self.low, &col[r << low_vars..(r + 1) << low_vars]).reduce();
+            acc ^= high[r].mul_unreduced(d);
+        }
+        acc.reduce()
+    }
+}
 
 pub struct TurboProverData {
     inner: ProverData,

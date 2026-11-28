@@ -86,8 +86,8 @@ pub fn commit_and_ood_turbo(
     commit_and_ood_turbo_raw(ps, shape.stack_log(), stack, log_inv_rate, &mut None)
 }
 
-/// Fast chunked OOD MLE evaluator (`64` rows/task with `F128Unreduced` accumulation — 64× fewer
-/// reductions and 64× fewer rayon tasks than `mle_eval_par`!).
+/// Fast chunked OOD MLE evaluator (`64` rows/task with 2-row paired `TurboWeights8` + `vpternlogq`
+/// cutting `low` L1d loads in half and eliminating 64× reductions & rayon tasks!).
 fn ood_sample_turbo(ps: &mut ProverState, stack: &[F64], log_n: usize) -> StackClaim {
     const CHUNK_ROWS: usize = 64;
     ps.grind(OOD_GRINDING_BITS);
@@ -97,7 +97,7 @@ fn ood_sample_turbo(ps: &mut ProverState, stack: &[F64], log_n: usize) -> StackC
     } else if log_n <= LOW_VARS {
         primitives::multilinear::mle_eval_par(stack, &low_point)
     } else {
-        let low = primitives::multilinear::packed_eq(&low_point[..LOW_VARS]);
+        let low = PackedEqTurbo::new(&low_point[..LOW_VARS]);
         let high = eq_table(&low_point[LOW_VARS..]);
         let n_rows = stack.len() >> LOW_VARS;
         let rem = stack.len() & ((1 << LOW_VARS) - 1);
@@ -109,12 +109,7 @@ fn ood_sample_turbo(ps: &mut ProverState, stack: &[F64], log_n: usize) -> StackC
                 |ci| {
                     let r0 = ci * CHUNK_ROWS;
                     let r1 = (r0 + CHUNK_ROWS).min(n_rows);
-                    let mut acc = F128Unreduced::ZERO;
-                    for r in r0..r1 {
-                        let d = dot_base(&low, &stack[r << LOW_VARS..(r + 1) << LOW_VARS]).reduce();
-                        acc ^= high[r].mul_unreduced(d);
-                    }
-                    acc.reduce()
+                    low.eval_rows(stack, &high, r0, r1, LOW_VARS)
                 },
                 |a, b| a + b,
             )
@@ -124,7 +119,7 @@ fn ood_sample_turbo(ps: &mut ProverState, stack: &[F64], log_n: usize) -> StackC
         if rem > 0 {
             let mut pad = [F64::ZERO; 1 << LOW_VARS];
             pad[..rem].copy_from_slice(&stack[n_rows << LOW_VARS..]);
-            let d = dot_base(&low, &pad).reduce();
+            let d = low.dot_row(&pad);
             total += high[n_rows] * d;
         }
         total
@@ -354,26 +349,24 @@ unsafe fn sum_lanes_u128(a: __m512i) -> u128 {
     }
 }
 
-/// 3-mul Karatsuba `sum_i w_i * vals[i]` directly on `&[F128]` in L1d (`6` vs `8` `VPCLMULQDQ`
-/// per 8 elements = `-25%` CLMULs, `3` vs `4` horizontal reductions!).
+/// 3-mul Karatsuba `sum_i w_i * (vals_lo[i], vals_hi[i])` directly on planar `&[F64]` limbs
+/// (ZERO `vpermi2q` deinterleaves, `6` `VPCLMULQDQ` per 8 elements!).
 #[inline]
-fn dot_base_f128(w: &[TurboWeights8], vals: &[F128]) -> F128 {
-    debug_assert_eq!(vals.len(), 8 * w.len());
+fn dot_base_f128_planar(w: &[TurboWeights8], vals_lo: &[F64], vals_hi: &[F64]) -> F128 {
+    assert_eq!(vals_lo.len(), 8 * w.len());
+    assert_eq!(vals_hi.len(), 8 * w.len());
     unsafe {
-        let idx_lo = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
-        let idx_hi = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
         let mut acc0 = _mm512_setzero_si512();
         let mut acc1 = _mm512_setzero_si512();
         let mut accm = _mm512_setzero_si512();
-        let src = vals.as_ptr().cast::<u64>();
+        let src_lo = vals_lo.as_ptr().cast::<u64>();
+        let src_hi = vals_hi.as_ptr().cast::<u64>();
         for (b, wb) in w.iter().enumerate() {
             let w0 = _mm512_load_si512(wb.c0.as_ptr().cast());
             let w1 = _mm512_load_si512(wb.c1.as_ptr().cast());
             let ws = _mm512_load_si512(wb.cs.as_ptr().cast());
-            let v0 = _mm512_loadu_si512(src.add(16 * b).cast());
-            let v1 = _mm512_loadu_si512(src.add(16 * b + 8).cast());
-            let klo = _mm512_permutex2var_epi64(v0, idx_lo, v1);
-            let khi = _mm512_permutex2var_epi64(v0, idx_hi, v1);
+            let klo = _mm512_loadu_si512(src_lo.add(8 * b).cast());
+            let khi = _mm512_loadu_si512(src_hi.add(8 * b).cast());
             let ks = _mm512_xor_si512(klo, khi);
 
             acc0 = _mm512_ternarylogic_epi64::<0x96>(
@@ -404,24 +397,27 @@ fn dot_base_f128(w: &[TurboWeights8], vals: &[F128]) -> F128 {
     }
 }
 
-/// Paired 2-pattern 3-mul Karatsuba dot product on `&[F128]`: loads & deinterleaves `vals` ONCE
-/// per pair of active patterns (`-50%` loads & `-50%` `vpermi2q` shuffles!).
+/// Paired 2-pattern 3-mul Karatsuba dot product on planar `(vals_lo, vals_hi)`: loads limbs ONCE
+/// per pair of active patterns with ZERO `vpermi2q` shuffles!
 #[inline]
-fn dot_base_f128_pair(wa: &[TurboWeights8], wb: &[TurboWeights8], vals: &[F128]) -> (F128, F128) {
-    assert_eq!(vals.len(), 8 * wa.len());
+fn dot_base_f128_planar_pair(
+    wa: &[TurboWeights8],
+    wb: &[TurboWeights8],
+    vals_lo: &[F64],
+    vals_hi: &[F64],
+) -> (F128, F128) {
+    assert_eq!(vals_lo.len(), 8 * wa.len());
+    assert_eq!(vals_hi.len(), 8 * wa.len());
     assert_eq!(wa.len(), wb.len());
     unsafe {
-        let idx_lo = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
-        let idx_hi = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
         let z = _mm512_setzero_si512();
         let (mut a0, mut a1, mut am) = (z, z, z);
         let (mut b0, mut b1, mut bm) = (z, z, z);
-        let src = vals.as_ptr().cast::<u64>();
+        let src_lo = vals_lo.as_ptr().cast::<u64>();
+        let src_hi = vals_hi.as_ptr().cast::<u64>();
         for (idx, (wa_b, wb_b)) in wa.iter().zip(wb).enumerate() {
-            let v0 = _mm512_loadu_si512(src.add(16 * idx).cast());
-            let v1 = _mm512_loadu_si512(src.add(16 * idx + 8).cast());
-            let klo = _mm512_permutex2var_epi64(v0, idx_lo, v1);
-            let khi = _mm512_permutex2var_epi64(v0, idx_hi, v1);
+            let klo = _mm512_loadu_si512(src_lo.add(8 * idx).cast());
+            let khi = _mm512_loadu_si512(src_hi.add(8 * idx).cast());
             let ks = _mm512_xor_si512(klo, khi);
 
             let wa0 = _mm512_load_si512(wa_b.c0.as_ptr().cast());
@@ -556,6 +552,95 @@ fn dot_base_f64_pair(wa: &[TurboWeights8], wb: &[TurboWeights8], vals: &[F64]) -
     }
 }
 
+/// Paired 2-row base-field dot product: loads `TurboWeights8` ONCE for two rows `ra, rb`
+/// (`-50%` weight L1d loads + `vpternlogq` XOR fusion!).
+#[inline]
+fn dot_base_f64_2rows(w: &[TurboWeights8], ra: &[F64], rb: &[F64]) -> (F128, F128) {
+    assert_eq!(ra.len(), 8 * w.len());
+    assert_eq!(rb.len(), 8 * w.len());
+    unsafe {
+        let z = _mm512_setzero_si512();
+        let (mut a0, mut a1) = (z, z);
+        let (mut b0, mut b1) = (z, z);
+        let pa = ra.as_ptr().cast::<u64>();
+        let pb = rb.as_ptr().cast::<u64>();
+        for (idx, wb) in w.iter().enumerate() {
+            let w0 = _mm512_load_si512(wb.c0.as_ptr().cast());
+            let w1 = _mm512_load_si512(wb.c1.as_ptr().cast());
+            let ka = _mm512_loadu_si512(pa.add(8 * idx).cast());
+            let kb = _mm512_loadu_si512(pb.add(8 * idx).cast());
+            a0 = _mm512_ternarylogic_epi64::<0x96>(
+                a0,
+                _mm512_clmulepi64_epi128::<0x00>(w0, ka),
+                _mm512_clmulepi64_epi128::<0x11>(w0, ka),
+            );
+            a1 = _mm512_ternarylogic_epi64::<0x96>(
+                a1,
+                _mm512_clmulepi64_epi128::<0x00>(w1, ka),
+                _mm512_clmulepi64_epi128::<0x11>(w1, ka),
+            );
+            b0 = _mm512_ternarylogic_epi64::<0x96>(
+                b0,
+                _mm512_clmulepi64_epi128::<0x00>(w0, kb),
+                _mm512_clmulepi64_epi128::<0x11>(w0, kb),
+            );
+            b1 = _mm512_ternarylogic_epi64::<0x96>(
+                b1,
+                _mm512_clmulepi64_epi128::<0x00>(w1, kb),
+                _mm512_clmulepi64_epi128::<0x11>(w1, kb),
+            );
+        }
+        let fin = |x0: __m512i, x1: __m512i| {
+            F128::new(
+                primitives::field::gf2_64::reduce(sum_lanes_u128(x0)),
+                primitives::field::gf2_64::reduce(sum_lanes_u128(x1)),
+            )
+        };
+        (fin(a0, a1), fin(b0, b1))
+    }
+}
+
+/// Shared AVX-512 `TurboWeights8` low-table evaluator for `ood_sample_turbo`, `Constraint evals`,
+/// and `output_claim_turbo` (2-row paired `vpternlogq` dot product!).
+pub struct PackedEqTurbo {
+    weights: Vec<TurboWeights8>,
+}
+
+impl PackedEqTurbo {
+    pub fn new(point: &[F128]) -> Self {
+        let eq = eq_table_serial(point);
+        let weights = eq.as_chunks::<8>().0.iter().map(TurboWeights8::new).collect();
+        Self { weights }
+    }
+
+    #[inline]
+    pub fn dot_row(&self, row: &[F64]) -> F128 {
+        dot_base_f64(&self.weights, row)
+    }
+
+    #[inline]
+    pub fn eval_rows(&self, col: &[F64], high: &[F128], r0: usize, r1: usize, low_vars: usize) -> F128 {
+        let step = 1usize << low_vars;
+        let mut acc = F128Unreduced::ZERO;
+        let mut r = r0;
+        while r + 1 < r1 {
+            let (da, db) = dot_base_f64_2rows(
+                &self.weights,
+                &col[r * step..(r + 1) * step],
+                &col[(r + 1) * step..(r + 2) * step],
+            );
+            acc ^= high[r].mul_unreduced(da);
+            acc ^= high[r + 1].mul_unreduced(db);
+            r += 2;
+        }
+        if r < r1 {
+            let d = dot_base_f64(&self.weights, &col[r * step..(r + 1) * step]);
+            acc ^= high[r].mul_unreduced(d);
+        }
+        acc.reduce()
+    }
+}
+
 #[inline(always)]
 fn bit_transpose_64bytes_avx512(group: &[F64; 8], col: &mut [u8; BF_ROWS]) {
     unsafe {
@@ -584,8 +669,8 @@ impl Low {
     }
 
     #[inline]
-    fn dot_f128(&self, block: &[F128]) -> F128 {
-        dot_base_f128(&self.turbo, block)
+    fn dot_f128_planar(&self, block_lo: &[F64], block_hi: &[F64]) -> F128 {
+        dot_base_f128_planar(&self.turbo, block_lo, block_hi)
     }
 }
 
@@ -819,15 +904,14 @@ impl ProjectionF128 {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn feed_block(
+    fn feed_block_planar(
         &mut self,
         terms: &Terms,
         live: &Live,
         b: usize,
-        vals: &[F128],
+        vals_lo: &[F64],
+        vals_hi: &[F64],
         is_repeat: bool,
-        lo_tmp: &mut Vec<F64>,
-        hi_tmp: &mut Vec<F64>,
     ) {
         let range = self.blocks.len();
         let rel = b - self.blocks.start;
@@ -840,8 +924,12 @@ impl ProjectionF128 {
                 if let Some(val) = self.dots[p] {
                     self.q[p * range + rel] = val;
                 } else if let Some(prev) = pending.take() {
-                    let (va, vb) =
-                        dot_base_f128_pair(&live.patterns[prev].low.turbo, &live.patterns[p].low.turbo, vals);
+                    let (va, vb) = dot_base_f128_planar_pair(
+                        &live.patterns[prev].low.turbo,
+                        &live.patterns[p].low.turbo,
+                        vals_lo,
+                        vals_hi,
+                    );
                     self.dots[prev] = Some(va);
                     self.q[prev * range + rel] = va;
                     self.dots[p] = Some(vb);
@@ -852,17 +940,17 @@ impl ProjectionF128 {
             }
         }
         if let Some(p) = pending {
-            let v = live.patterns[p].low.dot_f128(vals);
+            let v = live.patterns[p].low.dot_f128_planar(vals_lo, vals_hi);
             self.dots[p] = Some(v);
             self.q[p * range + rel] = v;
         }
         if !live.rings.is_empty() {
             match terms.low_vars {
-                6 => self.feed_rings::<8>(live, b, vals, is_repeat, lo_tmp, hi_tmp),
-                7 => self.feed_rings::<16>(live, b, vals, is_repeat, lo_tmp, hi_tmp),
-                8 => self.feed_rings::<32>(live, b, vals, is_repeat, lo_tmp, hi_tmp),
-                9 => self.feed_rings::<64>(live, b, vals, is_repeat, lo_tmp, hi_tmp),
-                _ => self.feed_rings::<128>(live, b, vals, is_repeat, lo_tmp, hi_tmp),
+                6 => self.feed_rings::<8>(live, b, vals_lo, vals_hi, is_repeat),
+                7 => self.feed_rings::<16>(live, b, vals_lo, vals_hi, is_repeat),
+                8 => self.feed_rings::<32>(live, b, vals_lo, vals_hi, is_repeat),
+                9 => self.feed_rings::<64>(live, b, vals_lo, vals_hi, is_repeat),
+                _ => self.feed_rings::<128>(live, b, vals_lo, vals_hi, is_repeat),
             }
         }
     }
@@ -871,15 +959,14 @@ impl ProjectionF128 {
         &mut self,
         live: &Live,
         b: usize,
-        vals: &[F128],
+        vals_lo: &[F64],
+        vals_hi: &[F64],
         is_repeat: bool,
-        lo_tmp: &mut Vec<F64>,
-        hi_tmp: &mut Vec<F64>,
     ) {
         if !is_repeat {
             self.flush_both_rings();
         }
-        let mut unpacked = false;
+        let mut transposed = false;
         let mut cols_lo = [[0u8; BF_ROWS]; CHUNKS];
         let mut cols_hi = [[0u8; BF_ROWS]; CHUNKS];
         for (((ring, fold_lo), fold_hi), mass) in live
@@ -895,19 +982,14 @@ impl ProjectionF128 {
             }
             *mass += e_hi;
             if fold_lo.is_none() {
-                if !unpacked {
-                    if lo_tmp.len() < vals.len() {
-                        lo_tmp.resize(vals.len(), F64::ZERO);
-                        hi_tmp.resize(vals.len(), F64::ZERO);
-                    }
-                    unpack_f128_limbs_avx512(vals, &mut lo_tmp[..vals.len()], &mut hi_tmp[..vals.len()]);
-                    for (col, group) in cols_lo.iter_mut().zip(lo_tmp[..vals.len()].as_chunks::<8>().0) {
+                if !transposed {
+                    for (col, group) in cols_lo.iter_mut().zip(vals_lo.as_chunks::<8>().0) {
                         bit_transpose_64bytes_avx512(group, col);
                     }
-                    for (col, group) in cols_hi.iter_mut().zip(hi_tmp[..vals.len()].as_chunks::<8>().0) {
+                    for (col, group) in cols_hi.iter_mut().zip(vals_hi.as_chunks::<8>().0) {
                         bit_transpose_64bytes_avx512(group, col);
                     }
-                    unpacked = true;
+                    transposed = true;
                 }
                 let mut flo = [F128::ZERO; BF_ROWS];
                 let mut fhi = [F128::ZERO; BF_ROWS];
@@ -1041,15 +1123,15 @@ impl Terms {
         rows
     }
 
-    /// Direct L1-hot `F128` projection for `write_pairs`: projects point patterns directly on `&[F128]`
-    /// via `dot_base_f128` (loading `TurboWeights8` ONCE per block, ZERO `limbs` unpack!), and only
-    /// unpacks a single `16 KiB` L1-hot block when a `Ring` claim is actually active (`e_hi[b] != 0`).
-    fn project_rows_f128<'m>(
+    /// Direct L1-hot planar `F128` projection for `write_pairs`: projects point patterns AND
+    /// ring-switch claims directly on planar `(lo, hi)` `&[F64]` slices with ZERO `vpermi2q`
+    /// deinterleaves and ZERO `unpack_f128_limbs_avx512` copies!
+    fn project_rows_f128_planar<'m>(
         &self,
         n_lanes: usize,
         slots: usize,
         live: impl Fn(usize, usize) -> &'m [bool] + Sync,
-        task: impl Fn(usize, std::ops::Range<usize>, &mut dyn FnMut(usize, usize, &[F128], bool)) + Sync,
+        task: impl Fn(usize, std::ops::Range<usize>, &mut dyn FnMut(usize, usize, &[F64], &[F64], bool)) + Sync,
     ) -> Vec<F128> {
         let n_terms = self.n_terms();
         let n_blocks = 1usize << (self.lane_vars - self.low_vars);
@@ -1061,16 +1143,14 @@ impl Terms {
             let blocks = k * per..((k + 1) * per).min(n_blocks);
             let lives: Vec<Live> = (0..slots).map(|slot| self.live(live(lane, slot))).collect();
             let mut projections: Vec<Option<ProjectionF128>> = (0..slots).map(|_| None).collect();
-            let mut lo_tmp = Vec::new();
-            let mut hi_tmp = Vec::new();
-            task(lane, blocks.clone(), &mut |slot, b, vals, is_repeat| {
+            task(lane, blocks.clone(), &mut |slot, b, vals_lo, vals_hi, is_repeat| {
                 let live = &lives[slot];
                 if live.patterns.is_empty() && live.rings.is_empty() {
                     return;
                 }
                 projections[slot]
                     .get_or_insert_with(|| ProjectionF128::new(live, blocks.clone()))
-                    .feed_block(self, live, b, vals, is_repeat, &mut lo_tmp, &mut hi_tmp);
+                    .feed_block_planar(self, live, b, vals_lo, vals_hi, is_repeat);
             });
             projections
                 .into_iter()
@@ -1231,35 +1311,57 @@ fn mul_x_block_f64(block: &[F64], first: usize, outside: impl Fn(usize) -> F64, 
     }
 }
 
-/// Direct AVX-512 `mul_x_block` for `F128`: **2 `VPCLMULQDQ` + 1 `reduce_halves512`** per 8 elements
-/// (halving both CLMULs and reductions by skipping odd lanes where `a[0] == F64::ONE`!).
-fn mul_x_block_f128(block: &[F128], first: usize, outside: impl Fn(usize) -> F128, out: &mut [F128]) {
+/// Zero-shuffle planar AVX-512 `mul_x_block` for `F128` (`(b_lo, b_hi) -> (out_lo, out_hi)`):
+/// **2 `VPCLMULQDQ` + 1 `reduce_halves512` + ZERO `vpermi2q`** per 8 elements!
+fn mul_x_block_f128_planar(
+    b_lo: &[F64],
+    b_hi: &[F64],
+    first: usize,
+    outside: impl Fn(usize) -> F128,
+    out_lo: &mut [F64],
+    out_hi: &mut [F64],
+) {
     use primitives::field::gf2_64x2::x86_64::reduce_halves512;
     let a = xmul_constants();
     unsafe {
-        let idx_even = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
-        let idx_odd = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
         let idx_sa = _mm512_setr_epi64(0, 0, 1, 2, 3, 4, 5, 6);
         let idx_sb = _mm512_setr_epi64(0, 1, 3, 3, 7, 5, 7, 7);
-        let idx_odds = _mm512_setr_epi64(1, 9, 3, 11, 5, 13, 7, 15);
-        let idx_0123 = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11);
-        let idx_4567 = _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15);
         let kv_base = _mm512_setr_epi64(0, 0, a[1].0 as i64, 0, a[2].0 as i64, 0, a[1].0 as i64, 0);
-        let b8 = block.as_chunks::<8>().0;
-        for (q, dst) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-            let (s0, t0) = s0_at(block, q, first, &outside);
-            let fp = b8[q].as_ptr().cast::<u64>();
-            let fv0 = _mm512_loadu_si512(fp.cast());
-            let fv1 = _mm512_loadu_si512(fp.add(8).cast());
-            let f_lo = _mm512_permutex2var_epi64(fv0, idx_even, fv1);
-            let f_hi = _mm512_permutex2var_epi64(fv0, idx_odd, fv1);
+        let n_chunks = b_lo.len() / 8;
+        let src_lo = b_lo.as_ptr().cast::<u64>();
+        let src_hi = b_hi.as_ptr().cast::<u64>();
+        let dst_lo = out_lo.as_mut_ptr().cast::<u64>();
+        let dst_hi = out_hi.as_mut_ptr().cast::<u64>();
+        for q in 0..n_chunks {
+            let (s0_lo, s0_hi, t0) = match (q, first) {
+                (0, 0) => (0u64, 0u64, 0usize),
+                (0, _) => {
+                    let t = first.trailing_zeros() as usize;
+                    let far = (1usize << t) - 1;
+                    let prev = outside(first - 1);
+                    let far_v = if far < b_lo.len() {
+                        F128::new(b_lo[far].0, b_hi[far].0)
+                    } else {
+                        outside(first + far)
+                    };
+                    let s = prev + far_v;
+                    (s.c0, s.c1, t)
+                }
+                _ => {
+                    let t = 3 + q.trailing_zeros() as usize;
+                    let far = 8 * q + (1 << t) - 1;
+                    ((b_lo[8 * q - 1] + b_lo[far]).0, (b_hi[8 * q - 1] + b_hi[far]).0, t)
+                }
+            };
+            let f_lo = _mm512_loadu_si512(src_lo.add(8 * q).cast());
+            let f_hi = _mm512_loadu_si512(src_hi.add(8 * q).cast());
             let sf_lo = _mm512_mask_set1_epi64(
                 _mm512_xor_si512(
                     _mm512_permutexvar_epi64(idx_sa, f_lo),
                     _mm512_permutexvar_epi64(idx_sb, f_lo),
                 ),
                 1,
-                s0.c0 as i64,
+                s0_lo as i64,
             );
             let sf_hi = _mm512_mask_set1_epi64(
                 _mm512_xor_si512(
@@ -1267,16 +1369,18 @@ fn mul_x_block_f128(block: &[F128], first: usize, outside: impl Fn(usize) -> F12
                     _mm512_permutexvar_epi64(idx_sb, f_hi),
                 ),
                 1,
-                s0.c1 as i64,
+                s0_hi as i64,
             );
             let kv = _mm512_mask_set1_epi64(kv_base, 1, a[t0].0 as i64);
             let p_lo = _mm512_clmulepi64_epi128::<0x00>(sf_lo, kv);
             let p_hi = _mm512_clmulepi64_epi128::<0x00>(sf_hi, kv);
+            // `evens` lanes are `[r_lo0, r_hi0, r_lo2, r_hi2, r_lo4, r_hi4, r_lo6, r_hi6]`.
             let evens = reduce_halves512(p_lo, p_hi);
-            let odds = _mm512_permutex2var_epi64(sf_lo, idx_odds, sf_hi);
-            let dp = dst.as_mut_ptr().cast::<u64>();
-            _mm512_storeu_si512(dp.cast(), _mm512_permutex2var_epi64(evens, idx_0123, odds));
-            _mm512_storeu_si512(dp.add(8).cast(), _mm512_permutex2var_epi64(evens, idx_4567, odds));
+            let evens_hi = _mm512_shuffle_epi32::<0x4E>(evens);
+            let res_lo = _mm512_mask_blend_epi64(0xAA, evens, sf_lo);
+            let res_hi = _mm512_mask_blend_epi64(0xAA, evens_hi, sf_hi);
+            _mm512_storeu_si512(dst_lo.add(8 * q).cast(), res_lo);
+            _mm512_storeu_si512(dst_hi.add(8 * q).cast(), res_hi);
         }
     }
 }
@@ -1374,9 +1478,99 @@ fn outside<T: Copy + Default>(lane: &[T]) -> impl Fn(usize) -> T + '_ {
     |c| lane.get(c).copied().unwrap_or_default()
 }
 
+const _: () = {
+    assert!(std::mem::size_of::<F128>() == 2 * std::mem::size_of::<F64>());
+    assert!(std::mem::align_of::<F128>() >= std::mem::align_of::<F64>());
+};
+
+/// Planar `(lo, hi)` storage inside a `Vec<F128>` allocation: each lane `i` occupies `2 * stride`
+/// `F64` words (`lo[0..len]` followed at `+stride` by `hi[0..len]`), with `stride = len.next_multiple_of(8)`
+/// so EVERY limb slice is 64-byte aligned for full-rate AVX-512 loads & `vmovntdq` streaming stores!
+///
+/// `FoldedStack` skips materializing the `208–416 MiB` Round-1 `f, g` pair buffers completely,
+/// recomputing Round 1 from the compact `F64` `stack` inside L1d during Round 2 (`-216–432 MiB`
+/// DRAM traffic and `-96–208 MiB` Peak RSS!).
 enum Pairs {
     Stack,
-    Stored { f: Vec<F128>, g: Vec<F128>, len: usize },
+    FoldedStack {
+        ch1: FoldChallenges,
+        cx1: [F128; 64],
+    },
+    Stored {
+        f: Vec<F128>,
+        g: Vec<F128>,
+        len: usize,
+        stride: usize,
+    },
+}
+
+#[inline(always)]
+fn planar_lane(buf: &[F128], i: usize, len: usize, stride: usize) -> Option<(&[F64], &[F64])> {
+    let words = primitives::cast_slice::<F128, F64>(buf);
+    let base = 2 * i * stride;
+    if base + 2 * stride <= words.len() {
+        Some((&words[base..base + len], &words[base + stride..base + stride + len]))
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn x_at_planar(lo: &[F64], hi: &[F64], c: usize) -> F128 {
+    let at = |idx: usize| -> F128 {
+        if idx < lo.len() {
+            F128::new(lo[idx].0, hi[idx].0)
+        } else {
+            F128::ZERO
+        }
+    };
+    if c == 0 {
+        return F128::ZERO;
+    }
+    let prev = at(c - 1);
+    if c & 1 == 1 {
+        prev + at(c)
+    } else {
+        let tz = c.trailing_zeros() as usize;
+        let far = at(c + (1 << tz) - 1);
+        (prev + far).mul_base(xmul_constants()[tz])
+    }
+}
+
+struct R1Stage {
+    f_lo: Vec<MaybeUninit<F64>>,
+    f_hi: Vec<MaybeUninit<F64>>,
+    g_lo: Vec<MaybeUninit<F64>>,
+    g_hi: Vec<MaybeUninit<F64>>,
+    zeros: Vec<F64>,
+}
+
+impl R1Stage {
+    fn new() -> Self {
+        Self {
+            f_lo: Vec::new(),
+            f_hi: Vec::new(),
+            g_lo: Vec::new(),
+            g_hi: Vec::new(),
+            zeros: Vec::new(),
+        }
+    }
+
+    fn prepare(&mut self, n: usize, need_zeros: bool) {
+        if self.f_lo.len() < n {
+            self.f_lo.resize(n, MaybeUninit::uninit());
+            self.f_hi.resize(n, MaybeUninit::uninit());
+            self.g_lo.resize(n, MaybeUninit::uninit());
+            self.g_hi.resize(n, MaybeUninit::uninit());
+        }
+        if need_zeros && self.zeros.len() < n {
+            self.zeros.resize(n, F64::ZERO);
+        }
+    }
+}
+
+thread_local! {
+    static TLS_R1_STAGE: RefCell<R1Stage> = RefCell::new(R1Stage::new());
 }
 
 struct Folded<'a> {
@@ -1392,19 +1586,32 @@ impl Folded<'_> {
     fn count(&self) -> usize {
         match self.pairs {
             Pairs::Stack => self.n_stack.div_ceil(2),
-            Pairs::Stored { f, len, .. } => f.len() / len,
+            Pairs::FoldedStack { .. } => self.n_stack.div_ceil(2).div_ceil(2),
+            Pairs::Stored { f, stride, .. } => f.len() / stride,
         }
     }
 
     fn len(&self) -> usize {
         1 + match self.pairs {
             Pairs::Stack => self.lane_block,
+            Pairs::FoldedStack { .. } => 1 + self.lane_block,
             Pairs::Stored { len, .. } => *len,
         }
     }
 
     fn stack_lane(&self, l: usize) -> Option<&[F64]> {
         (l < self.n_stack).then(|| &self.stack[l * self.lane_block..(l + 1) * self.lane_block])
+    }
+
+    #[inline(always)]
+    fn at_r1(&self, ch1: FoldChallenges, l: usize, c: usize) -> F128 {
+        if c > self.lane_block {
+            return F128::ZERO;
+        }
+        self.stack_lane(2 * l).map_or(F128::ZERO, |f| {
+            let g = self.stack_lane(2 * l + 1).map_or(F64::ZERO, |g| outside(g)(c));
+            F128::from(g) + ch1.alpha.mul_base(outside(f)(c)) + ch1.beta.mul_base(x_at(f, c))
+        })
     }
 
     fn at(&self, i: usize, c: usize) -> F128 {
@@ -1414,20 +1621,184 @@ impl Folded<'_> {
                 let g = self.stack_lane(2 * i + 1).map_or(F64::ZERO, |g| outside(g)(c));
                 F128::from(g) + alpha.mul_base(outside(f)(c)) + beta.mul_base(x_at(f, c))
             }),
-            Pairs::Stored { f, g, len } => match (f.get(i * len..(i + 1) * len), g.get(i * len..(i + 1) * len)) {
-                (Some(f), Some(g)) => outside(g)(c) + alpha * outside(f)(c) + beta * x_at(f, c),
+            Pairs::FoldedStack { ch1, .. } => {
+                let f_at = |idx: usize| self.at_r1(*ch1, 2 * i, idx);
+                let g_at = |idx: usize| self.at_r1(*ch1, 2 * i + 1, idx);
+                let xf = if c == 0 {
+                    F128::ZERO
+                } else if c & 1 == 1 {
+                    f_at(c - 1) + f_at(c)
+                } else {
+                    let tz = c.trailing_zeros() as usize;
+                    (f_at(c - 1) + f_at(c + (1 << tz) - 1)).mul_base(xmul_constants()[tz])
+                };
+                g_at(c) + alpha * f_at(c) + beta * xf
+            }
+            Pairs::Stored { f, g, len, stride } => match (
+                planar_lane(f, i, *len, *stride),
+                planar_lane(g, i, *len, *stride),
+            ) {
+                (Some((flo, fhi)), Some((glo, ghi))) => {
+                    let gv = if c < *len { F128::new(glo[c].0, ghi[c].0) } else { F128::ZERO };
+                    let fv = if c < *len { F128::new(flo[c].0, fhi[c].0) } else { F128::ZERO };
+                    gv + alpha * fv + beta * x_at_planar(flo, fhi, c)
+                }
                 _ => F128::ZERO,
             },
         }
     }
 
-    /// Direct AVX-512 `folded.block` with precomputed constant `cx` ZMMs (lane-0 masked update)
-    /// and direct interleaved stores (ZERO `cx_arr` deinterleaves or stack array copies!).
-    fn block<'o>(&self, i: usize, first: usize, out: &'o mut [MaybeUninit<F128>]) -> &'o mut [F128] {
-        use primitives::field::gf2_64x2::x86_64::reduce_halves512;
-        let n = out.len();
+    /// Core AVX-512 planar `F128` fold kernel shared by `Pairs::Stored` and `Pairs::FoldedStack`!
+    #[allow(clippy::too_many_arguments)]
+    fn fold_planar_f128_slice(
+        &self,
+        fb_lo: &[F64],
+        fb_hi: &[F64],
+        gb_lo: &[F64],
+        gb_hi: &[F64],
+        first: usize,
+        s0_zero: impl Fn(usize, usize) -> (F64, F64),
+        out_lo: &mut [MaybeUninit<F64>],
+        out_hi: &mut [MaybeUninit<F64>],
+    ) {
+        use primitives::field::gf2_64x2::x86_64::{reduce_halves512, times_x512};
+        let n = out_lo.len();
+        let n_chunks = n / 8;
         let alpha = self.ch.alpha;
-        let eights = out.as_chunks_mut::<8>().0;
+        let fp_lo = fb_lo.as_ptr().cast::<u64>();
+        let fp_hi = fb_hi.as_ptr().cast::<u64>();
+        let gp_lo = gb_lo.as_ptr().cast::<u64>();
+        let gp_hi = gb_hi.as_ptr().cast::<u64>();
+        let dst_lo = out_lo.as_mut_ptr().cast::<u64>();
+        let dst_hi = out_hi.as_mut_ptr().cast::<u64>();
+        unsafe {
+            let a0 = _mm512_set1_epi64(alpha.c0 as i64);
+            let a1 = _mm512_set1_epi64(alpha.c1 as i64);
+            let a01 = _mm512_set1_epi64((alpha.c0 ^ alpha.c1) as i64);
+            let cx_base_lo = _mm512_setr_epi64(
+                0,
+                self.cx[0].c0 as i64,
+                self.cx[1].c0 as i64,
+                self.cx[0].c0 as i64,
+                self.cx[2].c0 as i64,
+                self.cx[0].c0 as i64,
+                self.cx[1].c0 as i64,
+                self.cx[0].c0 as i64,
+            );
+            let cx_base_hi = _mm512_setr_epi64(
+                0,
+                self.cx[0].c1 as i64,
+                self.cx[1].c1 as i64,
+                self.cx[0].c1 as i64,
+                self.cx[2].c1 as i64,
+                self.cx[0].c1 as i64,
+                self.cx[1].c1 as i64,
+                self.cx[0].c1 as i64,
+            );
+            let cx_base_s = _mm512_xor_si512(cx_base_lo, cx_base_hi);
+            let idx_sa = _mm512_setr_epi64(0, 0, 1, 2, 3, 4, 5, 6);
+            let idx_sb = _mm512_setr_epi64(0, 1, 3, 3, 7, 5, 7, 7);
+            for q in 0..n_chunks {
+                let (s0_lo, s0_hi, t0) = match (q, first) {
+                    (0, 0) => (F64::ZERO, F64::ZERO, 0),
+                    (0, _) => {
+                        let t = first.trailing_zeros() as usize;
+                        let far = (1usize << t) - 1;
+                        let (lo, hi) = s0_zero(first, far);
+                        (lo, hi, t)
+                    }
+                    _ => {
+                        let t = 3 + q.trailing_zeros() as usize;
+                        let far = 8 * q + (1 << t) - 1;
+                        (fb_lo[8 * q - 1] + fb_lo[far], fb_hi[8 * q - 1] + fb_hi[far], t)
+                    }
+                };
+                let fl = _mm512_loadu_si512(fp_lo.add(8 * q).cast());
+                let fh = _mm512_loadu_si512(fp_hi.add(8 * q).cast());
+                let fs = _mm512_xor_si512(fl, fh);
+
+                let sf_lo = _mm512_mask_set1_epi64(
+                    _mm512_xor_si512(
+                        _mm512_permutexvar_epi64(idx_sa, fl),
+                        _mm512_permutexvar_epi64(idx_sb, fl),
+                    ),
+                    1,
+                    s0_lo.0 as i64,
+                );
+                let sf_hi = _mm512_mask_set1_epi64(
+                    _mm512_xor_si512(
+                        _mm512_permutexvar_epi64(idx_sa, fh),
+                        _mm512_permutexvar_epi64(idx_sb, fh),
+                    ),
+                    1,
+                    s0_hi.0 as i64,
+                );
+                let sf_s = _mm512_xor_si512(sf_lo, sf_hi);
+
+                let c0 = self.cx[t0].c0;
+                let c1 = self.cx[t0].c1;
+                let cxl = _mm512_mask_set1_epi64(cx_base_lo, 1, c0 as i64);
+                let cxh = _mm512_mask_set1_epi64(cx_base_hi, 1, c1 as i64);
+                let cxs = _mm512_mask_set1_epi64(cx_base_s, 1, (c0 ^ c1) as i64);
+
+                let p0_e = _mm512_xor_si512(
+                    _mm512_clmulepi64_epi128::<0x00>(a0, fl),
+                    _mm512_clmulepi64_epi128::<0x00>(cxl, sf_lo),
+                );
+                let p0_o = _mm512_xor_si512(
+                    _mm512_clmulepi64_epi128::<0x11>(a0, fl),
+                    _mm512_clmulepi64_epi128::<0x11>(cxl, sf_lo),
+                );
+                let p1_e = _mm512_xor_si512(
+                    _mm512_clmulepi64_epi128::<0x00>(a1, fh),
+                    _mm512_clmulepi64_epi128::<0x00>(cxh, sf_hi),
+                );
+                let p1_o = _mm512_xor_si512(
+                    _mm512_clmulepi64_epi128::<0x11>(a1, fh),
+                    _mm512_clmulepi64_epi128::<0x11>(cxh, sf_hi),
+                );
+                let pm_e = _mm512_xor_si512(
+                    _mm512_clmulepi64_epi128::<0x00>(a01, fs),
+                    _mm512_clmulepi64_epi128::<0x00>(cxs, sf_s),
+                );
+                let pm_o = _mm512_xor_si512(
+                    _mm512_clmulepi64_epi128::<0x11>(a01, fs),
+                    _mm512_clmulepi64_epi128::<0x11>(cxs, sf_s),
+                );
+
+                let d0_e = _mm512_xor_si512(p0_e, p1_e);
+                let d0_o = _mm512_xor_si512(p0_o, p1_o);
+                let d1_e = _mm512_ternarylogic_epi64::<0x96>(pm_e, d0_e, times_x512(p1_e));
+                let d1_o = _mm512_ternarylogic_epi64::<0x96>(pm_o, d0_o, times_x512(p1_o));
+
+                let r0 = reduce_halves512(d0_e, d0_o);
+                let r1 = reduce_halves512(d1_e, d1_o);
+
+                let gl = _mm512_loadu_si512(gp_lo.add(8 * q).cast());
+                let gh = _mm512_loadu_si512(gp_hi.add(8 * q).cast());
+                _mm512_storeu_si512(dst_lo.add(8 * q).cast(), _mm512_xor_si512(gl, r0));
+                _mm512_storeu_si512(dst_hi.add(8 * q).cast(), _mm512_xor_si512(gh, r1));
+            }
+        }
+    }
+
+    /// Zero-shuffle planar AVX-512 `folded.block_planar`: writes `c0` limbs to `out_lo` and `c1`
+    /// limbs to `out_hi` with **ZERO `vpermi2q` shuffles** on `Pairs::Stack`, `Pairs::FoldedStack`,
+    /// and `Pairs::Stored`!
+    fn block_planar<'o>(
+        &self,
+        i: usize,
+        first: usize,
+        out_lo: &'o mut [MaybeUninit<F64>],
+        out_hi: &'o mut [MaybeUninit<F64>],
+    ) -> (&'o mut [F64], &'o mut [F64]) {
+        use primitives::field::gf2_64x2::x86_64::reduce_halves512;
+        let n = out_lo.len();
+        debug_assert_eq!(out_hi.len(), n);
+        let alpha = self.ch.alpha;
+        let n_chunks = n / 8;
+        let dst_lo = out_lo.as_mut_ptr().cast::<u64>();
+        let dst_hi = out_hi.as_mut_ptr().cast::<u64>();
         match self.pairs {
             Pairs::Stack => {
                 let f = self.stack_lane(2 * i).expect("first lane");
@@ -1458,12 +1829,10 @@ impl Folded<'_> {
                         self.cx[1].c1 as i64,
                         self.cx[0].c1 as i64,
                     );
-                    let idx_lo = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
-                    let idx_hi = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
                     let idx_sa = _mm512_setr_epi64(0, 0, 1, 2, 3, 4, 5, 6);
                     let idx_sb = _mm512_setr_epi64(0, 1, 3, 3, 7, 5, 7, 7);
                     if let Some(g8) = g {
-                        for (q, o) in eights.iter_mut().enumerate() {
+                        for q in 0..n_chunks {
                             let (s0, t0) = s0_at(fb, q, first, outside(f));
                             let fv = _mm512_loadu_si512(f8[q].as_ptr().cast());
                             let sf_raw = _mm512_xor_si512(
@@ -1492,12 +1861,11 @@ impl Folded<'_> {
                             );
                             let r0 = _mm512_xor_si512(reduce_halves512(lo_e, lo_o), gv);
                             let r1 = reduce_halves512(hi_e, hi_o);
-                            let dst = o.as_mut_ptr().cast::<u64>();
-                            _mm512_storeu_si512(dst.cast(), _mm512_permutex2var_epi64(r0, idx_lo, r1));
-                            _mm512_storeu_si512(dst.add(8).cast(), _mm512_permutex2var_epi64(r0, idx_hi, r1));
+                            _mm512_storeu_si512(dst_lo.add(8 * q).cast(), r0);
+                            _mm512_storeu_si512(dst_hi.add(8 * q).cast(), r1);
                         }
                     } else {
-                        for (q, o) in eights.iter_mut().enumerate() {
+                        for q in 0..n_chunks {
                             let (s0, t0) = s0_at(fb, q, first, outside(f));
                             let fv = _mm512_loadu_si512(f8[q].as_ptr().cast());
                             let sf_raw = _mm512_xor_si512(
@@ -1525,123 +1893,103 @@ impl Folded<'_> {
                             );
                             let r0 = reduce_halves512(lo_e, lo_o);
                             let r1 = reduce_halves512(hi_e, hi_o);
-                            let dst = o.as_mut_ptr().cast::<u64>();
-                            _mm512_storeu_si512(dst.cast(), _mm512_permutex2var_epi64(r0, idx_lo, r1));
-                            _mm512_storeu_si512(dst.add(8).cast(), _mm512_permutex2var_epi64(r0, idx_hi, r1));
+                            _mm512_storeu_si512(dst_lo.add(8 * q).cast(), r0);
+                            _mm512_storeu_si512(dst_hi.add(8 * q).cast(), r1);
                         }
                     }
                 }
             }
-            Pairs::Stored { f, g, len } => {
-                use primitives::field::gf2_64x2::x86_64::times_x512;
-                let (f, g) = (&f[i * len..(i + 1) * len], &g[i * len..(i + 1) * len]);
-                let fb = &f[first..first + n];
-                let (f8, g8) = (fb.as_chunks::<8>().0, g[first..first + n].as_chunks::<8>().0);
-                unsafe {
-                    let a0 = _mm512_set1_epi64(alpha.c0 as i64);
-                    let a1 = _mm512_set1_epi64(alpha.c1 as i64);
-                    let a01 = _mm512_set1_epi64((alpha.c0 ^ alpha.c1) as i64);
-                    let cx_base_lo = _mm512_setr_epi64(
-                        0,
-                        self.cx[0].c0 as i64,
-                        self.cx[1].c0 as i64,
-                        self.cx[0].c0 as i64,
-                        self.cx[2].c0 as i64,
-                        self.cx[0].c0 as i64,
-                        self.cx[1].c0 as i64,
-                        self.cx[0].c0 as i64,
+            Pairs::FoldedStack { ch1, cx1 } => {
+                let r1_view = Folded {
+                    pairs: &Pairs::Stack,
+                    stack: self.stack,
+                    lane_block: self.lane_block,
+                    n_stack: self.n_stack,
+                    ch: *ch1,
+                    cx: *cx1,
+                };
+                let has_g = 2 * i + 1 < r1_view.count();
+                TLS_R1_STAGE.with(|cell| {
+                    let mut st = cell.borrow_mut();
+                    st.prepare(n, !has_g);
+                    let R1Stage {
+                        f_lo,
+                        f_hi,
+                        g_lo,
+                        g_hi,
+                        zeros,
+                    } = &mut *st;
+                    let (fb_lo, fb_hi) = r1_view.block_planar(2 * i, first, &mut f_lo[..n], &mut f_hi[..n]);
+                    let (gb_lo, gb_hi): (&[F64], &[F64]) = if has_g {
+                        let (lo, hi) = r1_view.block_planar(2 * i + 1, first, &mut g_lo[..n], &mut g_hi[..n]);
+                        (lo, hi)
+                    } else {
+                        (&zeros[..n], &zeros[..n])
+                    };
+                    self.fold_planar_f128_slice(
+                        fb_lo,
+                        fb_hi,
+                        gb_lo,
+                        gb_hi,
+                        first,
+                        |first, far| {
+                            let prev = self.at_r1(*ch1, 2 * i, first - 1);
+                            let far_v = if far < n {
+                                F128::new(fb_lo[far].0, fb_hi[far].0)
+                            } else {
+                                self.at_r1(*ch1, 2 * i, first + far)
+                            };
+                            let s = prev + far_v;
+                            (F64(s.c0), F64(s.c1))
+                        },
+                        out_lo,
+                        out_hi,
                     );
-                    let cx_base_hi = _mm512_setr_epi64(
-                        0,
-                        self.cx[0].c1 as i64,
-                        self.cx[1].c1 as i64,
-                        self.cx[0].c1 as i64,
-                        self.cx[2].c1 as i64,
-                        self.cx[0].c1 as i64,
-                        self.cx[1].c1 as i64,
-                        self.cx[0].c1 as i64,
-                    );
-                    let cx_base_s = _mm512_xor_si512(cx_base_lo, cx_base_hi);
-                    let idx_even = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
-                    let idx_odd = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
-                    let idx_lo = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
-                    let idx_hi = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
-                    let idx_sa = _mm512_setr_epi64(0, 0, 1, 2, 3, 4, 5, 6);
-                    let idx_sb = _mm512_setr_epi64(0, 1, 3, 3, 7, 5, 7, 7);
-                    for (q, o) in eights.iter_mut().enumerate() {
-                        let (s0, t0) = s0_at(fb, q, first, outside(f));
-                        let fp = f8[q].as_ptr().cast::<u64>();
-                        let fv0 = _mm512_loadu_si512(fp.cast());
-                        let fv1 = _mm512_loadu_si512(fp.add(8).cast());
-                        let f_lo = _mm512_permutex2var_epi64(fv0, idx_even, fv1);
-                        let f_hi = _mm512_permutex2var_epi64(fv0, idx_odd, fv1);
-                        let f_s = _mm512_xor_si512(f_lo, f_hi);
+                });
+            }
+            Pairs::Stored { f, g, len, stride } => {
+                let (f_lo, f_hi) = planar_lane(f, i, *len, *stride).expect("stored f lane");
+                let (g_lo, g_hi) = planar_lane(g, i, *len, *stride).expect("stored g lane");
+                let (fb_lo, fb_hi) = (&f_lo[first..first + n], &f_hi[first..first + n]);
+                let (gb_lo, gb_hi) = (&g_lo[first..first + n], &g_hi[first..first + n]);
+                self.fold_planar_f128_slice(
+                    fb_lo,
+                    fb_hi,
+                    gb_lo,
+                    gb_hi,
+                    first,
+                    |first, far| {
+                        let lo = f_lo.get(first - 1).copied().unwrap_or(F64::ZERO)
+                            + f_lo.get(first + far).copied().unwrap_or(F64::ZERO);
+                        let hi = f_hi.get(first - 1).copied().unwrap_or(F64::ZERO)
+                            + f_hi.get(first + far).copied().unwrap_or(F64::ZERO);
+                        (lo, hi)
+                    },
+                    out_lo,
+                    out_hi,
+                );
+            }
+        }
+        unsafe { (out_lo.assume_init_mut(), out_hi.assume_init_mut()) }
+    }
 
-                        let sf_lo_raw = _mm512_xor_si512(
-                            _mm512_permutexvar_epi64(idx_sa, f_lo),
-                            _mm512_permutexvar_epi64(idx_sb, f_lo),
-                        );
-                        let sf_hi_raw = _mm512_xor_si512(
-                            _mm512_permutexvar_epi64(idx_sa, f_hi),
-                            _mm512_permutexvar_epi64(idx_sb, f_hi),
-                        );
-                        let sf_lo = _mm512_mask_set1_epi64(sf_lo_raw, 1, s0.c0 as i64);
-                        let sf_hi = _mm512_mask_set1_epi64(sf_hi_raw, 1, s0.c1 as i64);
-                        let sf_s = _mm512_xor_si512(sf_lo, sf_hi);
-
-                        let c0 = self.cx[t0].c0;
-                        let c1 = self.cx[t0].c1;
-                        let cxl = _mm512_mask_set1_epi64(cx_base_lo, 1, c0 as i64);
-                        let cxh = _mm512_mask_set1_epi64(cx_base_hi, 1, c1 as i64);
-                        let cxs = _mm512_mask_set1_epi64(cx_base_s, 1, (c0 ^ c1) as i64);
-
-                        let p0_e = _mm512_xor_si512(
-                            _mm512_clmulepi64_epi128::<0x00>(a0, f_lo),
-                            _mm512_clmulepi64_epi128::<0x00>(cxl, sf_lo),
-                        );
-                        let p0_o = _mm512_xor_si512(
-                            _mm512_clmulepi64_epi128::<0x11>(a0, f_lo),
-                            _mm512_clmulepi64_epi128::<0x11>(cxl, sf_lo),
-                        );
-                        let p1_e = _mm512_xor_si512(
-                            _mm512_clmulepi64_epi128::<0x00>(a1, f_hi),
-                            _mm512_clmulepi64_epi128::<0x00>(cxh, sf_hi),
-                        );
-                        let p1_o = _mm512_xor_si512(
-                            _mm512_clmulepi64_epi128::<0x11>(a1, f_hi),
-                            _mm512_clmulepi64_epi128::<0x11>(cxh, sf_hi),
-                        );
-                        let pm_e = _mm512_xor_si512(
-                            _mm512_clmulepi64_epi128::<0x00>(a01, f_s),
-                            _mm512_clmulepi64_epi128::<0x00>(cxs, sf_s),
-                        );
-                        let pm_o = _mm512_xor_si512(
-                            _mm512_clmulepi64_epi128::<0x11>(a01, f_s),
-                            _mm512_clmulepi64_epi128::<0x11>(cxs, sf_s),
-                        );
-
-                        let d0_e = _mm512_xor_si512(p0_e, p1_e);
-                        let d0_o = _mm512_xor_si512(p0_o, p1_o);
-                        let d1_e = _mm512_ternarylogic_epi64::<0x96>(pm_e, d0_e, times_x512(p1_e));
-                        let d1_o = _mm512_ternarylogic_epi64::<0x96>(pm_o, d0_o, times_x512(p1_o));
-
-                        let r0 = reduce_halves512(d0_e, d0_o);
-                        let r1 = reduce_halves512(d1_e, d1_o);
-
-                        let gp = g8[q].as_ptr().cast::<u64>();
-                        let gv0 = _mm512_loadu_si512(gp.cast());
-                        let gv1 = _mm512_loadu_si512(gp.add(8).cast());
-                        let dst = o.as_mut_ptr().cast::<u64>();
-                        _mm512_storeu_si512(
-                            dst.cast(),
-                            _mm512_xor_si512(gv0, _mm512_permutex2var_epi64(r0, idx_lo, r1)),
-                        );
-                        _mm512_storeu_si512(
-                            dst.add(8).cast(),
-                            _mm512_xor_si512(gv1, _mm512_permutex2var_epi64(r0, idx_hi, r1)),
-                        );
-                    }
-                }
+    /// Final interleaved `F128` materialization for `LaneRoundsTurbo::finish` (1 single lane).
+    fn block_interleaved<'o>(&self, i: usize, first: usize, out: &'o mut [MaybeUninit<F128>]) -> &'o mut [F128] {
+        let n = out.len();
+        let mut lo_buf = vec![MaybeUninit::<F64>::uninit(); n];
+        let mut hi_buf = vec![MaybeUninit::<F64>::uninit(); n];
+        let (lo, hi) = self.block_planar(i, first, &mut lo_buf, &mut hi_buf);
+        unsafe {
+            let idx_lo = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
+            let idx_hi = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
+            let sl = lo.as_ptr().cast::<u64>();
+            let sh = hi.as_ptr().cast::<u64>();
+            let dst = out.as_mut_ptr().cast::<u64>();
+            for q in 0..n / 8 {
+                let r0 = _mm512_loadu_si512(sl.add(8 * q).cast());
+                let r1 = _mm512_loadu_si512(sh.add(8 * q).cast());
+                _mm512_storeu_si512(dst.add(16 * q).cast(), _mm512_permutex2var_epi64(r0, idx_lo, r1));
+                _mm512_storeu_si512(dst.add(16 * q + 8).cast(), _mm512_permutex2var_epi64(r0, idx_hi, r1));
             }
         }
         unsafe { out.assume_init_mut() }
@@ -1662,69 +2010,47 @@ struct LaneRoundsTurbo {
     round: usize,
 }
 
-/// Thread-local L2-hot scratch for `LaneRoundsTurbo::write_pairs`, avoiding ~250 MiB of per-round
-/// heap allocation & zero-initialization across parallel tasks!
+/// Thread-local L1d-hot planar scratch for `LaneRoundsTurbo::write_pairs` (ZERO `vpermi2q`!).
 struct WritePairsScratch {
-    sa: Vec<MaybeUninit<F128>>,
-    sb: Vec<MaybeUninit<F128>>,
-    xf: Vec<F128>,
-    zeros: Vec<F128>,
+    sa_lo: Vec<MaybeUninit<F64>>,
+    sa_hi: Vec<MaybeUninit<F64>>,
+    sb_lo: Vec<MaybeUninit<F64>>,
+    sb_hi: Vec<MaybeUninit<F64>>,
+    xf_lo: Vec<F64>,
+    xf_hi: Vec<F64>,
+    zeros: Vec<F64>,
 }
 
 impl WritePairsScratch {
     fn new() -> Self {
         Self {
-            sa: Vec::new(),
-            sb: Vec::new(),
-            xf: Vec::new(),
+            sa_lo: Vec::new(),
+            sa_hi: Vec::new(),
+            sb_lo: Vec::new(),
+            sb_hi: Vec::new(),
+            xf_lo: Vec::new(),
+            xf_hi: Vec::new(),
             zeros: Vec::new(),
         }
     }
 
     fn prepare(&mut self, block: usize, need_zeros: bool) {
-        if self.sa.len() < block {
-            self.sa.resize(block, MaybeUninit::uninit());
-            self.sb.resize(block, MaybeUninit::uninit());
-            self.xf.resize(block, F128::ZERO);
+        if self.sa_lo.len() < block {
+            self.sa_lo.resize(block, MaybeUninit::uninit());
+            self.sa_hi.resize(block, MaybeUninit::uninit());
+            self.sb_lo.resize(block, MaybeUninit::uninit());
+            self.sb_hi.resize(block, MaybeUninit::uninit());
+            self.xf_lo.resize(block, F64::ZERO);
+            self.xf_hi.resize(block, F64::ZERO);
         }
         if need_zeros && self.zeros.len() < block {
-            self.zeros.resize(block, F128::ZERO);
+            self.zeros.resize(block, F64::ZERO);
         }
     }
 }
 
 thread_local! {
     static TLS_WRITE_PAIRS: RefCell<WritePairsScratch> = RefCell::new(WritePairsScratch::new());
-}
-
-/// Vectorized AVX-512 `[lo, hi]` deinterleave of `F128` slices into two `F64` slices (`8 × F128` per iter).
-#[inline(always)]
-fn unpack_f128_limbs_avx512(values: &[F128], lo_out: &mut [F64], hi_out: &mut [F64]) {
-    let n = values.len();
-    debug_assert!(lo_out.len() >= n && hi_out.len() >= n);
-    let mut i = 0usize;
-    unsafe {
-        let idx_lo = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
-        let idx_hi = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
-        let src = values.as_ptr().cast::<u64>();
-        let d_lo = lo_out.as_mut_ptr().cast::<u64>();
-        let d_hi = hi_out.as_mut_ptr().cast::<u64>();
-        while i + 8 <= n {
-            let v0 = _mm512_loadu_si512(src.add(2 * i).cast());
-            let v1 = _mm512_loadu_si512(src.add(2 * i + 8).cast());
-            let lo = _mm512_permutex2var_epi64(v0, idx_lo, v1);
-            let hi = _mm512_permutex2var_epi64(v0, idx_hi, v1);
-            _mm512_storeu_si512(d_lo.add(i).cast(), lo);
-            _mm512_storeu_si512(d_hi.add(i).cast(), hi);
-            i += 8;
-        }
-    }
-    while i < n {
-        let [l, h] = values[i].to_limbs();
-        lo_out[i] = F64(l);
-        hi_out[i] = F64(h);
-        i += 1;
-    }
 }
 
 impl LaneRoundsTurbo {
@@ -1812,6 +2138,113 @@ impl LaneRoundsTurbo {
         rows.chunks_exact(nt).skip(1).step_by(4).flatten().copied().collect()
     }
 
+    /// Zero-write Round-1 projection: projects `Pairs::Stack` in L1d WITHOUT allocating or writing
+    /// the `208–416 MiB` `f, g` DRAM buffers! Returns `Pairs::FoldedStack` so Round 2 fuses the
+    /// `r1 + r2` folds directly from the compact `F64` `stack` in L1d!
+    fn project_folded_stack(
+        &self,
+        folded: &Folded,
+        needs: &[bool],
+        fresh: &[bool],
+    ) -> (Pairs, Vec<F128>, Vec<(usize, F128)>) {
+        let (nt, terms) = (self.n_terms, &self.terms);
+        let count = folded.count();
+        let n_pairs = count.div_ceil(2);
+        let (low, block) = (terms.low_vars, 1usize << terms.low_vars);
+        let (group, head) = (1usize << (self.round - 1), self.round);
+        const F128_SLOTS: usize = 3;
+        let live = |m: usize, slot: usize| match slot {
+            0 => &needs[m * nt..][..nt],
+            1 => &fresh[2 * m * nt..][..nt],
+            _ => &fresh[(2 * m + 1) * nt..][..nt],
+        };
+        let rows = terms.project_rows_f128_planar(n_pairs, F128_SLOTS, live, |m, blocks, feed| {
+            let active = [0, 1, 2].map(|slot| live(m, slot).contains(&true));
+            if !active[0] && !active[1] && !active[2] {
+                return;
+            }
+            let need_zeros = 2 * m + 1 >= count;
+            TLS_WRITE_PAIRS.with(|cell| {
+                let mut sc = cell.borrow_mut();
+                sc.prepare(block, need_zeros);
+                let stacked = 2 * m * group..((2 * m + 1) * group).min(self.n_stack);
+                let repeats = |b: usize| {
+                    head <= HEAD
+                        && stacked
+                            .clone()
+                            .all(|l| terms.lane_repeats(l, b..b + 1).first() == Some(&true))
+                };
+                let mut last: Option<(F128, [F64; HEAD], [F64; HEAD])> = None;
+                for b in blocks {
+                    let first = b << low;
+                    let WritePairsScratch {
+                        sa_lo,
+                        sa_hi,
+                        sb_lo,
+                        sb_hi,
+                        xf_lo,
+                        xf_hi,
+                        zeros,
+                    } = &mut *sc;
+                    if active[0] || active[1] {
+                        let (pa_lo, pa_hi) =
+                            folded.block_planar(2 * m, first, &mut sa_lo[..block], &mut sa_hi[..block]);
+                        if active[0] {
+                            let out_fn = |c: usize| match last {
+                                Some((before, _, _)) if c + 1 == first => before,
+                                _ => folded.at(2 * m, c),
+                            };
+                            mul_x_block_f128_planar(
+                                pa_lo,
+                                pa_hi,
+                                first,
+                                out_fn,
+                                &mut xf_lo[..block],
+                                &mut xf_hi[..block],
+                            );
+                            let w_lo: [F64; HEAD] = xf_lo[..HEAD].try_into().unwrap();
+                            let w_hi: [F64; HEAD] = xf_hi[..HEAD].try_into().unwrap();
+                            let is_rep = last.is_some_and(|(_, ll, lh)| ll == w_lo && lh == w_hi) && repeats(b);
+                            last = Some((F128::new(pa_lo[block - 1].0, pa_hi[block - 1].0), w_lo, w_hi));
+                            feed(0, b, &xf_lo[..block], &xf_hi[..block], is_rep);
+                        }
+                        if active[1] {
+                            feed(1, b, pa_lo, pa_hi, false);
+                        }
+                    }
+                    if active[2] {
+                        let (pb_lo, pb_hi): (&[F64], &[F64]) = if need_zeros {
+                            (&zeros[..block], &zeros[..block])
+                        } else {
+                            let (lo, hi) =
+                                folded.block_planar(2 * m + 1, first, &mut sb_lo[..block], &mut sb_hi[..block]);
+                            (lo, hi)
+                        };
+                        feed(2, b, pb_lo, pb_hi, false);
+                    }
+                }
+            });
+        });
+        let pxf = (0..n_pairs * nt)
+            .map(|i| rows[(i / nt * F128_SLOTS) * nt + (i % nt)])
+            .collect();
+        let own = (0..fresh.len())
+            .filter(|&i| fresh[i])
+            .map(|i| {
+                let (l, t) = (i / nt, i % nt);
+                (i, rows[(l / 2 * F128_SLOTS + 1 + (l % 2)) * nt + t])
+            })
+            .collect();
+        (
+            Pairs::FoldedStack {
+                ch1: folded.ch,
+                cx1: folded.cx,
+            },
+            pxf,
+            own,
+        )
+    }
+
     fn write_pairs(
         &self,
         folded: &Folded,
@@ -1822,23 +2255,25 @@ impl LaneRoundsTurbo {
     ) -> (Pairs, Vec<F128>, Vec<(usize, F128)>) {
         let (nt, lb, terms) = (self.n_terms, self.lane_block, &self.terms);
         let (count, len) = (folded.count(), folded.len());
+        let stride = len.next_multiple_of(8);
         let n_pairs = count.div_ceil(2);
         let (low, block) = (terms.low_vars, 1usize << terms.low_vars);
         let (group, head) = (1usize << (self.round - 1), self.round);
-        // THP-backed `f, g` buffers (reused across ping-pong rounds & across proofs!); temporal when <= 32 MiB.
+        // THP-backed planar `f, g` buffers (reused across ping-pong rounds & across proofs!).
         let (mut f, mut g) = (
-            take_or_alloc_huge::<F128>(f_reuse, n_pairs * len),
-            take_or_alloc_huge::<F128>(g_reuse, n_pairs * len),
+            take_or_alloc_huge::<F128>(f_reuse, n_pairs * stride),
+            take_or_alloc_huge::<F128>(g_reuse, n_pairs * stride),
         );
-        let use_stream = 2 * n_pairs * len * std::mem::size_of::<F128>() > (32 << 20);
-        let (fp, gp) = (parallel::SendPtr(f.as_mut_ptr()), parallel::SendPtr(g.as_mut_ptr()));
+        let use_stream = 2 * n_pairs * stride * std::mem::size_of::<F128>() > (32 << 20);
+        let fp = parallel::SendPtr(f.as_mut_ptr().cast::<MaybeUninit<F64>>());
+        let gp = parallel::SendPtr(g.as_mut_ptr().cast::<MaybeUninit<F64>>());
         const F128_SLOTS: usize = 3;
         let live = |m: usize, slot: usize| match slot {
             0 => &needs[m * nt..][..nt],
             1 => &fresh[2 * m * nt..][..nt],
             _ => &fresh[(2 * m + 1) * nt..][..nt],
         };
-        let rows = terms.project_rows_f128(n_pairs, F128_SLOTS, live, |m, blocks, feed| {
+        let rows = terms.project_rows_f128_planar(n_pairs, F128_SLOTS, live, |m, blocks, feed| {
             let stream = use_stream.then(Stream::new);
             let active = [0, 1, 2].map(|slot| live(m, slot).contains(&true));
             let need_zeros = 2 * m + 1 >= count;
@@ -1852,51 +2287,86 @@ impl LaneRoundsTurbo {
                             .clone()
                             .all(|l| terms.lane_repeats(l, b..b + 1).first() == Some(&true))
                 };
-                let mut last: Option<(F128, [F128; HEAD])> = None;
+                let mut last: Option<(F128, [F64; HEAD], [F64; HEAD])> = None;
+                let lo_base = 2 * m * stride;
+                let hi_base = (2 * m + 1) * stride;
                 for b in blocks {
                     let first = b << low;
-                    let WritePairsScratch { sa, sb, xf, zeros } = &mut *sc;
-                    let pa = folded.block(2 * m, first, &mut sa[..block]);
-                    let pb: &[F128] = if need_zeros {
-                        &zeros[..block]
+                    let WritePairsScratch {
+                        sa_lo,
+                        sa_hi,
+                        sb_lo,
+                        sb_hi,
+                        xf_lo,
+                        xf_hi,
+                        zeros,
+                    } = &mut *sc;
+                    let (pa_lo, pa_hi) = folded.block_planar(2 * m, first, &mut sa_lo[..block], &mut sa_hi[..block]);
+                    let (pb_lo, pb_hi): (&[F64], &[F64]) = if need_zeros {
+                        (&zeros[..block], &zeros[..block])
                     } else {
-                        folded.block(2 * m + 1, first, &mut sb[..block])
+                        let (lo, hi) =
+                            folded.block_planar(2 * m + 1, first, &mut sb_lo[..block], &mut sb_hi[..block]);
+                        (lo, hi)
                     };
                     unsafe {
-                        let fd = fp.slice(m * len + first, block);
-                        let gd = gp.slice(m * len + first, block);
+                        let fd_lo = fp.slice(lo_base + first, block);
+                        let fd_hi = fp.slice(hi_base + first, block);
+                        let gd_lo = gp.slice(lo_base + first, block);
+                        let gd_hi = gp.slice(hi_base + first, block);
                         if let Some(ref st) = stream {
-                            st.copy(fd, pa);
-                            st.copy(gd, pb);
+                            st.copy(fd_lo, pa_lo);
+                            st.copy(fd_hi, pa_hi);
+                            st.copy(gd_lo, pb_lo);
+                            st.copy(gd_hi, pb_hi);
                         } else {
-                            fd.write_copy_of_slice(pa);
-                            gd.write_copy_of_slice(pb);
+                            fd_lo.write_copy_of_slice(pa_lo);
+                            fd_hi.write_copy_of_slice(pa_hi);
+                            gd_lo.write_copy_of_slice(pb_lo);
+                            gd_hi.write_copy_of_slice(pb_hi);
                         }
                     }
                     if active[0] {
                         let out_fn = |c: usize| match last {
-                            Some((before, _)) if c + 1 == first => before,
+                            Some((before, _, _)) if c + 1 == first => before,
                             _ => folded.at(2 * m, c),
                         };
-                        mul_x_block_f128(pa, first, out_fn, &mut xf[..block]);
-                        let words: [F128; HEAD] = xf[..HEAD].try_into().unwrap();
-                        let is_rep = last.is_some_and(|(_, w)| w == words) && repeats(b);
-                        last = Some((pa[block - 1], words));
-                        feed(0, b, &xf[..block], is_rep);
+                        mul_x_block_f128_planar(pa_lo, pa_hi, first, out_fn, &mut xf_lo[..block], &mut xf_hi[..block]);
+                        let w_lo: [F64; HEAD] = xf_lo[..HEAD].try_into().unwrap();
+                        let w_hi: [F64; HEAD] = xf_hi[..HEAD].try_into().unwrap();
+                        let is_rep = last.is_some_and(|(_, ll, lh)| ll == w_lo && lh == w_hi) && repeats(b);
+                        last = Some((F128::new(pa_lo[block - 1].0, pa_hi[block - 1].0), w_lo, w_hi));
+                        feed(0, b, &xf_lo[..block], &xf_hi[..block], is_rep);
                     }
                     if active[1] {
-                        feed(1, b, pa, false);
+                        feed(1, b, pa_lo, pa_hi, false);
                     }
                     if active[2] {
-                        feed(2, b, pb, false);
+                        feed(2, b, pb_lo, pb_hi, false);
                     }
                 }
             });
         });
+        let f_u: &mut [MaybeUninit<F64>] =
+            unsafe { std::slice::from_raw_parts_mut(f.as_mut_ptr().cast(), 2 * n_pairs * stride) };
+        let g_u: &mut [MaybeUninit<F64>] =
+            unsafe { std::slice::from_raw_parts_mut(g.as_mut_ptr().cast(), 2 * n_pairs * stride) };
         for m in 0..n_pairs {
+            let lo_base = 2 * m * stride;
+            let hi_base = (2 * m + 1) * stride;
             for c in lb..len {
-                f[m * len + c].write(folded.at(2 * m, c));
-                g[m * len + c].write(folded.at(2 * m + 1, c));
+                let va = folded.at(2 * m, c);
+                f_u[lo_base + c].write(F64(va.c0));
+                f_u[hi_base + c].write(F64(va.c1));
+                let vb = folded.at(2 * m + 1, c);
+                g_u[lo_base + c].write(F64(vb.c0));
+                g_u[hi_base + c].write(F64(vb.c1));
+            }
+            for c in len..stride {
+                f_u[lo_base + c].write(F64::ZERO);
+                f_u[hi_base + c].write(F64::ZERO);
+                g_u[lo_base + c].write(F64::ZERO);
+                g_u[hi_base + c].write(F64::ZERO);
             }
         }
         let (f, g) = unsafe { (assume_init_vec(f), assume_init_vec(g)) };
@@ -1910,7 +2380,7 @@ impl LaneRoundsTurbo {
                 (i, rows[(l / 2 * F128_SLOTS + 1 + (l % 2)) * nt + t])
             })
             .collect();
-        (Pairs::Stored { f, g, len }, pxf, own)
+        (Pairs::Stored { f, g, len, stride }, pxf, own)
     }
 
     fn table(&mut self, keep_stack: bool, ws: &mut PcsWorkspace) -> [F128; 4] {
@@ -1933,18 +2403,23 @@ impl LaneRoundsTurbo {
                     })
                     .collect();
                 let ping = self.round & 1;
-                let (written, pxf, own) = self.write_pairs(
-                    &self.view(&pairs, ch),
-                    &needs,
-                    &fresh,
-                    &mut ws.pair_f[ping],
-                    &mut ws.pair_g[ping],
-                );
+                let (written, pxf, own) = if matches!(pairs, Pairs::Stack) {
+                    self.project_folded_stack(&self.view(&pairs, ch), &needs, &fresh)
+                } else {
+                    self.write_pairs(
+                        &self.view(&pairs, ch),
+                        &needs,
+                        &fresh,
+                        &mut ws.pair_f[ping],
+                        &mut ws.pair_g[ping],
+                    )
+                };
                 for (i, v) in own {
                     self.p[i] = v;
                 }
                 match pairs {
-                    Pairs::Stack => {
+                    Pairs::Stack => {}
+                    Pairs::FoldedStack { .. } => {
                         if !keep_stack {
                             let old_stack = std::mem::take(&mut self.stack);
                             ws.stack_buf = Some(into_uninit_vec(old_stack));
@@ -2016,7 +2491,7 @@ impl LaneRoundsTurbo {
         {
             let (low, high) = lane.split_at_mut(lb);
             parallel::chunks_mut(low, cols, |t, out| {
-                folded.block(0, t * cols, out);
+                folded.block_interleaved(0, t * cols, out);
             });
             for (c, o) in (lb..).zip(high) {
                 o.write(folded.at(0, c));

@@ -1418,6 +1418,96 @@ mod vertical {
             }
         }
 
+        /// Unreduced 3-term linear combination `a*wa + b*wb + c*wc` with a SINGLE `reduce_halves512`
+        /// pair (`-67%` reductions & `-67%` `times_x_wide` vs 3 separate reduced multiplications!).
+        #[inline(always)]
+        #[allow(clippy::too_many_arguments)]
+        fn mul_sum3(
+            a: Self,
+            wa: Self,
+            wa01: __m512i,
+            b: Self,
+            wb: Self,
+            wb01: __m512i,
+            c: Self,
+            wc: Self,
+            wc01: __m512i,
+        ) -> Self {
+            let [a0, a1] = a.0;
+            let [b0, b1] = b.0;
+            let [c0, c1] = c.0;
+            let a01 = xor(a0, a1);
+            let b01 = xor(b0, b1);
+            let c01 = xor(c0, c1);
+            unsafe {
+                let p0_e = _mm512_ternarylogic_epi64::<0x96>(
+                    _mm512_clmulepi64_epi128::<0x00>(a0, wa.0[0]),
+                    _mm512_clmulepi64_epi128::<0x00>(b0, wb.0[0]),
+                    _mm512_clmulepi64_epi128::<0x00>(c0, wc.0[0]),
+                );
+                let p1_e = _mm512_ternarylogic_epi64::<0x96>(
+                    _mm512_clmulepi64_epi128::<0x00>(a1, wa.0[1]),
+                    _mm512_clmulepi64_epi128::<0x00>(b1, wb.0[1]),
+                    _mm512_clmulepi64_epi128::<0x00>(c1, wc.0[1]),
+                );
+                let pm_e = _mm512_ternarylogic_epi64::<0x96>(
+                    _mm512_clmulepi64_epi128::<0x00>(a01, wa01),
+                    _mm512_clmulepi64_epi128::<0x00>(b01, wb01),
+                    _mm512_clmulepi64_epi128::<0x00>(c01, wc01),
+                );
+                let d0_e = xor(p0_e, p1_e);
+                let d1_e = _mm512_ternarylogic_epi64::<0x96>(pm_e, d0_e, times_x_wide(p1_e));
+
+                let p0_o = _mm512_ternarylogic_epi64::<0x96>(
+                    _mm512_clmulepi64_epi128::<0x11>(a0, wa.0[0]),
+                    _mm512_clmulepi64_epi128::<0x11>(b0, wb.0[0]),
+                    _mm512_clmulepi64_epi128::<0x11>(c0, wc.0[0]),
+                );
+                let p1_o = _mm512_ternarylogic_epi64::<0x96>(
+                    _mm512_clmulepi64_epi128::<0x11>(a1, wa.0[1]),
+                    _mm512_clmulepi64_epi128::<0x11>(b1, wb.0[1]),
+                    _mm512_clmulepi64_epi128::<0x11>(c1, wc.0[1]),
+                );
+                let pm_o = _mm512_ternarylogic_epi64::<0x96>(
+                    _mm512_clmulepi64_epi128::<0x11>(a01, wa01),
+                    _mm512_clmulepi64_epi128::<0x11>(b01, wb01),
+                    _mm512_clmulepi64_epi128::<0x11>(c01, wc01),
+                );
+                let d0_o = xor(p0_o, p1_o);
+                let d1_o = _mm512_ternarylogic_epi64::<0x96>(pm_o, d0_o, times_x_wide(p1_o));
+                Self([reduce_halves512(d0_e, d0_o), reduce_halves512(d1_e, d1_o)])
+            }
+        }
+
+        /// Unreduced 3-term base-field linear combination `wa*a + wb*b + wc*c` with a SINGLE
+        /// `reduce_halves512` pair (`12` CLMULs + `1` reduction vs `38` CLMULs + `3` reductions!).
+        #[inline(always)]
+        fn mul_base_sum3(a: V64, wa: Self, b: V64, wb: Self, c: V64, wc: Self) -> Self {
+            unsafe {
+                let c0_e = _mm512_ternarylogic_epi64::<0x96>(
+                    _mm512_clmulepi64_epi128::<0x00>(wa.0[0], a.0),
+                    _mm512_clmulepi64_epi128::<0x00>(wb.0[0], b.0),
+                    _mm512_clmulepi64_epi128::<0x00>(wc.0[0], c.0),
+                );
+                let c0_o = _mm512_ternarylogic_epi64::<0x96>(
+                    _mm512_clmulepi64_epi128::<0x11>(wa.0[0], a.0),
+                    _mm512_clmulepi64_epi128::<0x11>(wb.0[0], b.0),
+                    _mm512_clmulepi64_epi128::<0x11>(wc.0[0], c.0),
+                );
+                let c1_e = _mm512_ternarylogic_epi64::<0x96>(
+                    _mm512_clmulepi64_epi128::<0x00>(wa.0[1], a.0),
+                    _mm512_clmulepi64_epi128::<0x00>(wb.0[1], b.0),
+                    _mm512_clmulepi64_epi128::<0x00>(wc.0[1], c.0),
+                );
+                let c1_o = _mm512_ternarylogic_epi64::<0x96>(
+                    _mm512_clmulepi64_epi128::<0x11>(wa.0[1], a.0),
+                    _mm512_clmulepi64_epi128::<0x11>(wb.0[1], b.0),
+                    _mm512_clmulepi64_epi128::<0x11>(wc.0[1], c.0),
+                );
+                Self([reduce_halves512(c0_e, c0_o), reduce_halves512(c1_e, c1_o)])
+            }
+        }
+
         #[inline(always)]
         fn products(self, b: Self) -> ([__m512i; 2], [__m512i; 2]) {
             let [a0, a1] = self.0;
@@ -2121,7 +2211,7 @@ mod vertical {
     }
 
     #[inline(always)]
-    fn bilinear_grid_v128(c0: [V128; 4], c1: [V128; 4]) -> [[V128; 5]; 5] {
+    fn bilinear_rows_v128(c0: [V128; 4], c1: [V128; 4]) -> [[V128; 3]; 5] {
         let p0 = mul_lin_v128([c0[0], c0[1]], [c1[0], c1[1]]);
         let p2 = mul_lin_v128([c0[2], c0[3]], [c1[2], c1[3]]);
         let ps = mul_lin_v128([c0[0] + c0[2], c0[1] + c0[3]], [c1[0] + c1[2], c1[1] + c1[3]]);
@@ -2129,11 +2219,11 @@ mod vertical {
         let e0 = at_points5_v128(p0);
         let e1 = at_points5_v128(p1);
         let e2 = at_points5_v128(p2);
-        std::array::from_fn(|i| at_points5_v128([e0[i], e1[i], e2[i]]))
+        std::array::from_fn(|i| [e0[i], e1[i], e2[i]])
     }
 
     #[inline(always)]
-    fn bilinear_grid_v128_v64(c0: [V128; 4], c1: [V64; 4]) -> [[V128; 5]; 5] {
+    fn bilinear_rows_v128_v64(c0: [V128; 4], c1: [V64; 4]) -> [[V128; 3]; 5] {
         let p0 = mul_lin_v128_v64([c0[0], c0[1]], [c1[0], c1[1]]);
         let p2 = mul_lin_v128_v64([c0[2], c0[3]], [c1[2], c1[3]]);
         let ps = mul_lin_v128_v64([c0[0] + c0[2], c0[1] + c0[3]], [c1[0] + c1[2], c1[1] + c1[3]]);
@@ -2141,11 +2231,11 @@ mod vertical {
         let e0 = at_points5_v128(p0);
         let e1 = at_points5_v128(p1);
         let e2 = at_points5_v128(p2);
-        std::array::from_fn(|i| at_points5_v128([e0[i], e1[i], e2[i]]))
+        std::array::from_fn(|i| [e0[i], e1[i], e2[i]])
     }
 
     #[inline(always)]
-    fn bilinear_grid_v64(c0: [V64; 4], c1: [V64; 4]) -> [[V64; 5]; 5] {
+    fn bilinear_rows_v64(c0: [V64; 4], c1: [V64; 4]) -> [[V64; 3]; 5] {
         let p0 = mul_lin_v64([c0[0], c0[1]], [c1[0], c1[1]]);
         let p2 = mul_lin_v64([c0[2], c0[3]], [c1[2], c1[3]]);
         let ps = mul_lin_v64([c0[0] + c0[2], c0[1] + c0[3]], [c1[0] + c1[2], c1[1] + c1[3]]);
@@ -2153,7 +2243,7 @@ mod vertical {
         let e0 = at_points5_v64(p0);
         let e1 = at_points5_v64(p1);
         let e2 = at_points5_v64(p2);
-        std::array::from_fn(|i| at_points5_v64([e0[i], e1[i], e2[i]]))
+        std::array::from_fn(|i| [e0[i], e1[i], e2[i]])
     }
 
     #[inline(always)]
@@ -2175,30 +2265,42 @@ mod vertical {
     #[inline(always)]
     fn add_grid_pair(ga: &Group, gb: &Group, eq: V128, sums: &mut [[VSum; 5]; 5]) {
         let eq01 = xor(eq.0[0], eq.0[1]);
-        let c0 = unpack_child_v128(ga, gb, 0).map(|v| v.mul_with_sum(eq, eq01));
-        let c1 = unpack_child_v128(ga, gb, 1);
-        let c2 = unpack_child_v128(ga, gb, 2);
-        let c3 = unpack_child_v128(ga, gb, 3);
-        let lg = bilinear_grid_v128(c0, c1);
-        let rg = bilinear_grid_v128(c2, c3);
+        let l_rows = {
+            let c0 = unpack_child_v128(ga, gb, 0).map(|v| v.mul_with_sum(eq, eq01));
+            let c1 = unpack_child_v128(ga, gb, 1);
+            bilinear_rows_v128(c0, c1)
+        };
+        let r_rows = {
+            let c2 = unpack_child_v128(ga, gb, 2);
+            let c3 = unpack_child_v128(ga, gb, 3);
+            bilinear_rows_v128(c2, c3)
+        };
         for i in 0..5 {
+            let lg = at_points5_v128(l_rows[i]);
+            let rg = at_points5_v128(r_rows[i]);
             for j in 0..5 {
-                sums[i][j].mul_acc(lg[i][j], rg[i][j]);
+                sums[i][j].mul_acc(lg[j], rg[j]);
             }
         }
     }
 
     #[inline(always)]
     fn add_grid_pair_base(ga: &BaseGroup, gb: &BaseGroup, eq: V128, sums: &mut [[VSumBase; 5]; 5]) {
-        let c0 = unpack_child_v64(ga, gb, 0).map(|v| eq.mul_base(v));
-        let c1 = unpack_child_v64(ga, gb, 1);
-        let c2 = unpack_child_v64(ga, gb, 2);
-        let c3 = unpack_child_v64(ga, gb, 3);
-        let lg = bilinear_grid_v128_v64(c0, c1);
-        let rg = bilinear_grid_v64(c2, c3);
+        let l_rows = {
+            let c0 = unpack_child_v64(ga, gb, 0).map(|v| eq.mul_base(v));
+            let c1 = unpack_child_v64(ga, gb, 1);
+            bilinear_rows_v128_v64(c0, c1)
+        };
+        let r_rows = {
+            let c2 = unpack_child_v64(ga, gb, 2);
+            let c3 = unpack_child_v64(ga, gb, 3);
+            bilinear_rows_v64(c2, c3)
+        };
         for i in 0..5 {
+            let lg = at_points5_v128(l_rows[i]);
+            let rg = at_points5_v64(r_rows[i]);
             for j in 0..5 {
-                sums[i][j].mul_acc(lg[i][j], rg[i][j]);
+                sums[i][j].mul_acc(lg[j], rg[j]);
             }
         }
     }
@@ -2339,46 +2441,71 @@ mod vertical {
         sum
     }
 
-    #[inline(always)]
-    fn fold_4to1(
-        g0: &Group,
-        g1: &Group,
-        g2: &Group,
-        g3: &Group,
+    /// Precomputed bilinear 4→1 fold weights `(r0, r1, r0*r1)` + Karatsuba limb-sums.
+    #[derive(Clone, Copy)]
+    struct Fold4Weights {
         r0: V128,
         r0_01: __m512i,
         r1: V128,
         r1_01: __m512i,
-    ) -> Group {
-        let f0 = |g: &Group, c: usize| g[c] + (g[c] + g[4 + c]).mul_with_sum(r0, r0_01);
+        r01: V128,
+        r01_01: __m512i,
+    }
+
+    impl Fold4Weights {
+        #[inline(always)]
+        fn new(ch0: F128, ch1: F128) -> Self {
+            let r0 = V128::splat(ch0);
+            let r1 = V128::splat(ch1);
+            let r01 = V128::splat(ch0 * ch1);
+            Self {
+                r0,
+                r0_01: xor(r0.0[0], r0.0[1]),
+                r1,
+                r1_01: xor(r1.0[0], r1.0[1]),
+                r01,
+                r01_01: xor(r01.0[0], r01.0[1]),
+            }
+        }
+    }
+
+    /// Unreduced bilinear 4→1 fold: `v0 + reduce(r0*(v0+v1) ^ r1*(v0+v2) ^ (r0*r1)*(v0+v1+v2+v3))`
+    /// (`-67%` `reduce_halves512` and ZERO serial dependency between `r0` and `r1`!).
+    #[inline(always)]
+    fn fold_4to1(g0: &Group, g1: &Group, g2: &Group, g3: &Group, w: &Fold4Weights) -> Group {
+        let fold_pair = |ga: &Group, gb: &Group, c: usize| -> V128 {
+            let (v0, v2) = V128::even_odd(ga[c], gb[c]);
+            let (v1, v3) = V128::even_odd(ga[4 + c], gb[4 + c]);
+            let d01 = v0 + v1;
+            let d02 = v0 + v2;
+            let d11 = d01 + v2 + v3;
+            v0 + V128::mul_sum3(d01, w.r0, w.r0_01, d02, w.r1, w.r1_01, d11, w.r01, w.r01_01)
+        };
         let mut out = [V128::splat(F128::ZERO); 8];
         for c in 0..4 {
-            let (lo01, hi01) = V128::even_odd(f0(g0, c), f0(g1, c));
-            let q01 = lo01 + (lo01 + hi01).mul_with_sum(r1, r1_01);
-            let (lo23, hi23) = V128::even_odd(f0(g2, c), f0(g3, c));
-            let q23 = lo23 + (lo23 + hi23).mul_with_sum(r1, r1_01);
+            let q01 = fold_pair(g0, g1, c);
+            let q23 = fold_pair(g2, g3, c);
             (out[c], out[4 + c]) = V128::even_odd(q01, q23);
         }
         out
     }
 
+    /// Unreduced bilinear 4→1 fold for PURE BASE-FIELD `BaseGroup` (`12` CLMULs + `1` reduction
+    /// per half-group vs `38` CLMULs + `3` reductions!).
     #[inline(always)]
-    fn fold_4to1_base(
-        g0: &BaseGroup,
-        g1: &BaseGroup,
-        g2: &BaseGroup,
-        g3: &BaseGroup,
-        r0: V128,
-        r1: V128,
-        r1_01: __m512i,
-    ) -> Group {
-        let f0 = |g: &BaseGroup, c: usize| g[c].to_v128() + r0.mul_base(g[c] + g[4 + c]);
+    fn fold_4to1_base(g0: &BaseGroup, g1: &BaseGroup, g2: &BaseGroup, g3: &BaseGroup, w: &Fold4Weights) -> Group {
+        let fold_pair = |ga: &BaseGroup, gb: &BaseGroup, c: usize| -> V128 {
+            let (v0, v2) = V64::even_odd(ga[c], gb[c]);
+            let (v1, v3) = V64::even_odd(ga[4 + c], gb[4 + c]);
+            let d01 = v0 + v1;
+            let d02 = v0 + v2;
+            let d11 = d01 + v2 + v3;
+            v0.to_v128() + V128::mul_base_sum3(d01, w.r0, d02, w.r1, d11, w.r01)
+        };
         let mut out = [V128::splat(F128::ZERO); 8];
         for c in 0..4 {
-            let (lo01, hi01) = V128::even_odd(f0(g0, c), f0(g1, c));
-            let q01 = lo01 + (lo01 + hi01).mul_with_sum(r1, r1_01);
-            let (lo23, hi23) = V128::even_odd(f0(g2, c), f0(g3, c));
-            let q23 = lo23 + (lo23 + hi23).mul_with_sum(r1, r1_01);
+            let q01 = fold_pair(g0, g1, c);
+            let q23 = fold_pair(g2, g3, c);
             (out[c], out[4 + c]) = V128::even_odd(q01, q23);
         }
         out
@@ -2527,10 +2654,7 @@ mod vertical {
         ones_in: &[Range<usize>],
         cur_in: &mut usize,
         out_g: usize,
-        r0: V128,
-        r0_01: __m512i,
-        r1: V128,
-        r1_01: __m512i,
+        w: &Fold4Weights,
         ones_group: &Group,
         ones_base: &BaseGroup,
     ) -> Group {
@@ -2559,7 +2683,7 @@ mod vertical {
                 let g1 = get(1, cur_in);
                 let g2 = get(2, cur_in);
                 let g3 = get(3, cur_in);
-                fold_4to1(g0, g1, g2, g3, r0, r0_01, r1, r1_01)
+                fold_4to1(g0, g1, g2, g3, w)
             }
             Data::InitBaseGroups(groups) => {
                 let glen = groups.len();
@@ -2575,7 +2699,7 @@ mod vertical {
                 let g1 = get(1, cur_in);
                 let g2 = get(2, cur_in);
                 let g3 = get(3, cur_in);
-                fold_4to1_base(g0, g1, g2, g3, r0, r1, r1_01)
+                fold_4to1_base(g0, g1, g2, g3, w)
             }
             Data::Rows(values) => {
                 let mut get = |k: usize| -> Group {
@@ -2587,7 +2711,7 @@ mod vertical {
                     }
                 };
                 let (g0, g1, g2, g3) = (get(0), get(1), get(2), get(3));
-                fold_4to1(&g0, &g1, &g2, &g3, r0, r0_01, r1, r1_01)
+                fold_4to1(&g0, &g1, &g2, &g3, w)
             }
             Data::BaseRows(values) => {
                 let mut get = |k: usize| -> BaseGroup {
@@ -2599,7 +2723,7 @@ mod vertical {
                     }
                 };
                 let (g0, g1, g2, g3) = (get(0), get(1), get(2), get(3));
-                fold_4to1_base(&g0, &g1, &g2, &g3, r0, r1, r1_01)
+                fold_4to1_base(&g0, &g1, &g2, &g3, w)
             }
         }
     }
@@ -2632,10 +2756,7 @@ mod vertical {
         let tasks: Vec<(usize, usize)> = (0..N_BUS_TREES)
             .flat_map(|t| (0..n_pairs[t]).step_by(task_sz).map(move |p| (t, p)))
             .collect();
-        let r0 = V128::splat(ch0);
-        let r0_01 = xor(r0.0[0], r0.0[1]);
-        let r1 = V128::splat(ch1);
-        let r1_01 = xor(r1.0[0], r1.0[1]);
+        let w = Fold4Weights::new(ch0, ch1);
         let ones_out_all = inputs.each_ref().map(|inp| coarsen(inp.ones, 2));
         let task = |i: usize| {
             let (t, first) = tasks[i];
@@ -2662,10 +2783,7 @@ mod vertical {
                         ones_in,
                         &mut cur_in,
                         ga_idx,
-                        r0,
-                        r0_01,
-                        r1,
-                        r1_01,
+                        &w,
                         &ones_group,
                         &ones_base,
                     );
@@ -2689,10 +2807,7 @@ mod vertical {
                         ones_in,
                         &mut cur_in,
                         gb_idx,
-                        r0,
-                        r0_01,
-                        r1,
-                        r1_01,
+                        &w,
                         &ones_group,
                         &ones_base,
                     );
@@ -2754,10 +2869,7 @@ mod vertical {
         let tasks: Vec<(usize, usize)> = (0..N_BUS_TREES)
             .flat_map(|t| (0..n_out[t]).step_by(task_sz).map(move |g| (t, g)))
             .collect();
-        let r0 = V128::splat(ch0);
-        let r0_01 = xor(r0.0[0], r0.0[1]);
-        let r1 = V128::splat(ch1);
-        let r1_01 = xor(r1.0[0], r1.0[1]);
+        let w = Fold4Weights::new(ch0, ch1);
         let ones_out_all = inputs.each_ref().map(|inp| coarsen(inp.ones, 2));
         let task = |i: usize| {
             let (t, first) = tasks[i];
@@ -2779,10 +2891,7 @@ mod vertical {
                     ones_in,
                     &mut cur_in,
                     g,
-                    r0,
-                    r0_01,
-                    r1,
-                    r1_01,
+                    &w,
                     &ones_group,
                     &ones_base,
                 );
@@ -2839,10 +2948,7 @@ mod vertical {
         let tasks: Vec<(usize, usize)> = (0..N_BUS_TREES)
             .flat_map(|t| (0..n_out[t]).step_by(task_sz).map(move |g| (t, g)))
             .collect();
-        let r0 = V128::splat(ch0);
-        let r0_01 = xor(r0.0[0], r0.0[1]);
-        let r1 = V128::splat(ch1);
-        let r1_01 = xor(r1.0[0], r1.0[1]);
+        let w = Fold4Weights::new(ch0, ch1);
         let ones_out_all = inputs.each_ref().map(|inp| coarsen(inp.ones, 2));
         let run_task = |i: usize| {
             let (t, first) = tasks[i];
@@ -2863,10 +2969,7 @@ mod vertical {
                     ones_in,
                     &mut cur_in,
                     g,
-                    r0,
-                    r0_01,
-                    r1,
-                    r1_01,
+                    &w,
                     &ones_group,
                     &ones_base,
                 );
@@ -3158,6 +3261,7 @@ pub(crate) fn prove_products(leaves: [Leaves; N_BUS_TREES], ps: &mut ProverState
             *ENABLED.get_or_init(|| std::env::var("BUS_TWO_ROUNDS").ok().as_deref() != Some("0"))
         };
 
+        #[allow(unused_mut)]
         let mut pending_single: Option<([[F128; 4]; N_BUS_TREES], [F128; N_BUS_TREES])> = None;
 
         #[cfg(all(

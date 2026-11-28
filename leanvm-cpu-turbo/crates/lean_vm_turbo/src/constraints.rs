@@ -9,8 +9,9 @@
 
 use crate::leaf::BusForm;
 use crate::transcript::ProverState;
-use primitives::field::{F64, F64x8, F128, F128Unreduced, F128x8, Prod8, dot_base};
-use primitives::multilinear::{eq_table, interp, mle_eval, packed_eq, poly_eval};
+use leanvm_cpu_turbo::pcs_turbo::PackedEqTurbo;
+use primitives::field::{F64, F64x8, F128, F128x8, Prod8};
+use primitives::multilinear::{eq_table, interp, mle_eval, poly_eval};
 use std::mem::MaybeUninit;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -666,7 +667,7 @@ pub fn prove(airs: &[Air<'_>], zeta: &[F128], ps: &mut ProverState) -> Vec<Claim
     crate::stage!("Constraint evals", || {
         const LOW_VARS: usize = 10;
         const CHUNK_ROWS: usize = 64; // 64 * 1024 = 65,536 F64s (512 KiB) per task
-        let low_10 = (n >= LOW_VARS).then(|| packed_eq(&chi[..LOW_VARS]));
+        let low_10 = (n >= LOW_VARS).then(|| PackedEqTurbo::new(&chi[..LOW_VARS]));
         let eq_his: Vec<Vec<F128>> = tables
             .iter()
             .map(|t| {
@@ -703,12 +704,7 @@ pub fn prove(airs: &[Air<'_>], zeta: &[F128], ps: &mut ProverState) -> Vec<Claim
             }
             let low = low_10.as_ref().unwrap();
             let high = &eq_his[ti];
-            let mut acc = F128Unreduced::ZERO;
-            for r in r0..r1 {
-                let d = dot_base(low, &col[r << LOW_VARS..(r + 1) << LOW_VARS]).reduce();
-                acc ^= high[r].mul_unreduced(d);
-            }
-            acc.reduce()
+            low.eval_rows(col, high, r0, r1, LOW_VARS)
         });
 
         let mut results: Vec<Vec<F128>> = tables.iter().map(|t| vec![F128::ZERO; t.cols.len()]).collect();

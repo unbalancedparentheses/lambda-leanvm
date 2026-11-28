@@ -42,9 +42,9 @@ fn mixed_points() -> [usize; MIXED] {
 }
 use keccak_gkr::{Opening, Openings, OutputClaim, Shape, WordOpening};
 use primitives::bit_fold::{BLOCK as BF_ROWS, BitFold};
-use primitives::field::{F64, F128, F128Unreduced, dot_base, powers};
+use primitives::field::{F64, F128, F128Unreduced, powers};
 use primitives::hash::STATE_LANES;
-use primitives::multilinear::{eq_table, interp, mle_eval, packed_eq, poly_eval};
+use primitives::multilinear::{eq_table, interp, mle_eval, poly_eval};
 use primitives::stream::Stream;
 use primitives::transcript::ProverState;
 use verifier::keccak::{BITS, EMBED_BITS, LANE_BITS, LOCAL_BITS, PACK, PRODUCT_BITS, along, linear_transpose};
@@ -801,7 +801,7 @@ fn output_claim_turbo(shape: Shape, committed: &[F64], instance: &[F128], claim:
     let active_slots = (committed.len() / n).min(total_slots);
     let mut words = vec![F128::ZERO; total_slots];
     if instance.len() >= LOW_VARS {
-        let low = packed_eq(&instance[..LOW_VARS]);
+        let low = crate::pcs_turbo::PackedEqTurbo::new(&instance[..LOW_VARS]);
         let high = eq_table(&instance[LOW_VARS..]);
         let n_rows = high.len();
         let chunks_per_slot = n_rows.div_ceil(CHUNK_ROWS);
@@ -811,12 +811,7 @@ fn output_claim_turbo(shape: Shape, committed: &[F64], instance: &[F128], claim:
             let r0 = ci * CHUNK_ROWS;
             let r1 = (r0 + CHUNK_ROWS).min(n_rows);
             let col = &committed[slot * n..][..n];
-            let mut acc = F128Unreduced::ZERO;
-            for r in r0..r1 {
-                let d = dot_base(&low, &col[r << LOW_VARS..(r + 1) << LOW_VARS]).reduce();
-                acc ^= high[r].mul_unreduced(d);
-            }
-            acc.reduce()
+            low.eval_rows(col, &high, r0, r1, LOW_VARS)
         });
         for (slot, chunk) in partials.chunks_exact(chunks_per_slot).enumerate() {
             words[slot] = chunk.iter().copied().sum();

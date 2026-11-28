@@ -217,12 +217,38 @@ const SLOT: [[u16; 8 * POINTS]; PACKS] = {
     slot
 };
 
+#[cfg(not(target_feature = "avx512vbmi"))]
 const SPLIT_256: [u8; 32] = {
     let mut t = [0u8; 32];
     let mut i = 0;
     while i < 32 {
         let j = i % 16;
         t[i] = if j < 8 { 2 * j as u8 } else { 2 * (j - 8) as u8 + 1 };
+        i += 1;
+    }
+    t
+};
+
+#[cfg(target_feature = "avx512vbmi")]
+const PERM_LO_512: [u8; 64] = {
+    let mut t = [0u8; 64];
+    let base = [0u8, 32, 16, 48];
+    let mut i = 0;
+    while i < 64 {
+        let q = (i % 32) / 8;
+        let k = i % 8;
+        t[i] = base[q] + 2 * (k as u8);
+        i += 1;
+    }
+    t
+};
+
+#[cfg(target_feature = "avx512vbmi")]
+const PERM_HI_512: [u8; 64] = {
+    let mut t = [0u8; 64];
+    let mut i = 0;
+    while i < 64 {
+        t[i] = PERM_LO_512[i] + 1;
         i += 1;
     }
     t
@@ -375,6 +401,7 @@ impl ProductSumsTurbo {
     }
 
     #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "gfni", enable = "vpclmulqdq")]
+    #[cfg_attr(target_feature = "avx512vbmi", target_feature(enable = "avx512vbmi"))]
     unsafe fn block_sums_avx512(
         &self,
         s: &mut ProductScratch,
@@ -388,7 +415,12 @@ impl ProductSumsTurbo {
         }
         assert!(n_active <= MAX_BYTES && s.staged.len() >= STAGED_ZMM * n_active);
         let zero = _mm512_setzero_si512();
+        #[cfg(not(target_feature = "avx512vbmi"))]
         let split = unsafe { _mm256_loadu_si256(SPLIT_256.as_ptr().cast()) };
+        #[cfg(target_feature = "avx512vbmi")]
+        let perm_lo = unsafe { _mm512_loadu_si512(PERM_LO_512.as_ptr().cast()) };
+        #[cfg(target_feature = "avx512vbmi")]
+        let perm_hi = unsafe { _mm512_loadu_si512(PERM_HI_512.as_ptr().cast()) };
         let eval0: [__m512i; POINT_PAIRS] =
             std::array::from_fn(|p| unsafe { _mm512_loadu_si512(EVAL_PAIR[0][p].as_ptr().cast()) });
         let eval1: [__m512i; POINT_PAIRS] =
@@ -408,10 +440,23 @@ impl ProductSumsTurbo {
                 let base_pos = 64 * (x + 5 * y) + 8 * zb;
                 for (k, v) in lane.iter_mut().enumerate() {
                     let wp = unsafe { block.as_ptr().add((base_pos + k) * BLOCK_WORDS) };
-                    let w0 = _mm256_shuffle_epi8(unsafe { _mm256_loadu_si256(wp.cast()) }, split);
-                    let w1 = _mm256_shuffle_epi8(unsafe { _mm256_loadu_si256(wp.add(4).cast()) }, split);
-                    let lo512 = _mm512_broadcast_i64x4(_mm256_unpacklo_epi64(w0, w1));
-                    let hi512 = _mm512_broadcast_i64x4(_mm256_unpackhi_epi64(w0, w1));
+                    #[cfg(target_feature = "avx512vbmi")]
+                    let (lo512, hi512) = {
+                        let raw = unsafe { _mm512_loadu_si512(wp.cast()) };
+                        (
+                            _mm512_permutexvar_epi8(perm_lo, raw),
+                            _mm512_permutexvar_epi8(perm_hi, raw),
+                        )
+                    };
+                    #[cfg(not(target_feature = "avx512vbmi"))]
+                    let (lo512, hi512) = {
+                        let w0 = _mm256_shuffle_epi8(unsafe { _mm256_loadu_si256(wp.cast()) }, split);
+                        let w1 = _mm256_shuffle_epi8(unsafe { _mm256_loadu_si256(wp.add(4).cast()) }, split);
+                        (
+                            _mm512_broadcast_i64x4(_mm256_unpacklo_epi64(w0, w1)),
+                            _mm512_broadcast_i64x4(_mm256_unpackhi_epi64(w0, w1)),
+                        )
+                    };
                     for p in 0..POINT_PAIRS {
                         v[p] = _mm512_xor_si512(
                             _mm512_gf2p8affine_epi64_epi8::<0>(lo512, eval0[p]),

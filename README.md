@@ -8,24 +8,23 @@ High-performance drop-in prover optimizations for Ethereum Foundation's **`leanV
 
 ---
 
-## Primary Focus: Drop-In CPU Prover ([`leanvm-cpu-turbo/`](leanvm-cpu-turbo/), Milestone 12)
+## Primary Focus: Drop-In CPU Prover ([`leanvm-cpu-turbo/`](leanvm-cpu-turbo/), Milestone 13)
 
-All numbers below are **directly measured live warm-vs-warm on a clean-idle AMD Ryzen 9 9950X (16C/32T Zen 5, 2×32 MiB CCD L3, CPU-only)** — zero extrapolations, `0` compiler warnings, **`10/10` native AVX-512 tests + `5/5` non-AVX-512 `x86-64-v3` portability tests PASS**, and **`0` byte differences** across every workload (Standard & PGO):
+All numbers below are **directly measured live warm-vs-warm on an AMD Ryzen 9 9950X (16C/32T Zen 5, 2×32 MiB CCD L3, CPU-only)** — zero extrapolations, `0` compiler warnings, **`10/10` native AVX-512 tests + `5/5` non-AVX-512 `x86-64-v3` portability tests PASS**, and **`0` byte differences** across every workload (Standard & PGO):
 
-| Workload (Warm vs. Warm, `0` Byte Diffs) | Original EF `leanVM` (Warm) | **`TurboLeanVmProver` M12 (Std / PGO)** | Speedup vs EF | Peak RSS (`EF → TURBO`) |
+| Workload (Warm vs. Warm, `0` Byte Diffs) | Original EF `leanVM` (Warm) | **`TurboLeanVmProver` M13 (Std / PGO)** | Speedup vs EF | Peak RSS (`EF → TURBO`) |
 | :--- | ---: | ---: | :--- | :--- |
-| **`leanXMSS` `11,200` `8→1` Tree (Rate `1/2`, **2-CCD**)** | `5.119 s` (`2,188 sigs/s`) | **`4.013–4.023 s` Std / `4.008 s` PGO** (**`2,794 sigs/s`!**) | **`1.28×` warm (`+606 sigs/s`) / `1.59×` bench** | `6.13–6.21 GiB` (2 CCD workers) |
-| **`leanXMSS` `11,200` `8→1` Tree (Rate `1/2`, Sequential)** | `5.075–5.119 s` (`2,188–2,207 sigs/s`) | **`4.236 s` Std / `4.275 s` PGO** (**`2,644 sigs/s`**) | **`1.20×` warm (`+437 sigs/s`)** | **`3.08–3.12 GiB`** vs `4.09 GiB` (**`1.33×`↓ / `-25%`**) |
-| **`leanXMSS` `1,400` Leaf (Rate `1/2`, Isolated Warm)** | `545.3 ms` (`2,567 sigs/s`) | **`463.2 ms` Std (`3,022 sigs/s`!) / `475.0 ms` PGO** | **`1.15×–1.18×` iso (`1.21×` pair)** | **`3.08–3.12 GiB`** vs `4.09 GiB` (**`-1.0 GiB`**) |
-| **`leanXMSS` `11,200` `8→1` Tree (Rate `1/4`, **2-CCD `phys_only=1`**)** | `5.431 s` (`2,062 sigs/s`) | **`4.737 s` Std / `4.689 s` PGO** (**`2,389 sigs/s`!**) | **`1.16×` warm (`+327 sigs/s`) / `1.36×` bench** | **`5.14 GiB`** (`2.57 GiB`/worker, rec `1.95 GiB`) |
-| **`leanXMSS` `11,200` `8→1` Tree (Rate `1/4`, Sequential)** | `5.431 s` (`2,062 sigs/s`) | **`4.956 s` Std / `4.904 s` PGO** (`2,284 sigs/s`) | **`1.11×` warm (`+222 sigs/s`)** | `3.37 GiB` (`2.66 GiB` w/ `BUS_TWO_ROUNDS=0`) |
-| **`leanXMSS` `1,400` Leaf (Rate `1/4`, Isolated Warm)** | `629.5 ms` (`2,224 sigs/s`) | **`581.9 ms` Std / `582.7 ms` PGO** (`2,406 sigs/s`) | **`1.08×` iso (`1.11×` pair)** | `3.37 GiB` (`2.66 GiB` w/ `BUS_TWO_ROUNDS=0`) |
+| **`leanXMSS` `11,200` `8→1` Tree (Rate `1/2`, **2-CCD**)** | `5.119–5.263 s` (`2,128–2,188 sigs/s`) | **`4.013 s` Std (`2,791 sigs/s`!) / `4.062 s` PGO** *(M12→M13 A/B: `-105` to `-186 ms`!)* | **`1.28×`–`1.30×` warm (`+603 to +663 /s`)** | **`6.03–6.04 GiB`** (2 CCD workers, rec `3.20 GiB`) |
+| **`leanXMSS` `11,200` `8→1` Tree (Rate `1/2`, Sequential)** | `5.154–5.263 s` (`2,128–2,173 sigs/s`) | **`4.148 s` Std / `4.121 s` PGO** (**`2,718 sigs/s`!**) | **`1.24×`–`1.28×` warm (`+527 to +590 /s`)** | **`3.02–3.04 GiB`** vs `4.09 GiB` (**`1.35×`↓ / `-26%`**) |
+| **`leanXMSS` `1,400` Leaf (Rate `1/2`, Paired Warm)** | `575.0–586.5 ms` (`2,387–2,435 sigs/s`) | **`457.8 ms` Std (`3,058 /s`) / `454.1 ms` PGO (`3,083 /s`!)** | **`1.26×`–`1.29×` paired** | **`3.02–3.04 GiB`** vs `4.09 GiB` (**`-1.06 GiB`**) |
+| **`leanXMSS` `11,200` `8→1` Tree (Rate `1/4`, **2-CCD `phys_only=1`**)** | `5.401–5.431 s` (`2,062–2,074 sigs/s`) | **`4.825 s` Std / `4.674 s` PGO** (**`2,396 sigs/s`!**) | **`1.16×` warm (`+334 sigs/s`)** | `6.14–6.15 GiB` (2 CCD workers, rec `2.04 GiB`) |
+| **`leanXMSS` `11,200` `8→1` Tree (Rate `1/4`, Sequential)** | `5.401–5.431 s` (`2,062–2,074 sigs/s`) | **`4.970 s` full / `4.904 s` M12 PGO** (`2,254–2,284 sigs/s`) | **`1.09×`–`1.11×` warm** | **`3.10 GiB`** vs `3.24 GiB` (**`-270 MiB` vs M12!**) |
 | **Standalone `KECCAK_N_LOG=14` (`16K` perms)** | `28.2 ms` | **`18.7 ms`** (M11) | **`1.51×` faster** | — |
 | **Standalone `KECCAK_N_LOG=18` (`262K` perms)** | `275.7 ms` | **`229.6 ms`** (M11) | **`1.20×` faster** | **`1.16 GiB`** vs `1.87 GiB` (**`1.61×`↓**) |
 | **Standalone `KECCAK_N_LOG=20` (`1.05M` perms)** | `1,110–1,133 ms` pair (`947 ms` iso) | **`884.2 ms` Std / `849.8 ms` PGO** (`800–805 ms` iso) | **`1.31×` pair / `1.18×–1.22×` iso** | **`3.97 GiB`** vs `7.26 GiB` (**`1.83×`↓, `-3.29 GiB`**) |
 
 ### Key Reports, Scripts & Upstream PR Patches
-- Latest CPU milestone report: [`notes/track1-cpu-turbo-m12.md`](notes/track1-cpu-turbo-m12.md) (and M2–M11 history in [`notes/`](notes/))
+- Latest CPU milestone report: [`notes/track1-cpu-turbo-m13.md`](notes/track1-cpu-turbo-m13.md) (and M2–M12 history in [`notes/`](notes/))
 - Live 9950X benchmark log (100% Track 1): [`notes/live-cpu-benchmark-9950x.md`](notes/live-cpu-benchmark-9950x.md)
 - Ready-to-apply upstream PR patches for `leanEthereum/leanVM`: [`upstream-prs/`](upstream-prs/README.md) (5 surgical patches verified with `git -C repos/leanVM apply --check`)
 - One-command comparison & PGO scripts: [`scripts/bench.sh`](scripts/bench.sh) ([`scripts/compare.py`](scripts/compare.py)) and [`scripts/build_pgo.sh`](scripts/build_pgo.sh)

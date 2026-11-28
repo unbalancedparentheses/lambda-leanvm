@@ -1433,136 +1433,114 @@ unsafe fn xor5_512(a: __m512i, b: __m512i, c: __m512i, d: __m512i, e: __m512i) -
     }
 }
 
+/// Zero-spill in-place 8-way AVX-512 Keccak-f[1600] round (`<= 31` live ZMMs: `a[0..25]` stays
+/// 100% register-pinned across all 24 rounds, eliminating the 25-ZMM `e` ping-pong buffer!).
 #[inline(always)]
-unsafe fn chi_row_x8(out: &mut [__m512i; STATE_LANES], c: &mut [__m512i; 5], y: usize, b: [__m512i; 5], rc: u64) {
+unsafe fn keccak_round_inplace_x8(a: &mut [__m512i; STATE_LANES], rc: u64) {
     unsafe {
-        let mut r = [
-            _mm512_ternarylogic_epi64::<0xD2>(b[0], b[1], b[2]),
-            _mm512_ternarylogic_epi64::<0xD2>(b[1], b[2], b[3]),
-            _mm512_ternarylogic_epi64::<0xD2>(b[2], b[3], b[4]),
-            _mm512_ternarylogic_epi64::<0xD2>(b[3], b[4], b[0]),
-            _mm512_ternarylogic_epi64::<0xD2>(b[4], b[0], b[1]),
-        ];
-        if y == 0 {
-            r[0] = _mm512_xor_si512(r[0], _mm512_set1_epi64(rc as i64));
+        // Theta: c[0..5] (5 ZMMs) + d (1 ZMM) = 31 ZMMs live, then c[0..5] all die!
+        let c0 = xor5_512(a[0], a[5], a[10], a[15], a[20]);
+        let c1 = xor5_512(a[1], a[6], a[11], a[16], a[21]);
+        let c2 = xor5_512(a[2], a[7], a[12], a[17], a[22]);
+        let c3 = xor5_512(a[3], a[8], a[13], a[18], a[23]);
+        let c4 = xor5_512(a[4], a[9], a[14], a[19], a[24]);
+
+        macro_rules! xor_col {
+            ($x:expr, $d:expr) => {{
+                let d = $d;
+                a[$x] = _mm512_xor_si512(a[$x], d);
+                a[$x + 5] = _mm512_xor_si512(a[$x + 5], d);
+                a[$x + 10] = _mm512_xor_si512(a[$x + 10], d);
+                a[$x + 15] = _mm512_xor_si512(a[$x + 15], d);
+                a[$x + 20] = _mm512_xor_si512(a[$x + 20], d);
+            }};
         }
-        for x in 0..5 {
-            out[5 * y + x] = r[x];
-            c[x] = if y == 0 { r[x] } else { _mm512_xor_si512(c[x], r[x]) };
+        xor_col!(0, _mm512_xor_si512(c4, _mm512_rol_epi64::<1>(c1)));
+        xor_col!(1, _mm512_xor_si512(c0, _mm512_rol_epi64::<1>(c2)));
+        xor_col!(2, _mm512_xor_si512(c1, _mm512_rol_epi64::<1>(c3)));
+        xor_col!(3, _mm512_xor_si512(c2, _mm512_rol_epi64::<1>(c4)));
+        xor_col!(4, _mm512_xor_si512(c3, _mm512_rol_epi64::<1>(c0)));
+
+        // Rho + Pi in-place along the single 24-element cycle (only 2 scratch ZMMs!).
+        let mut cur = a[1];
+        macro_rules! step_pi {
+            ($dst:expr, $rot:literal) => {{
+                let next = a[$dst];
+                a[$dst] = _mm512_rol_epi64::<$rot>(cur);
+                cur = next;
+            }};
         }
+        step_pi!(10, 1);
+        step_pi!(7, 3);
+        step_pi!(11, 6);
+        step_pi!(17, 10);
+        step_pi!(18, 15);
+        step_pi!(3, 21);
+        step_pi!(5, 28);
+        step_pi!(16, 36);
+        step_pi!(8, 45);
+        step_pi!(21, 55);
+        step_pi!(24, 2);
+        step_pi!(4, 14);
+        step_pi!(15, 27);
+        step_pi!(23, 41);
+        step_pi!(19, 56);
+        step_pi!(13, 8);
+        step_pi!(12, 25);
+        step_pi!(2, 43);
+        step_pi!(20, 62);
+        step_pi!(14, 18);
+        step_pi!(22, 39);
+        step_pi!(9, 61);
+        step_pi!(6, 20);
+        a[1] = _mm512_rol_epi64::<44>(cur);
+
+        // Chi in-place row-by-row (only 2 scratch ZMMs!) + Iota on `a[0]`.
+        for y in 0..5 {
+            let b = 5 * y;
+            let t0 = a[b];
+            let t1 = a[b + 1];
+            a[b] = _mm512_ternarylogic_epi64::<0xD2>(t0, t1, a[b + 2]);
+            a[b + 1] = _mm512_ternarylogic_epi64::<0xD2>(t1, a[b + 2], a[b + 3]);
+            a[b + 2] = _mm512_ternarylogic_epi64::<0xD2>(a[b + 2], a[b + 3], a[b + 4]);
+            a[b + 3] = _mm512_ternarylogic_epi64::<0xD2>(a[b + 3], a[b + 4], t0);
+            a[b + 4] = _mm512_ternarylogic_epi64::<0xD2>(a[b + 4], t0, t1);
+        }
+        a[0] = _mm512_xor_si512(a[0], _mm512_set1_epi64(rc as i64));
     }
 }
 
+/// Final round computing ONLY the 4 digest lanes `a[0..4]` (Keccak-256 output).
 #[inline(always)]
-unsafe fn keccak_round_x8<const ROWS: usize>(
-    a: &[__m512i; STATE_LANES],
-    out: &mut [__m512i; STATE_LANES],
-    c: &mut [__m512i; 5],
-    rc: u64,
-) {
+unsafe fn keccak_final_row0_x8(a: &mut [__m512i; STATE_LANES], rc: u64) {
     unsafe {
-        let d: [__m512i; 5] = [
-            _mm512_xor_si512(c[4], _mm512_rol_epi64::<1>(c[1])),
-            _mm512_xor_si512(c[0], _mm512_rol_epi64::<1>(c[2])),
-            _mm512_xor_si512(c[1], _mm512_rol_epi64::<1>(c[3])),
-            _mm512_xor_si512(c[2], _mm512_rol_epi64::<1>(c[4])),
-            _mm512_xor_si512(c[3], _mm512_rol_epi64::<1>(c[0])),
-        ];
-        macro_rules! t {
-            ($i:expr) => {
-                _mm512_xor_si512(a[$i], d[$i % 5])
-            };
-        }
-        chi_row_x8(
-            out,
-            c,
-            0,
-            [
-                t!(0),
-                _mm512_rol_epi64::<44>(t!(6)),
-                _mm512_rol_epi64::<43>(t!(12)),
-                _mm512_rol_epi64::<21>(t!(18)),
-                _mm512_rol_epi64::<14>(t!(24)),
-            ],
-            rc,
+        let c0 = xor5_512(a[0], a[5], a[10], a[15], a[20]);
+        let c1 = xor5_512(a[1], a[6], a[11], a[16], a[21]);
+        let c2 = xor5_512(a[2], a[7], a[12], a[17], a[22]);
+        let c3 = xor5_512(a[3], a[8], a[13], a[18], a[23]);
+        let c4 = xor5_512(a[4], a[9], a[14], a[19], a[24]);
+
+        let b0 = _mm512_xor_si512(a[0], _mm512_xor_si512(c4, _mm512_rol_epi64::<1>(c1)));
+        let b1 = _mm512_rol_epi64::<44>(_mm512_xor_si512(a[6], _mm512_xor_si512(c0, _mm512_rol_epi64::<1>(c2))));
+        let b2 = _mm512_rol_epi64::<43>(_mm512_xor_si512(a[12], _mm512_xor_si512(c1, _mm512_rol_epi64::<1>(c3))));
+        let b3 = _mm512_rol_epi64::<21>(_mm512_xor_si512(a[18], _mm512_xor_si512(c2, _mm512_rol_epi64::<1>(c4))));
+        let b4 = _mm512_rol_epi64::<14>(_mm512_xor_si512(a[24], _mm512_xor_si512(c3, _mm512_rol_epi64::<1>(c0))));
+
+        a[0] = _mm512_xor_si512(
+            _mm512_ternarylogic_epi64::<0xD2>(b0, b1, b2),
+            _mm512_set1_epi64(rc as i64),
         );
-        if ROWS > 1 {
-            chi_row_x8(
-                out,
-                c,
-                1,
-                [
-                    _mm512_rol_epi64::<28>(t!(3)),
-                    _mm512_rol_epi64::<20>(t!(9)),
-                    _mm512_rol_epi64::<3>(t!(10)),
-                    _mm512_rol_epi64::<45>(t!(16)),
-                    _mm512_rol_epi64::<61>(t!(22)),
-                ],
-                rc,
-            );
-        }
-        if ROWS > 2 {
-            chi_row_x8(
-                out,
-                c,
-                2,
-                [
-                    _mm512_rol_epi64::<1>(t!(1)),
-                    _mm512_rol_epi64::<6>(t!(7)),
-                    _mm512_rol_epi64::<25>(t!(13)),
-                    _mm512_rol_epi64::<8>(t!(19)),
-                    _mm512_rol_epi64::<18>(t!(20)),
-                ],
-                rc,
-            );
-        }
-        if ROWS > 3 {
-            chi_row_x8(
-                out,
-                c,
-                3,
-                [
-                    _mm512_rol_epi64::<27>(t!(4)),
-                    _mm512_rol_epi64::<36>(t!(5)),
-                    _mm512_rol_epi64::<10>(t!(11)),
-                    _mm512_rol_epi64::<15>(t!(17)),
-                    _mm512_rol_epi64::<56>(t!(23)),
-                ],
-                rc,
-            );
-        }
-        if ROWS > 4 {
-            chi_row_x8(
-                out,
-                c,
-                4,
-                [
-                    _mm512_rol_epi64::<62>(t!(2)),
-                    _mm512_rol_epi64::<55>(t!(8)),
-                    _mm512_rol_epi64::<39>(t!(14)),
-                    _mm512_rol_epi64::<41>(t!(15)),
-                    _mm512_rol_epi64::<2>(t!(21)),
-                ],
-                rc,
-            );
-        }
+        a[1] = _mm512_ternarylogic_epi64::<0xD2>(b1, b2, b3);
+        a[2] = _mm512_ternarylogic_epi64::<0xD2>(b2, b3, b4);
+        a[3] = _mm512_ternarylogic_epi64::<0xD2>(b3, b4, b0);
     }
 }
 
 #[inline(always)]
 unsafe fn keccak_permute_x8(a: &mut [__m512i; STATE_LANES]) {
     unsafe {
-        let mut c = [
-            xor5_512(a[0], a[5], a[10], a[15], a[20]),
-            xor5_512(a[1], a[6], a[11], a[16], a[21]),
-            xor5_512(a[2], a[7], a[12], a[17], a[22]),
-            xor5_512(a[3], a[8], a[13], a[18], a[23]),
-            xor5_512(a[4], a[9], a[14], a[19], a[24]),
-        ];
-        let mut e = *a;
-        for &[rc0, rc1] in RC.as_chunks::<2>().0 {
-            keccak_round_x8::<5>(a, &mut e, &mut c, rc0);
-            keccak_round_x8::<5>(&e, a, &mut c, rc1);
+        for &rc in &RC {
+            keccak_round_inplace_x8(a, rc);
         }
     }
 }
@@ -1570,20 +1548,10 @@ unsafe fn keccak_permute_x8(a: &mut [__m512i; STATE_LANES]) {
 #[inline(always)]
 unsafe fn keccak_permute_first_row_x8(a: &mut [__m512i; STATE_LANES]) {
     unsafe {
-        let mut c = [
-            xor5_512(a[0], a[5], a[10], a[15], a[20]),
-            xor5_512(a[1], a[6], a[11], a[16], a[21]),
-            xor5_512(a[2], a[7], a[12], a[17], a[22]),
-            xor5_512(a[3], a[8], a[13], a[18], a[23]),
-            xor5_512(a[4], a[9], a[14], a[19], a[24]),
-        ];
-        let mut e = *a;
-        for &[rc0, rc1] in RC[..RC.len() - 2].as_chunks::<2>().0 {
-            keccak_round_x8::<5>(a, &mut e, &mut c, rc0);
-            keccak_round_x8::<5>(&e, a, &mut c, rc1);
+        for &rc in &RC[..RC.len() - 1] {
+            keccak_round_inplace_x8(a, rc);
         }
-        keccak_round_x8::<5>(a, &mut e, &mut c, RC[RC.len() - 2]);
-        keccak_round_x8::<1>(&e, a, &mut c, RC[RC.len() - 1]);
+        keccak_final_row0_x8(a, RC[RC.len() - 1]);
     }
 }
 

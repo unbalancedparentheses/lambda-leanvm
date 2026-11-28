@@ -1,18 +1,18 @@
 # Live 9950X CPU Head-to-Head Benchmark Report — Byte-Identical `leanVM` (Zero Verifier Changes)
 
-**Date:** 2026-11-28 (Milestone 12 Standard & PGO clean-idle verified! See [`notes/track1-cpu-turbo-m12.md`](track1-cpu-turbo-m12.md))  
+**Date:** 2026-11-28 (Milestone 13 Standard & PGO verified! See [`notes/track1-cpu-turbo-m13.md`](track1-cpu-turbo-m13.md))  
 **Machine:** AMD Ryzen 9 9950X (16-core / 32-thread Zen 5, AVX-512 + `GFNI` + `VPCLMULQDQ` + `VBMI`, dual 32 MiB CCD L3, 123 GiB DDR5), **CPU-only**.  
 **Invariants:**
 - **`repos/leanVM/` is 100% untouched** — zero changes to EF's verifier or protocol.
 - **Bit-for-bit identical proofs (`turbo_proof.to_bytes() == ef_proof.to_bytes()`, `0` byte differences)** verified on all leaves and `8→1` recursion proofs (Standard & PGO) by EF's unmodified `aggregation::verify` and `verifier::verify_keccak_batch`.
 - **Zero extrapolations:** every single number below is directly measured live warm-vs-warm on this exact 9950X.
 
-> **Milestone 12 Warm-vs-Warm `leanXMSS` Clean-Idle Records (`0` Byte Diffs):**
-> - **Rate `1/2` `11,200`-sig 2-CCD tree:** **`4.008 s` PGO / `4.013–4.023 s` Std (`2,784–2,794 sigs/s` — `1.28×` vs EF warm `5.119 s` / `1.59×` vs `leanvm-bench`!)** (`8` leaves in `3.538 s` = `3,166 sigs/s`!)
-> - **Rate `1/2` `11,200`-sig Sequential tree:** **`4.236 s` Std / `4.275 s` PGO (`2,620–2,644 sigs/s`, `1.20×` vs EF warm)** in **`3.08–3.12 GiB` RAM (`-24%` to `-25%` / `-1.0 GiB` less than EF!)**
-> - **Rate `1/2` `1,400` leaf (isolated warm):** **`463.2 ms` Std (`3,022 sigs/s`!) / `475.0 ms` PGO (`1.15×–1.18×` vs EF `545.3 ms`)** in **`3.08–3.12 GiB` RAM**
-> - **Rate `1/4` `11,200`-sig 2-CCD tree (`phys_only=1`):** **`4.689 s` PGO / `4.737 s` Std (`2,364–2,389 sigs/s`, `1.16×` vs EF warm `5.431 s`)** (`5.14 GiB` combined = `2.57 GiB`/worker, `8→1` rec `411.5 ms` / `400.0 ms` VM!)
-> - **Rate `1/4` `11,200`-sig Sequential tree:** **`4.904 s` PGO / `4.956 s` Std (`2,260–2,284 sigs/s`, `1.11×` vs EF warm)**
+> **Milestone 13 Warm-vs-Warm `leanXMSS` Verified Records (`0` Byte Diffs):**
+> - **Rate `1/2` `11,200`-sig 2-CCD tree:** **`4.013 s` Std (`2,791 sigs/s`!, 8 leaves in `3.528 s` = `3,175 sigs/s`, CCD0 `3.427 s`!)** at **`6.03–6.04 GiB` combined workers / `3.20 GiB` rec** (head-to-head A/B vs M12: **`-105` to `-186 ms` faster** & **`-100` to `-160 MiB` less RAM**!)
+> - **Rate `1/2` `11,200`-sig Sequential tree:** **`4.121 s` warm / `4.175 s` measured PGO (`2,682–2,718 sigs/s`, `1.28×` vs EF warm `5.263 s`)** and **`4.148 s` warm Std (`2,700 sigs/s`, `1.24×`)** in **`3.02–3.04 GiB` RAM (`-26%` / `-1.06 GiB` less than EF!)**
+> - **Rate `1/2` `1,400` leaf (paired warm):** **`454.1 ms` PGO (`3,083 sigs/s`, `1.29×` vs EF `586.5 ms`) / `457.8 ms` Std (`3,058 sigs/s`, `448.0 ms` VM, `1.26×` vs EF `575.0 ms`)** in **`3.02–3.04 GiB` RAM**
+> - **Rate `1/4` `11,200`-sig 2-CCD tree (`phys_only=1`):** **`4.674 s` PGO (`2,396 sigs/s`, `1.16×` vs EF warm `5.401–5.431 s`)**, `Parent Rec PeakRSS = 2.04 GiB`
+> - **Rate `1/4` `11,200`-sig Sequential tree:** **`4.970 s` full Std (`2,254 sigs/s`)** in **`3.10 GiB` RAM (`-270 MiB` vs M12!)**
 
 *(Archived non-Track-1 Track 2 `Keccak-WARP` benchmark rows have been moved to [`other-tracks/notes/track2-live-cpu-benchmark-9950x.md`](../other-tracks/notes/track2-live-cpu-benchmark-9950x.md).)*
 
