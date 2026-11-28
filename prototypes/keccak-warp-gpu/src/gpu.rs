@@ -64,6 +64,7 @@ pub struct KeccakWarpGpu {
     pipe_warp8: wgpu::ComputePipeline,
     pipe_ntt_pad: wgpu::ComputePipeline,
     pipe_ntt_stage: wgpu::ComputePipeline,
+    pipe_ntt_stage_w32: wgpu::ComputePipeline,
     pipe_gkr_gpoly_r0: wgpu::ComputePipeline,
     pipe_gkr_r1_quad: wgpu::ComputePipeline,
     pipe_gkr_r1_lin: wgpu::ComputePipeline,
@@ -334,6 +335,7 @@ impl KeccakWarpGpu {
             pipe_warp8: make_pipe(&device, &mod_warp8, "warp8_accum", "warp8_accumulate"),
             pipe_ntt_pad: make_pipe(&device, &mod_ntt, "ntt_pad", "ntt_transpose_pad"),
             pipe_ntt_stage: make_pipe(&device, &mod_ntt, "ntt_stage", "ntt_stage"),
+            pipe_ntt_stage_w32: make_pipe(&device, &mod_ntt, "ntt_stage_w32", "ntt_stage_w32"),
             pipe_gkr_gpoly_r0: make_pipe(&device, &mod_gkr, "gkr_gpoly_r0", "gkr_gpoly_r0"),
             pipe_gkr_r1_quad: make_pipe(&device, &mod_gkr, "gkr_r1_quad", "gkr_r1_quad"),
             pipe_gkr_r1_lin: make_pipe(&device, &mod_gkr, "gkr_r1_lin", "gkr_r1_lin"),
@@ -873,6 +875,290 @@ impl KeccakWarpGpu {
         self.queue.submit(Some(enc.finish()));
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         (cw_buf, t0.elapsed().as_secs_f64() * 1e3)
+    }
+
+    /// Rate-1/2 Split-Coset VRAM Additive NTT (`cw_lo` = coset 0, `cw_hi` = coset 1, each `msg_len * lanes` K-elems).
+    /// Supports `b = 21` (`2^22 * 64 K = 2.00 GiB`) cleanly as `1.00 GiB + 1.00 GiB <= 2,047 MiB` max binding!
+    /// Bit-exact with `keccak_warp_v1::ntt::AdditiveNtt::encode_rs_k` at `log_inv_rate = 1`.
+    pub fn encode_rs_k_r2_split_vram_into(
+        &self,
+        witness_k_buf: &wgpu::Buffer,
+        tw_buf: &wgpu::Buffer,
+        cw_lo_buf: &wgpu::Buffer,
+        cw_hi_buf: &wgpu::Buffer,
+        msg_len: u32,
+        lanes: u32,
+    ) -> f64 {
+        let log_sub = msg_len.trailing_zeros();
+        let pad_params = [msg_len, msg_len, lanes, 0];
+        let pad_p_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("r2_pad_p"),
+            contents: bytemuck::cast_slice(&pad_params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let pad_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("r2_pad_bg"),
+            layout: &self.pipe_ntt_pad.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: pad_p_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: witness_k_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: cw_lo_buf.as_entire_binding() },
+            ],
+        });
+
+        let make_coset_stages = |cw_buf: &wgpu::Buffer, coset_idx: u32| {
+            let mut stages = Vec::new();
+            let mut rem = log_sub;
+            while rem > 0 {
+                let d = rem.min(5);
+                let level_hi = rem - 1;
+                let n_groups = 1u32 << (log_sub - d);
+                let g_per_wg = 32u32 >> d;
+                let (wx, wz) = dispatch_2d(n_groups.div_ceil(g_per_wg));
+                let wy = lanes.div_ceil(32);
+                let np = [log_sub, level_hi, d, lanes, n_groups, coset_idx, 0, 0];
+                let np_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("r2_ntt_p"),
+                    contents: bytemuck::cast_slice(&np),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("r2_ntt_bg"),
+                    layout: &self.pipe_ntt_stage_w32.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: np_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: tw_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: cw_buf.as_entire_binding() },
+                    ],
+                });
+                stages.push((bg, wx, wy, wz));
+                rem -= d;
+            }
+            stages
+        };
+        let stages_lo = make_coset_stages(cw_lo_buf, 0);
+        let stages_hi = make_coset_stages(cw_hi_buf, 1);
+        let half_bytes = (msg_len as u64) * (lanes as u64) * 8;
+
+        let t0 = Instant::now();
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let r_tiles = msg_len.div_ceil(16);
+            let (py, pz) = dispatch_2d(r_tiles);
+            let px = lanes.div_ceil(16);
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.pipe_ntt_pad);
+            pass.set_bind_group(0, &pad_bg, &[]);
+            pass.dispatch_workgroups(px, py, pz);
+        }
+        // Top butterfly (`level = log_sub`, twiddle == 0) copies transposed witness into BOTH halves!
+        enc.copy_buffer_to_buffer(cw_lo_buf, 0, cw_hi_buf, 0, half_bytes);
+        for (bg, wx, wy, wz) in stages_lo.iter().chain(stages_hi.iter()) {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.pipe_ntt_stage_w32);
+            pass.set_bind_group(0, bg, &[]);
+            pass.dispatch_workgroups(*wx, *wy, *wz);
+        }
+        self.queue.submit(Some(enc.finish()));
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        t0.elapsed().as_secs_f64() * 1e3
+    }
+
+    /// Build a full Keccak-384 Merkle tree into pre-allocated VRAM `level_bufs` (ZERO per-proof VRAM allocs!).
+    pub fn build_merkle_384_vram_tree_into(
+        &self,
+        leaf_bufs: &[(&wgpu::Buffer, u32)],
+        level_bufs: &[wgpu::Buffer],
+        stride_bytes: u32,
+        pad_byte: u8,
+    ) -> (Digest384, f64) {
+        let stride_u32 = stride_bytes / 4;
+        let total_leaves: u32 = leaf_bufs.iter().map(|(_, n)| *n).sum();
+        let depth = total_leaves.trailing_zeros() as usize;
+        assert_eq!(level_bufs.len(), depth + 1);
+
+        let mut leaf_bgs = Vec::new();
+        let mut offset = 0u32;
+        for &(lbuf, count) in leaf_bufs {
+            let params = [count, stride_u32, pad_byte as u32, offset];
+            let p_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("leaf_p"), contents: bytemuck::cast_slice(&params), usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("leaf_bg"),
+                layout: &self.pipe_hash_leaves.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: p_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: lbuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: level_bufs[0].as_entire_binding() },
+                ],
+            });
+            leaf_bgs.push((bg, count));
+            offset += count;
+        }
+
+        let mut level_steps = Vec::with_capacity(depth);
+        let mut cur_nodes = total_leaves;
+        for lv in 0..depth {
+            let n_parents = cur_nodes / 2;
+            let params = [n_parents, pad_byte as u32, 0, 0];
+            let p_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("lv_p"), contents: bytemuck::cast_slice(&params), usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("lv_bg"),
+                layout: &self.pipe_hash_level.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: p_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: level_bufs[lv].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: level_bufs[lv + 1].as_entire_binding() },
+                ],
+            });
+            level_steps.push((bg, n_parents));
+            cur_nodes = n_parents;
+        }
+
+        let t0 = Instant::now();
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        for (bg, count) in &leaf_bgs {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.pipe_hash_leaves);
+            pass.set_bind_group(0, bg, &[]);
+            pass.dispatch_workgroups(count.div_ceil(128), 1, 1);
+        }
+        for (bg, n_parents) in &level_steps {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.pipe_hash_level);
+            pass.set_bind_group(0, bg, &[]);
+            pass.dispatch_workgroups(n_parents.div_ceil(128), 1, 1);
+        }
+        self.queue.submit(Some(enc.finish()));
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let root: Digest384 = self.read_buffer_bytes(&level_bufs[depth], DIGEST_BYTES as u64).try_into().unwrap();
+        (root, ms)
+    }
+
+    /// Extract a bit-exact `keccak_warp_v1::merkle::PrunedOpening` directly from VRAM `leaf_bufs` + `level_bufs`
+    /// in ONE batched copy encoder (`< 2 ms`, ZERO full-tree readback!).
+    pub fn open_pruned_merkle_384_vram(
+        &self,
+        leaf_bufs: &[(&wgpu::Buffer, u32)],
+        level_bufs: &[wgpu::Buffer],
+        stride_bytes: u32,
+        query_indices: &[usize],
+    ) -> keccak_warp_v1::merkle::PrunedOpening {
+        use std::collections::BTreeSet;
+        let depth = level_bufs.len() - 1;
+        let num_leaves = 1usize << depth;
+        let unique: Vec<usize> = {
+            let set: BTreeSet<usize> = query_indices.iter().copied().collect();
+            set.into_iter().collect()
+        };
+
+        // Match `keccak_warp_v1::merkle::MerkleTree::open_pruned` sibling order 100% bit-exact!
+        let mut cur_level: BTreeSet<usize> = unique.iter().map(|&i| num_leaves + i).collect();
+        let mut sib_coords: Vec<(usize, usize)> = Vec::new();
+        let mut lv = 0usize;
+        while cur_level.len() > 1 || *cur_level.iter().next().unwrap() > 1 {
+            let base = num_leaves >> lv;
+            let mut next_level = BTreeSet::new();
+            for &node in &cur_level {
+                let sib = node ^ 1;
+                if !cur_level.contains(&sib) {
+                    sib_coords.push((lv, sib - base));
+                }
+                next_level.insert(node >> 1);
+            }
+            cur_level = next_level;
+            lv += 1;
+            if cur_level.len() == 1 && *cur_level.iter().next().unwrap() == 1 {
+                break;
+            }
+        }
+
+        let leaf_sb = stride_bytes as u64;
+        let total_leaf_bytes = (unique.len() as u64) * leaf_sb;
+        let total_sib_bytes = (sib_coords.len() as u64) * (DIGEST_BYTES as u64);
+
+        let rb_leaves = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pruned_leaves_rb"),
+            size: total_leaf_bytes.max(32),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let rb_sibs = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pruned_sibs_rb"),
+            size: total_sib_bytes.max(32),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        for (qi, &leaf_idx) in unique.iter().enumerate() {
+            let mut rem = leaf_idx as u32;
+            for &(lbuf, count) in leaf_bufs {
+                if rem < count {
+                    enc.copy_buffer_to_buffer(
+                        lbuf,
+                        (rem as u64) * leaf_sb,
+                        &rb_leaves,
+                        (qi as u64) * leaf_sb,
+                        leaf_sb,
+                    );
+                    break;
+                }
+                rem -= count;
+            }
+        }
+        for (si, &(s_lv, s_idx)) in sib_coords.iter().enumerate() {
+            enc.copy_buffer_to_buffer(
+                &level_bufs[s_lv],
+                (s_idx as u64) * (DIGEST_BYTES as u64),
+                &rb_sibs,
+                (si as u64) * (DIGEST_BYTES as u64),
+                DIGEST_BYTES as u64,
+            );
+        }
+        self.queue.submit(Some(enc.finish()));
+
+        let l_slice = rb_leaves.slice(0..total_leaf_bytes);
+        let s_slice = rb_sibs.slice(0..total_sib_bytes);
+        l_slice.map_async(wgpu::MapMode::Read, |_| {});
+        if total_sib_bytes > 0 {
+            s_slice.map_async(wgpu::MapMode::Read, |_| {});
+        }
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+
+        let l_raw = l_slice.get_mapped_range().unwrap();
+        let leaves: Vec<(usize, Vec<u8>)> = unique
+            .iter()
+            .enumerate()
+            .map(|(qi, &idx)| {
+                let off = qi * (stride_bytes as usize);
+                (idx, l_raw[off..off + (stride_bytes as usize)].to_vec())
+            })
+            .collect();
+        drop(l_raw);
+        rb_leaves.unmap();
+
+        let siblings: Vec<Digest384> = if total_sib_bytes > 0 {
+            let s_raw = s_slice.get_mapped_range().unwrap();
+            let v: Vec<Digest384> = (0..sib_coords.len())
+                .map(|si| {
+                    let off = si * DIGEST_BYTES;
+                    s_raw[off..off + DIGEST_BYTES].try_into().unwrap()
+                })
+                .collect();
+            drop(s_raw);
+            rb_sibs.unmap();
+            v
+        } else {
+            Vec::new()
+        };
+
+        keccak_warp_v1::merkle::PrunedOpening { leaves, siblings }
     }
 
     pub fn run_warp8_accum_and_merkle(

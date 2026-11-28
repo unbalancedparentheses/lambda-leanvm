@@ -350,9 +350,17 @@ name = "keccak-warp-gpu"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "keccak-warp-v1",
  "pollster",
  "rayon",
  "wgpu",
+]
+
+[[package]]
+name = "keccak-warp-v1"
+version = "0.1.0"
+dependencies = [
+ "rayon",
 ]
 
 [[package]]

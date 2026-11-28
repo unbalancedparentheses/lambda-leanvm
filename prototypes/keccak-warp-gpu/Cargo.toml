@@ -8,7 +8,8 @@ description = "Portable wgpu GPU accelerator for Keccak-WARP-v1 (E256 tower, sta
 wgpu = "30.0.2"
 pollster = "0.4"
 bytemuck = { version = "1.21", features = ["derive"] }
-rayon = "1.10"
+rayon = "1.12.0"
+keccak-warp-v1 = { path = "../keccak-warp-v1" }
 
 [profile.release]
 opt-level = 3
