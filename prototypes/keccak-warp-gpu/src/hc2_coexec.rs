@@ -992,14 +992,16 @@ fn pack_products_cpu_range_single(
         .fold(
             || (kernel.scratch(), vec![E256x4Acc::zero(); P1_PAYLOAD_BITS / 4]),
             |(mut scratch, mut acc), g| {
+                let eq4 = E256x4::splat(eq_b[g]);
                 TLS_ADV.with(|cell| {
                     let mut adv = cell.borrow_mut();
-                    kernel.block_sums(&mut scratch, bw.block_into(layer, seg, g, &mut adv));
+                    kernel.block_sums_acc(
+                        &mut scratch,
+                        bw.block_into(layer, seg, g, &mut adv),
+                        eq4,
+                        &mut acc,
+                    );
                 });
-                let eq4 = E256x4::splat(eq_b[g]);
-                for c in 0..(P1_PAYLOAD_BITS / 4) {
-                    acc[c].mul_acc(eq4, E256x4::from_slice(&scratch.out[4 * c..]));
-                }
                 (scratch, acc)
             },
         )
@@ -1051,15 +1053,17 @@ fn pack_products_cpu_range_both(
             |(mut scratch, mut acc), task| {
                 let seg = task / cnt;
                 let g = start_g + (task % cnt);
-                TLS_ADV.with(|cell| {
-                    let mut adv = cell.borrow_mut();
-                    kernel.block_sums(&mut scratch, bw.block_into(layer, seg, g, &mut adv));
-                });
                 let eq_val = if seg == 0 { eq_b0[g] } else { eq_b1[g] };
                 let eq4 = E256x4::splat(eq_val);
-                for c in 0..(P1_PAYLOAD_BITS / 4) {
-                    acc[c].mul_acc(eq4, E256x4::from_slice(&scratch.out[4 * c..]));
-                }
+                TLS_ADV.with(|cell| {
+                    let mut adv = cell.borrow_mut();
+                    kernel.block_sums_acc(
+                        &mut scratch,
+                        bw.block_into(layer, seg, g, &mut adv),
+                        eq4,
+                        &mut acc,
+                    );
+                });
                 (scratch, acc)
             },
         )
