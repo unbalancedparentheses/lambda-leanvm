@@ -358,6 +358,7 @@ impl ProductSumsTurbo {
     }
 
     pub fn block_sums_acc(&self, s: &mut ProductScratch, block: &[u64], weight: F128, out_acc: &mut ProductAcc) {
+        assert!(block.len() >= BITS * BLOCK_WORDS, "block slice too short for product_sums");
         // SAFETY: AVX-512F/BW/GFNI/VPCLMULQDQ enabled via target-cpu=native on Zen 5.
         unsafe { self.block_sums_avx512(s, block, weight, out_acc) };
     }

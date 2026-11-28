@@ -533,6 +533,7 @@ impl RoundF128 {
     /// ZERO `cof` buffer!) when all weights are nonzero, with exact 3-cofactor fallback otherwise.
     #[inline]
     pub fn quad_sums(&self, rows: [&[u64]; 4]) -> [F128; 8] {
+        assert!(rows.iter().all(|r| r.len() >= ROW), "quad_sums rows must have length >= {ROW}");
         if self.scaled {
             return unsafe { self.quad_sums_scaled(rows) };
         }
@@ -1104,7 +1105,7 @@ pub fn fold_row_f128_ky<const N: usize>(
     lo: &[u64],
     others: [(&[u64], F128); N],
 ) {
-    debug_assert!(ky < 5 && lo.len() >= ROW);
+    assert!(ky < 5 && lo.len() >= ROW && others.iter().all(|(r, _)| r.len() >= ROW));
     let base = 320 * ky;
     unsafe {
         let weights: [(__m512i, __m512i, __m512i); N] = others.map(|(_, w)| {

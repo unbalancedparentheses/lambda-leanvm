@@ -36,11 +36,15 @@ fn add4(a: [F128; 4], b: [F128; 4]) -> [F128; 4] {
     std::array::from_fn(|i| a[i] + b[i])
 }
 
-fn sum_tasks(tasks: usize, parallel: bool, f: impl Fn(usize) -> [F128; 4] + Sync) -> [F128; 4] {
+fn add5(a: [F128; 5], b: [F128; 5]) -> [F128; 5] {
+    std::array::from_fn(|i| a[i] + b[i])
+}
+
+fn sum_tasks5(tasks: usize, parallel: bool, f: impl Fn(usize) -> [F128; 5] + Sync) -> [F128; 5] {
     if parallel {
-        parallel::map_reduce(tasks, || [F128::ZERO; 4], f, add4)
+        parallel::map_reduce(tasks, || [F128::ZERO; 5], f, add5)
     } else {
-        (0..tasks).map(f).fold([F128::ZERO; 4], add4)
+        (0..tasks).map(f).fold([F128::ZERO; 5], add5)
     }
 }
 
@@ -57,7 +61,7 @@ pub use vertical::{BaseGroup, Group};
     target_feature = "avx512bw",
     target_feature = "vpclmulqdq"
 ))]
-pub(crate) use vertical::{pack_and_products_f64_into, pack_and_products_into};
+pub(crate) use vertical::{ones_base_group, ones_group, pack_and_products_f64_into, pack_and_products_into};
 
 /// A product-tree level: extension-field `F128` for push/pull trees, pure base-field `F64` for
 /// the count tree, or pre-transposed AVX-512 `Group`/`BaseGroup` layout for `layer=2` (eliminating
@@ -373,22 +377,49 @@ impl SplitEq {
     }
 
     #[inline]
-    fn sum(&self, range: Range<usize>, term: impl Fn(usize, F128) -> [F128Unreduced; 4]) -> [F128; 4] {
+    fn sum5(&self, range: Range<usize>, term: impl Fn(usize, F128) -> [F128Unreduced; 5]) -> [F128; 5] {
         let mask = (1usize << self.lo_bits) - 1;
-        let mut total = [F128::ZERO; 4];
+        let mut total = [F128::ZERO; 5];
         let mut start = range.start;
         while start < range.end {
             let block = start >> self.lo_bits;
             let end = range.end.min((block + 1) << self.lo_bits);
-            let block_sum = (start..end).fold([F128Unreduced::ZERO; 4], |mut acc, p| {
+            let block_sum = (start..end).fold([F128Unreduced::ZERO; 5], |mut acc, p| {
                 let t = term(p, self.lo[p & mask]);
-                for i in 0..4 {
+                for i in 0..5 {
                     acc[i] ^= t[i];
                 }
                 acc
             });
-            total = add4(total, mul4([self.hi[block]; 4], block_sum.map(F128Unreduced::reduce)));
+            let hi = self.hi[block];
+            let r0 = mul4([hi; 4], std::array::from_fn(|i| block_sum[i].reduce()));
+            let r4 = hi * block_sum[4].reduce();
+            total = add5(total, [r0[0], r0[1], r0[2], r0[3], r4]);
             start = end;
+        }
+        total
+    }
+
+    fn sum_range(&self, range: Range<usize>) -> F128 {
+        let mask = (1usize << self.lo_bits) - 1;
+        let mut total = F128::ZERO;
+        let mut start = range.start;
+        while start < range.end {
+            let block = start >> self.lo_bits;
+            let blk_start = block << self.lo_bits;
+            let blk_end = (block + 1) << self.lo_bits;
+            if start == blk_start && blk_end <= range.end {
+                total += self.hi[block];
+                start = blk_end;
+            } else {
+                let end = range.end.min(blk_end);
+                let mut acc = F128::ZERO;
+                for p in start..end {
+                    acc += self.lo[p & mask];
+                }
+                total += self.hi[block] * acc;
+                start = end;
+            }
         }
         total
     }
@@ -426,7 +457,7 @@ impl SplitEq {
 }
 
 #[inline(always)]
-fn quartic_summand(lines: [[F128; 2]; 4], equality: F128) -> [F128Unreduced; 4] {
+fn quartic_summand(lines: [[F128; 2]; 4], equality: F128) -> [F128Unreduced; 5] {
     let [[g0, s0], [g1, s1], [g2, s2], [g3, s3]] = lines;
     let [a0, d0, right0, right2] = mul4([equality, equality, g2, s2], [g0, s0, g3, s3]);
     let [left0, left2, left_at_one, right_at_one] = mul4([a0, d0, a0 + d0, g2 + s2], [g1, s1, g1 + s1, g3 + s3]);
@@ -438,7 +469,7 @@ fn quartic_summand(lines: [[F128; 2]; 4], equality: F128) -> [F128Unreduced; 4] 
     );
     let cross_even = (left0 + left2).mul_unreduced(right0 + right2);
     let cross_high = (left1 + left2).mul_unreduced(right1 + right2);
-    [c0 ^ at_one, cross_even ^ c0 ^ c4 ^ middle, cross_high ^ middle ^ c4, c4]
+    [c0 ^ at_one, cross_even ^ c0 ^ c4 ^ middle, cross_high ^ middle ^ c4, c4, c0]
 }
 
 fn coarsen(ones: &[Range<usize>], shift: usize) -> Vec<Range<usize>> {
@@ -651,6 +682,23 @@ impl QuaternaryLayerState {
     }
 
     fn ensure_ext_values(&mut self) {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "vpclmulqdq"
+        ))]
+        {
+            self.leave_groups();
+            if let Some(g) = self.init_groups.take() {
+                let n = (64 * g.len()).min(4 * self.logical_rows);
+                self.values = vertical::unpack_ext_groups(&g, n);
+            }
+            if let Some(g) = self.init_base_groups.take() {
+                let n = (64 * g.len()).min(4 * self.logical_rows);
+                self.values = vertical::unpack_base_groups(&g, n);
+            }
+        }
         if let Some(base) = self.base_values.take() {
             self.values = base.into_iter().map(F128::from).collect();
         }
@@ -724,11 +772,11 @@ impl QuaternaryLayerState {
         }
     }
 
-    fn round_message_scalar(&self, eq: &SplitEq) -> [F128; 4] {
-        debug_assert!(self.base_values.is_none());
+    fn round_message_scalar(&mut self, eq: &SplitEq) -> ([F128; 4], F128) {
+        self.ensure_ext_values();
         let stored_rows = self.values.len() / 4;
         let full_pairs = stored_rows / 2;
-        let summand = |pair: usize, weight: F128| -> [F128Unreduced; 4] {
+        let summand = |pair: usize, weight: F128| -> [F128Unreduced; 5] {
             let (lo, hi) = (8 * pair, 8 * pair + 4);
             let lines = [0, 1, 2, 3].map(|child| {
                 let at_zero = self.values[lo + child];
@@ -740,13 +788,20 @@ impl QuaternaryLayerState {
         let rows = window_rows(full_pairs);
         let window = |index: usize| {
             let base = index * rows;
-            runs(base..(base + rows).min(full_pairs), &identity)
-                .filter(|(_, ones)| !ones)
-                .fold([F128::ZERO; 4], |acc, (run, _)| add4(acc, eq.sum(run, summand)))
+            let mut acc = [F128::ZERO; 5];
+            for (run, ones) in runs(base..(base + rows).min(full_pairs), &identity) {
+                if ones {
+                    acc[4] += eq.sum_range(run);
+                } else {
+                    acc = add5(acc, eq.sum5(run, summand));
+                }
+            }
+            acc
         };
-        let mut message = sum_tasks(full_pairs.div_ceil(rows), full_pairs >= PAR_THRESHOLD, window);
+        let mut message = sum_tasks5(full_pairs.div_ceil(rows), full_pairs >= PAR_THRESHOLD, window);
+        let mut active_pairs = full_pairs;
         if !stored_rows.is_multiple_of(2) {
-            let tail = eq.sum(full_pairs..full_pairs + 1, |pair, weight| {
+            let tail = eq.sum5(full_pairs..full_pairs + 1, |pair, weight| {
                 let lo = 8 * pair;
                 let lines = [0, 1, 2, 3].map(|child| {
                     let at_zero = self.values[lo + child];
@@ -754,9 +809,14 @@ impl QuaternaryLayerState {
                 });
                 quartic_summand(lines, weight)
             });
-            message = add4(message, tail);
+            message = add5(message, tail);
+            active_pairs += 1;
         }
-        message
+        let logical_pairs = self.logical_rows / 2;
+        if active_pairs < logical_pairs {
+            message[4] += eq.sum_range(active_pairs..logical_pairs);
+        }
+        ([message[0], message[1], message[2], message[3]], message[4])
     }
 
     fn fold_scalar(&mut self, challenge: F128) {
@@ -806,7 +866,7 @@ impl QuaternaryLayerState {
         self.ones = identity;
     }
 
-    fn fold_and_message_scalar(&mut self, challenge: F128, eq: &SplitEq) -> [F128; 4] {
+    fn fold_and_message_scalar(&mut self, challenge: F128, eq: &SplitEq) -> ([F128; 4], F128) {
         self.ensure_ext_values();
         let stored_rows = self.values.len() / 4;
         let rows = stored_rows.div_ceil(2);
@@ -836,7 +896,7 @@ impl QuaternaryLayerState {
                     *out = std::array::from_fn(|i| left[i] + product[i]);
                 }
             }
-            let summand = |pair: usize, weight: F128| -> [F128Unreduced; 4] {
+            let summand = |pair: usize, weight: F128| -> [F128Unreduced; 5] {
                 let lo = 8 * (pair - first);
                 let left = &stage[lo..lo + 4];
                 let right = if 2 * pair + 1 < rows {
@@ -847,18 +907,27 @@ impl QuaternaryLayerState {
                 let lines = std::array::from_fn(|i| [left[i], left[i] + right[i]]);
                 quartic_summand(lines, weight)
             };
-            let message = runs(first..end, &identity_pairs)
-                .filter(|(_, ones)| !ones)
-                .fold([F128::ZERO; 4], |acc, (run, _)| add4(acc, eq.sum(run, summand)));
+            let mut message = [F128::ZERO; 5];
+            for (run, ones) in runs(first..end, &identity_pairs) {
+                if ones {
+                    message[4] += eq.sum_range(run);
+                } else {
+                    message = add5(message, eq.sum5(run, summand));
+                }
+            }
             let len = 4 * (end_row - 2 * first);
             unsafe { dst.slice(8 * first, len).write_copy_of_slice(&stage[..len]) };
             message
         };
-        let message = sum_tasks(pairs.div_ceil(PAIRS), rows >= PAR_THRESHOLD, task);
+        let mut message = sum_tasks5(pairs.div_ceil(PAIRS), rows >= PAR_THRESHOLD, task);
+        let logical_pairs = self.logical_rows / 4;
+        if pairs < logical_pairs {
+            message[4] += eq.sum_range(pairs..logical_pairs);
+        }
         self.values = unsafe { primitives::assume_init_vec(next) };
         self.logical_rows /= 2;
         self.ones = identity;
-        message
+        ([message[0], message[1], message[2], message[3]], message[4])
     }
 
     fn children(&self) -> [F128; 4] {
@@ -869,7 +938,7 @@ impl QuaternaryLayerState {
 }
 
 fn round_messages_all(
-    trees: &[QuaternaryLayerState; N_BUS_TREES],
+    trees: &mut [QuaternaryLayerState; N_BUS_TREES],
     eq: &SplitEq,
     r_active: F128,
     claims: &[F128; N_BUS_TREES],
@@ -884,7 +953,12 @@ fn round_messages_all(
         let inputs = trees.each_ref().map(QuaternaryLayerState::input_view);
         return vertical::message_all_4pt(inputs, eq, trees[0].logical_rows, r_active, claims);
     }
-    (trees.each_ref().map(|tree| tree.round_message_scalar(eq)), [F128::ZERO; N_BUS_TREES])
+    let mut msgs = [[F128::ZERO; 4]; N_BUS_TREES];
+    let mut q0s = [F128::ZERO; N_BUS_TREES];
+    for t in 0..N_BUS_TREES {
+        (msgs[t], q0s[t]) = trees[t].round_message_scalar(eq);
+    }
+    (msgs, q0s)
 }
 
 fn fold_and_message(
@@ -920,10 +994,12 @@ fn fold_and_message(
             tree.leave_groups();
         }
     }
-    (
-        trees.each_mut().map(|tree| tree.fold_and_message_scalar(challenge, eq)),
-        [F128::ZERO; N_BUS_TREES],
-    )
+    let mut msgs = [[F128::ZERO; 4]; N_BUS_TREES];
+    let mut q0s = [F128::ZERO; N_BUS_TREES];
+    for t in 0..N_BUS_TREES {
+        (msgs[t], q0s[t]) = trees[t].fold_and_message_scalar(challenge, eq);
+    }
+    (msgs, q0s)
 }
 
 #[cfg(all(
@@ -1394,6 +1470,17 @@ mod vertical {
 
     pub type Group = [V128; 8];
     pub type BaseGroup = [V64; 8];
+
+    #[inline(always)]
+    pub(crate) fn ones_group() -> Group {
+        [V128::splat(F128::ONE); 8]
+    }
+
+    #[inline(always)]
+    pub(crate) fn ones_base_group() -> BaseGroup {
+        [V64::splat(F64::ONE); 8]
+    }
+
     const TASK: usize = 32;
 
     #[inline(always)]
@@ -2196,7 +2283,7 @@ pub(crate) fn prove_products(leaves: [Leaves; N_BUS_TREES], ps: &mut ProverState
         let t_msg0 = std::time::Instant::now();
         let (mut messages, mut msg_q0s) = if round_count > 0 {
             let eq = SplitEq::new(&point[1..]);
-            round_messages_all(&trees, &eq, point[0], &round_claims)
+            round_messages_all(&mut trees, &eq, point[0], &round_claims)
         } else {
             ([[F128::ZERO; 4]; N_BUS_TREES], [F128::ZERO; N_BUS_TREES])
         };
@@ -2271,4 +2358,96 @@ pub(crate) fn prove_products(leaves: [Leaves; N_BUS_TREES], ps: &mut ProverState
     }
 
     Products { point, values }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mle_eval_f128(vals: &[F128], pt: &[F128]) -> F128 {
+        let eq = eq_table(pt);
+        vals.iter().zip(&eq).map(|(&v, &e)| v * e).sum()
+    }
+
+    #[test]
+    fn bus_gkr_zero_and_one_coordinate_scalar_fallback() {
+        // Test wide layer (`logical_rows = 2048 >= VERTICAL_ROWS`) with `r = 0` and `r = 1`
+        // across ALL `LevelData` variants (`Ext`, `Base`, `ExtGroups`, `BaseGroups`), verifying
+        // exact `Q(0)` and `Q(1)` and subsequent 4-point re-entry!
+        let width = 2048usize;
+        let n_elems = 4 * width;
+        let ext0: Vec<F128> = (0..n_elems)
+            .map(|i| F128::new((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, (i as u64) ^ 0xA5A5))
+            .collect();
+        let ext1: Vec<F128> = (0..n_elems)
+            .map(|i| F128::new((i as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9) | 1, (i as u64).wrapping_add(17)))
+            .collect();
+        let base2: Vec<F64> = (0..n_elems)
+            .map(|i| F64((i as u64).wrapping_mul(0x94D0_49BB_1331_11EB) | 1))
+            .collect();
+
+        // Expected parent layer (products of 4-tuples)
+        let prod_ext = |v: &[F128]| -> Vec<F128> {
+            v.chunks_exact(4).map(|c| c[0] * c[1] * c[2] * c[3]).collect()
+        };
+        let prod_base = |v: &[F64]| -> Vec<F128> {
+            v.chunks_exact(4).map(|c| F128::from(c[0] * c[1] * c[2] * c[3])).collect()
+        };
+        let p0 = prod_ext(&ext0);
+        let p1 = prod_ext(&ext1);
+        let p2 = prod_base(&base2);
+
+        // Point with `point[0] == 0` (triggers r == 0 fallback!) and `point[1] == 1`, `point[2] == non-zero`
+        let mut pt = vec![F128::ZERO, F128::ONE];
+        for k in 2..11 {
+            pt.push(F128::new(k as u64 + 7, k as u64 * 13 + 3));
+        }
+        let claims = [mle_eval_f128(&p0, &pt), mle_eval_f128(&p1, &pt), mle_eval_f128(&p2, &pt)];
+
+        // Pack into `ExtGroups` and `BaseGroups` to exercise unpack + scalar fallback on `r == 0`!
+        let mut g0 = vec![MaybeUninit::<Group>::uninit(); n_elems / 64];
+        let mut f0 = level(n_elems / 4);
+        pack_and_products_into(&ext0, &mut g0, &mut f0, None);
+        let g0 = unsafe { primitives::assume_init_vec(g0) };
+
+        let mut g1 = vec![MaybeUninit::<Group>::uninit(); n_elems / 64];
+        let mut f1 = level(n_elems / 4);
+        pack_and_products_into(&ext1, &mut g1, &mut f1, None);
+        let g1 = unsafe { primitives::assume_init_vec(g1) };
+
+        let mut g2 = vec![MaybeUninit::<BaseGroup>::uninit(); n_elems / 64];
+        let mut f2 = level_f64(n_elems / 4);
+        pack_and_products_f64_into(&base2, &mut g2, &mut f2, None);
+        let g2 = unsafe { primitives::assume_init_vec(g2) };
+
+        let mut trees = [
+            QuaternaryLayerState::new(LevelData::ExtGroups(g0, n_elems), width, Vec::new(), Vec::new()),
+            QuaternaryLayerState::new(LevelData::ExtGroups(g1, n_elems), width, Vec::new(), Vec::new()),
+            QuaternaryLayerState::new(LevelData::BaseGroups(g2, n_elems), width, Vec::new(), Vec::new()),
+        ];
+
+        // Round 0 with `r_active = point[0] = 0`: `Q(0)` MUST equal `claims[t]`!
+        let eq0 = SplitEq::new(&pt[1..]);
+        let (msgs0, q0s0) = round_messages_all(&mut trees, &eq0, pt[0], &claims);
+        for t in 0..N_BUS_TREES {
+            assert_eq!(q0s0[t], claims[t], "tree {t}: Q(0) must equal claim when r=0");
+            assert_ne!(q0s0[t], F128::ZERO, "tree {t}: Q(0) should be nonzero");
+        }
+
+        // Fold with random challenge `ch0` and verify Round 1 (`r_next = point[1] = 1`) matches!
+        let ch0 = F128::new(0x1234_5678, 0x9ABC_DEF0);
+        let mut next_claims = [F128::ZERO; N_BUS_TREES];
+        for t in 0..N_BUS_TREES {
+            let [diff, c2, c3, c4] = msgs0[t];
+            let c1 = diff + c2 + c3 + c4;
+            next_claims[t] = q0s0[t] + ch0 * (c1 + ch0 * (c2 + ch0 * (c3 + ch0 * c4)));
+        }
+        let eq1 = SplitEq::new(&pt[2..]);
+        let (msgs1, q0s1) = fold_and_message(&mut trees, ch0, &eq1, pt[1], &next_claims);
+        for t in 0..N_BUS_TREES {
+            // Since `r_next = 1`, `Q(1) = Q(0) + diff` MUST equal `next_claims[t]`!
+            let q1 = q0s1[t] + msgs1[t][0];
+            assert_eq!(q1, next_claims[t], "tree {t}: Q(1) must equal next_claim when r=1");
+        }
+    }
 }

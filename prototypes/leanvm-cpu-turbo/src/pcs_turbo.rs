@@ -100,22 +100,34 @@ fn ood_sample_turbo(ps: &mut ProverState, stack: &[F64], log_n: usize) -> StackC
         let low = primitives::multilinear::packed_eq(&low_point[..LOW_VARS]);
         let high = eq_table(&low_point[LOW_VARS..]);
         let n_rows = stack.len() >> LOW_VARS;
+        let rem = stack.len() & ((1 << LOW_VARS) - 1);
         let n_chunks = n_rows.div_ceil(CHUNK_ROWS);
-        parallel::map_reduce(
-            n_chunks,
-            || F128::ZERO,
-            |ci| {
-                let r0 = ci * CHUNK_ROWS;
-                let r1 = (r0 + CHUNK_ROWS).min(n_rows);
-                let mut acc = F128Unreduced::ZERO;
-                for r in r0..r1 {
-                    let d = dot_base(&low, &stack[r << LOW_VARS..(r + 1) << LOW_VARS]).reduce();
-                    acc ^= high[r].mul_unreduced(d);
-                }
-                acc.reduce()
-            },
-            |a, b| a + b,
-        )
+        let mut total = if n_chunks > 0 {
+            parallel::map_reduce(
+                n_chunks,
+                || F128::ZERO,
+                |ci| {
+                    let r0 = ci * CHUNK_ROWS;
+                    let r1 = (r0 + CHUNK_ROWS).min(n_rows);
+                    let mut acc = F128Unreduced::ZERO;
+                    for r in r0..r1 {
+                        let d = dot_base(&low, &stack[r << LOW_VARS..(r + 1) << LOW_VARS]).reduce();
+                        acc ^= high[r].mul_unreduced(d);
+                    }
+                    acc.reduce()
+                },
+                |a, b| a + b,
+            )
+        } else {
+            F128::ZERO
+        };
+        if rem > 0 {
+            let mut pad = [F64::ZERO; 1 << LOW_VARS];
+            pad[..rem].copy_from_slice(&stack[n_rows << LOW_VARS..]);
+            let d = dot_base(&low, &pad).reduce();
+            total += high[n_rows] * d;
+        }
+        total
     };
     ps.add_scalar(value);
     StackClaim::Point {
@@ -2656,7 +2668,17 @@ pub fn open_commitment_turbo_raw(
         let wtns_next = ligero_commit_ext(&p, mu - k_next, k_next, config.log_inv_rates[level + 1], reuse);
         ps.add_root(&wtns_next.root());
         ps.add_scalars(&p_high);
-        t_commit += tc.elapsed().as_secs_f64() * 1e3;
+        let lc_ms = tc.elapsed().as_secs_f64() * 1e3;
+        t_commit += lc_ms;
+        if prof {
+            println!(
+                "      [PROF L{}_commit] mu={mu} k={k_next} r={} block_len={} words={} -> {lc_ms:.2} ms",
+                level + 1,
+                config.log_inv_rates[level + 1],
+                wtns_next.block_len,
+                wtns_next.block_len * 2 * wtns_next.num_interleaved
+            );
+        }
 
         let to = Instant::now();
         ps.grind(OOD_GRINDING_BITS);
@@ -2748,5 +2770,24 @@ pub fn open_commitment_turbo_raw(
         t_induce += ti.elapsed().as_secs_f64() * 1e3;
 
         wtns_prev = Some(wtns_next);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ood_sample_handles_partial_row_below_1024() {
+        let log_n = 15;
+        let stack: Vec<F64> = (0..512).map(|i| F64((i as u64 + 1).wrapping_mul(0x9E37_79B9))).collect();
+        let mut ps = ProverState::new([0u64; 4], [1u64; 4]);
+        let claim = ood_sample_turbo(&mut ps, &stack, log_n);
+        let StackClaim::Point { low_point, value, .. } = claim;
+        let mut padded = vec![F64::ZERO; 1 << log_n];
+        padded[..stack.len()].copy_from_slice(&stack);
+        let expected = primitives::multilinear::mle_eval(&padded, &low_point);
+        assert_eq!(value, expected);
+        assert_ne!(value, F128::ZERO);
     }
 }

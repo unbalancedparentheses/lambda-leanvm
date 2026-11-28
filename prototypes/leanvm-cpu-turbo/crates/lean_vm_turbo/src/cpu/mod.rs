@@ -18,11 +18,8 @@ use verifier::layout::{BYTECODE_FINAL_COUNTERS, MEMORY_0, MEMORY_1, MEMORY_FINAL
 mod execute;
 #[path = "../../../../../../repos/leanVM/crates/experimental_prover/lean_vm_core/src/cpu/hints.rs"]
 pub mod hints;
-#[path = "../../../../../../repos/leanVM/crates/experimental_prover/lean_vm_core/src/cpu/layout.rs"]
 pub mod layout;
-#[path = "../../../../../../repos/leanVM/crates/experimental_prover/lean_vm_core/src/cpu/segments.rs"]
 mod segments;
-#[path = "../../../../../../repos/leanVM/crates/experimental_prover/lean_vm_core/src/cpu/trace.rs"]
 mod trace;
 
 pub(crate) use execute::Cell;

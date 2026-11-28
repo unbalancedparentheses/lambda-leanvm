@@ -1,7 +1,8 @@
 //! 100% Byte-Identical Turbo `leanVM` Prover Crate (`TurboLeanVmProver: isa::Prover`).
 //!
-//! Includes EF's unmodified `constraints`, `gkr`, `leaf`, `tables`, `transcript`, and `cpu/{execute,
-//! hints, layout, segments, trace}` read-only via `#[path]`, and drops in our three Turbo CPU engines:
+//! Includes EF's unmodified `tables`, `transcript`, and `cpu/{execute, hints}` read-only via `#[path]`,
+//! with local Turbo CPU engines in `constraints`, `gkr`, `leaf`, `keccak`, `pcs`, `witness`, and
+//! `cpu/{layout, segments, trace}`:
 //!   1. `witness.rs`: `MADV_HUGEPAGE` THP on the entire VM stacked witness (`alloc_stack`)
 //!   2. `keccak.rs`: Checkpointed `TurboWitness::from_committed` (`K=3`, 3.12× lower Keccak RAM,
 //!      fused AVX-512 Keccak) + `prove_gkr_turbo` (512-bit L1d-tiled `products`, 22-pt `skip`,

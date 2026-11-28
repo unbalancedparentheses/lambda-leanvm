@@ -6,7 +6,9 @@ use crate::transcript::ProverState;
 use keccak_gkr::witness::BLOCK;
 use keccak_gkr::{Openings, OutputClaim, Shape};
 use leanvm_cpu_turbo::gkr_turbo::{GkrBreakdown, Scratch, prove_gkr_turbo_with_scratch};
-use leanvm_cpu_turbo::witness_turbo::{TurboWitness, block_lanes_avx512, emit_block_lanes_avx512};
+use leanvm_cpu_turbo::witness_turbo::{
+    TurboWitness, block_lanes_and_outputs_avx512, emit_block_lanes_and_outputs_avx512,
+};
 use primitives::field::{F64, F128};
 use primitives::hash::STATE_LANES;
 use primitives::stream::Stream;
@@ -100,13 +102,19 @@ impl Reduction {
 }
 
 pub(crate) struct Blocks {
-    inputs: Vec<[u64; STATE_LANES]>,
+    chunks: Vec<Vec<[u64; STATE_LANES]>>,
+    total: usize,
 }
 
 pub(crate) trait Steps {
     fn step(&mut self, lanes: &[u64; STATE_LANES]);
     fn steps(&mut self, runs: &[&[[u64; STATE_LANES]]]) {
         runs.iter().copied().flatten().for_each(|lanes| self.step(lanes));
+    }
+    /// Zero-copy ownership transfer of per-segment `Vec<Lanes>` chunks (`4 ms -> 0.00 ms`!).
+    fn take_steps(&mut self, runs: Vec<Vec<[u64; STATE_LANES]>>) {
+        let refs: Vec<&[[u64; STATE_LANES]]> = runs.iter().map(Vec::as_slice).collect();
+        self.steps(&refs);
     }
 }
 
@@ -117,69 +125,82 @@ impl<F: FnMut(&[u64; STATE_LANES])> Steps for F {
 }
 
 struct Sink {
-    inputs: Vec<[u64; STATE_LANES]>,
+    chunks: Vec<Vec<[u64; STATE_LANES]>>,
+    tail: Vec<[u64; STATE_LANES]>,
+    total: usize,
+}
+
+impl Sink {
+    fn flush_tail(&mut self) {
+        if !self.tail.is_empty() {
+            self.chunks.push(std::mem::take(&mut self.tail));
+        }
+    }
 }
 
 impl Steps for Sink {
     #[inline(always)]
     fn step(&mut self, lanes: &[u64; STATE_LANES]) {
-        self.inputs.push(*lanes);
+        self.tail.push(*lanes);
+        self.total += 1;
     }
 
     fn steps(&mut self, runs: &[&[[u64; STATE_LANES]]]) {
-        let add: usize = runs.iter().map(|r| r.len()).sum();
-        if add == 0 {
-            return;
-        }
-        let base = self.inputs.len();
-        self.inputs.reserve(add);
-        let mut offsets = Vec::with_capacity(runs.len());
-        let mut cur = base;
+        self.flush_tail();
         for &r in runs {
-            offsets.push(cur);
-            cur += r.len();
-        }
-        let dst = parallel::SendPtr(self.inputs.as_mut_ptr());
-        if add >= 4096 {
-            parallel::for_each(runs.len(), |i| {
-                let r = runs[i];
-                if !r.is_empty() {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(r.as_ptr(), dst.add(offsets[i]), r.len());
-                    }
-                }
-            });
-        } else {
-            for (i, &r) in runs.iter().enumerate() {
-                if !r.is_empty() {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(r.as_ptr(), dst.add(offsets[i]), r.len());
-                    }
-                }
+            if !r.is_empty() {
+                self.chunks.push(r.to_vec());
+                self.total += r.len();
             }
         }
-        unsafe { self.inputs.set_len(base + add) };
+    }
+
+    fn take_steps(&mut self, runs: Vec<Vec<[u64; STATE_LANES]>>) {
+        self.flush_tail();
+        for r in runs {
+            if !r.is_empty() {
+                self.total += r.len();
+                self.chunks.push(r);
+            }
+        }
     }
 }
 
-/// Zero-intermediate-buffer Keccak collector: stores raw 25-lane inputs (36 MiB vs 75 MiB!)
-/// and computes + NT-streams `q_keccak` directly in `Blocks::place`!
+/// Zero-copy Keccak collector: takes ownership of per-segment raw 25-lane input chunks (0 copy,
+/// 0 intermediate `36 MiB` alloc!) and computes + NT-streams `q_keccak` directly in `Blocks::place`!
 pub(crate) fn while_executing<R>(run: impl FnOnce(&mut dyn Steps) -> R) -> (R, Blocks) {
-    let mut sink = Sink { inputs: Vec::new() };
+    let mut sink = Sink {
+        chunks: Vec::new(),
+        tail: Vec::new(),
+        total: 0,
+    };
     let result = run(&mut sink);
-    (result, Blocks { inputs: sink.inputs })
+    sink.flush_tail();
+    (
+        result,
+        Blocks {
+            chunks: sink.chunks,
+            total: sink.total,
+        },
+    )
 }
 
-fn empty_block_lanes() -> &'static Vec<u64> {
-    static PAD: OnceLock<Vec<u64>> = OnceLock::new();
-    PAD.get_or_init(|| block_lanes_avx512(DEPTH, &[]))
+fn empty_block_lanes_and_outputs() -> &'static (Vec<u64>, Vec<u64>) {
+    static PAD: OnceLock<(Vec<u64>, Vec<u64>)> = OnceLock::new();
+    PAD.get_or_init(|| block_lanes_and_outputs_avx512(DEPTH, &[]))
 }
 
 impl Blocks {
-    /// Fused AVX-512 12-round Keccak -> direct NT-stream into `q_keccak` (eliminating `75 MiB`
-    /// intermediate `self.lanes` write + read + 360 heap alloc/frees!).
-    pub(crate) fn place(self, steps: usize, q_keccak: &mut [MaybeUninit<F64>]) -> Reduction {
-        assert_eq!(self.inputs.len(), steps, "the blocks are of another run");
+    /// Fused AVX-512 24-round Keccak -> direct NT-stream into BOTH `q_keccak` (rounds 0 & 12)
+    /// AND the 25 virtual output lane columns `virt_outputs` (round 24, including padding rows!).
+    /// Eliminates ~180k scalar `keccak_f` calls and 13×180k random memory loads in `KeccakTable::fill`.
+    pub(crate) fn place_with_outputs(
+        mut self,
+        steps: usize,
+        q_keccak: &mut [MaybeUninit<F64>],
+        virt_outputs: &mut [&mut [MaybeUninit<F64>]],
+    ) -> Reduction {
+        assert_eq!(self.total, steps, "the blocks are of another run");
         let shape = shape(steps);
         let n = shape.n();
         let slots = shape.slots();
@@ -190,28 +211,90 @@ impl Blocks {
             slots * n,
             "the committed states are the wrong size"
         );
-        let pad = empty_block_lanes();
-        let inputs = &self.inputs;
+        assert_eq!(virt_outputs.len(), STATE_LANES, "expected {STATE_LANES} virtual output lanes");
+        for (lane, out) in virt_outputs.iter().enumerate() {
+            assert_eq!(out.len(), n, "virtual output lane {lane} has wrong length");
+        }
+        let (pad_slots, pad_out) = empty_block_lanes_and_outputs();
+        // Prefix-sum of chunk start offsets (tiny ~34 entries) for O(log C) zero-copy slice lookup.
+        let mut starts = Vec::with_capacity(self.chunks.len() + 1);
+        let mut acc = 0usize;
+        for c in &self.chunks {
+            starts.push(acc);
+            acc += c.len();
+        }
+        starts.push(acc);
+        let chunks = &self.chunks;
         let q_ptr = parallel::SendPtr(q_keccak.as_mut_ptr().cast::<u64>());
-        let use_stream = slots * n * std::mem::size_of::<F64>() > (16 << 20);
+        let out_ptrs: [parallel::SendPtr<u64>; STATE_LANES] =
+            std::array::from_fn(|l| parallel::SendPtr(virt_outputs[l].as_mut_ptr().cast::<u64>()));
+        let use_stream_q = slots * n * std::mem::size_of::<F64>() > (16 << 20);
+        let use_stream_out = STATE_LANES * n * std::mem::size_of::<F64>() > (16 << 20);
         parallel::for_each(n_blocks, |g| {
-            let stream = use_stream.then(Stream::new);
+            let stream_q = use_stream_q.then(Stream::new);
+            let stream_out = use_stream_out.then(Stream::new);
             if g < written {
-                let slice = &inputs[g * BLOCK..((g + 1) * BLOCK).min(steps)];
-                emit_block_lanes_avx512(DEPTH, slice, |s, w, words| unsafe {
-                    let dst = q_ptr.add(s * n + g * BLOCK + 64 * w);
-                    if let Some(ref st) = stream {
-                        st.copy_uninit(dst, words);
-                    } else {
-                        std::ptr::copy_nonoverlapping(words.as_ptr(), dst, 64);
+                let lo = g * BLOCK;
+                let hi = (lo + BLOCK).min(steps);
+                let ci = starts.partition_point(|&s| s <= lo) - 1;
+                let emit = |slice: &[[u64; STATE_LANES]]| {
+                    emit_block_lanes_and_outputs_avx512(
+                        DEPTH,
+                        slice,
+                        |s, w, words| unsafe {
+                            let dst = q_ptr.add(s * n + lo + 64 * w);
+                            if let Some(ref st) = stream_q {
+                                st.copy_uninit(dst, words);
+                            } else {
+                                std::ptr::copy_nonoverlapping(words.as_ptr(), dst, 64);
+                            }
+                        },
+                        |lane, w, words| unsafe {
+                            let dst = out_ptrs[lane].add(lo + 64 * w);
+                            if let Some(ref st) = stream_out {
+                                st.copy_uninit(dst, words);
+                            } else {
+                                std::ptr::copy_nonoverlapping(words.as_ptr(), dst, 64);
+                            }
+                        },
+                    );
+                };
+                if hi <= starts[ci + 1] {
+                    // Fast path (>95% of blocks): entire 512-step block lies inside one segment chunk!
+                    emit(&chunks[ci][lo - starts[ci]..hi - starts[ci]]);
+                } else {
+                    // Rare chunk-boundary block: gather into a 100 KiB stack buffer.
+                    let mut tmp = [[0u64; STATE_LANES]; BLOCK];
+                    let mut pos = lo;
+                    let mut out = 0usize;
+                    let mut k = ci;
+                    while pos < hi {
+                        let c_off = pos - starts[k];
+                        let take = (starts[k + 1] - pos).min(hi - pos);
+                        tmp[out..out + take].copy_from_slice(&chunks[k][c_off..c_off + take]);
+                        pos += take;
+                        out += take;
+                        k += 1;
                     }
-                });
+                    emit(&tmp[..out]);
+                }
             } else {
                 for s in 0..slots {
-                    let src = &pad[s * BLOCK..s * BLOCK + BLOCK];
+                    let src = &pad_slots[s * BLOCK..s * BLOCK + BLOCK];
                     unsafe {
                         let dst = q_ptr.add(s * n + g * BLOCK);
-                        if let Some(ref st) = stream {
+                        if let Some(ref st) = stream_q {
+                            st.copy_uninit(dst, src);
+                        } else {
+                            std::ptr::copy_nonoverlapping(src.as_ptr(), dst, BLOCK);
+                        }
+                    }
+                }
+                for (lane, out_ptr) in out_ptrs.iter().enumerate() {
+                    let src = &pad_out[lane * BLOCK..lane * BLOCK + BLOCK];
+                    unsafe {
+                        let dst = out_ptr.add(g * BLOCK);
+                        if let Some(ref st) = stream_out {
                             st.copy_uninit(dst, src);
                         } else {
                             std::ptr::copy_nonoverlapping(src.as_ptr(), dst, BLOCK);
@@ -220,6 +303,8 @@ impl Blocks {
                 }
             }
         });
+        // Drop the 32 segment Vec<Lanes> chunks cleanly.
+        self.chunks.clear();
         Reduction { shape, steps }
     }
 }

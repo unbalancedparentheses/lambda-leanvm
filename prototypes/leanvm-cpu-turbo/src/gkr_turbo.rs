@@ -319,8 +319,8 @@ struct KyQuad {
     c1: [[u64; 320]; 4],
 }
 
-/// Pass 0 (`Tables`): `ky`-tiled `20.48 KiB` L1d-resident Standard-basis `RowMapsF128` + Cyclic-5
-/// `alpha` scaling + `quad_sums` + L3-aware NT stores (ZERO `102.4 KiB` L2 spill/reload!).
+/// Pass 0 (`Tables`): Standard-basis `RowMapsF128` + Cyclic-5 `alpha` scaling + `quad_sums`
+/// + L3-aware contiguous NT stores (`> 16 MiB` streams to DRAM, `<= 16 MiB` stays hot in L3!).
 #[allow(clippy::too_many_arguments)]
 fn pass_tables_tiled(
     witness: &TurboWitness,
@@ -353,6 +353,7 @@ fn pass_tables_tiled(
     let eq = eq_table(if group == 4 { &point[1..] } else { point });
     let (tasks, groups) = (to_active.live.div_ceil(group), to_active.m / group);
     let ptr = parallel::SendPtr(dst[..to_active.len() * ROW].as_mut_ptr());
+    let use_stream = to_active.len() * ROW * std::mem::size_of::<u64>() > (16 << 20);
 
     let mut sums = parallel::map_reduce_with_state(
         to_active.segments * tasks,
@@ -363,7 +364,7 @@ fn pass_tables_tiled(
             let r_start = group * t;
             let n = (to_active.live - r_start).min(group);
             let round_idx = rounds[segment];
-            let stream = Stream::new();
+            let stream = use_stream.then(Stream::new);
 
             with_quad_rows(group * ROW, |rows| {
                 with_advance_scratch(|adv| {
@@ -392,7 +393,11 @@ fn pass_tables_tiled(
                 let terms = round_f128.quad_sums(std::array::from_fn(row_ref));
                 sums.add_weighted(terms, eq[groups * segment + t]);
                 let out = unsafe { ptr.slice((to_active.live * segment + r_start) * ROW, n * ROW) };
-                stream.copy(out, &rows[..n * ROW]);
+                if let Some(ref st) = stream {
+                    st.copy(out, &rows[..n * ROW]);
+                } else {
+                    out.write_copy_of_slice(&rows[..n * ROW]);
+                }
             });
         },
         F128Sums::merge,

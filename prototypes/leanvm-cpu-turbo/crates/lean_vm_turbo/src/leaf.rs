@@ -415,9 +415,10 @@ pub(crate) fn build_leaves(
         .filter(|b| b.side == 2)
         .all(|b| b.const_part.c1 == 0 && b.terms.iter().all(|&(_, c)| c.c1 == 0));
 
-    // When AVX-512 is active and trees are large (`lens[0] >= 4096`), pack level-0 `values`
-    // directly into pre-transposed `Group` / `BaseGroup` layout (single transpose in `leaf.rs`,
-    // ZERO `V128::load_runs` / `transpose8` across 568 MiB in `Bus GKR layer=2` `msg0` + `fold r0`!).
+    // When AVX-512 is active and trees are large (`lens[0] >= 4096`), pack BOTH level-0 `values`
+    // AND level-2 `fours` directly into pre-transposed THP `Group` / `BaseGroup` layout (single
+    // transpose in `leaf.rs`, ZERO `V128::load_runs` / `transpose8` across 568 MiB in `layer=2`
+    // AND 142 MiB in `layer=4`!).
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
@@ -426,13 +427,15 @@ pub(crate) fn build_leaves(
     ))]
     if lens[0] >= 4096 {
         const CHUNK_G: usize = 1 << 10;
-        const CHUNKED_G: usize = 6; // 64 rows = 1 Group
+        const CHUNKED_G: usize = 8; // 256 rows = 4 leaf Groups = 1 fours Group
         let mut ext_groups: [Vec<MaybeUninit<gkr::Group>>; 2] = [
             leanvm_cpu_turbo::huge::uninit_huge_vec(lens[0].div_ceil(64)),
             leanvm_cpu_turbo::huge::uninit_huge_vec(lens[1].div_ceil(64)),
         ];
-        let mut ext_fours: [Vec<MaybeUninit<F128>>; 2] =
-            [gkr::level(lens[0].div_ceil(4)), gkr::level(lens[1].div_ceil(4))];
+        let mut ext_fours_g: [Vec<MaybeUninit<gkr::Group>>; 2] = [
+            leanvm_cpu_turbo::huge::uninit_huge_vec(lens[0].div_ceil(4).div_ceil(64)),
+            leanvm_cpu_turbo::huge::uninit_huge_vec(lens[1].div_ceil(4).div_ceil(64)),
+        ];
         let mut ext_sixteens: [Vec<MaybeUninit<F128>>; 2] =
             [gkr::level(lens[0].div_ceil(16)), gkr::level(lens[1].div_ceil(16))];
 
@@ -441,14 +444,22 @@ pub(crate) fn build_leaves(
         } else {
             Vec::new()
         };
-        let mut c_fours_b = if count_is_base { gkr::level_f64(lens[2].div_ceil(4)) } else { Vec::new() };
+        let mut c_fours_bg = if count_is_base {
+            leanvm_cpu_turbo::huge::uninit_huge_vec::<gkr::BaseGroup>(lens[2].div_ceil(4).div_ceil(64))
+        } else {
+            Vec::new()
+        };
         let mut c_sixteens_b = if count_is_base { gkr::level_f64(lens[2].div_ceil(16)) } else { Vec::new() };
         let mut c_groups_e = if !count_is_base {
             leanvm_cpu_turbo::huge::uninit_huge_vec::<gkr::Group>(lens[2].div_ceil(64))
         } else {
             Vec::new()
         };
-        let mut c_fours_e = if !count_is_base { gkr::level(lens[2].div_ceil(4)) } else { Vec::new() };
+        let mut c_fours_eg = if !count_is_base {
+            leanvm_cpu_turbo::huge::uninit_huge_vec::<gkr::Group>(lens[2].div_ceil(4).div_ceil(64))
+        } else {
+            Vec::new()
+        };
         let mut c_sixteens_e = if !count_is_base { gkr::level(lens[2].div_ceil(16)) } else { Vec::new() };
 
         let stream_ext_0 = [0, 1].map(|s| lens[s] * 16 > STREAM_CUTOFF_BYTES);
@@ -499,7 +510,7 @@ pub(crate) fn build_leaves(
             .flat_map(|(g, (&(kappa, _), (ext_g, base_g)))| {
                 let height = 1usize << kappa;
                 let count = (ext_g.len() + base_g.len()).max(1);
-                let rows = (TASK_LEAVES / count).next_power_of_two().clamp(64, height);
+                let rows = (TASK_LEAVES / count).next_power_of_two().clamp(256, height);
                 (0..height).step_by(rows).map(move |z| (g, z..z + rows))
             })
             .collect();
@@ -508,19 +519,19 @@ pub(crate) fn build_leaves(
             parallel::SendPtr(ext_groups[0].as_mut_ptr()),
             parallel::SendPtr(ext_groups[1].as_mut_ptr()),
         ];
-        let ext_f_ptrs = [
-            parallel::SendPtr(ext_fours[0].as_mut_ptr()),
-            parallel::SendPtr(ext_fours[1].as_mut_ptr()),
+        let ext_fg_ptrs = [
+            parallel::SendPtr(ext_fours_g[0].as_mut_ptr()),
+            parallel::SendPtr(ext_fours_g[1].as_mut_ptr()),
         ];
         let ext_s_ptrs = [
             parallel::SendPtr(ext_sixteens[0].as_mut_ptr()),
             parallel::SendPtr(ext_sixteens[1].as_mut_ptr()),
         ];
         let c_gb_ptr = parallel::SendPtr(c_groups_b.as_mut_ptr());
-        let c_fb_ptr = parallel::SendPtr(c_fours_b.as_mut_ptr());
+        let c_fbg_ptr = parallel::SendPtr(c_fours_bg.as_mut_ptr());
         let c_sb_ptr = parallel::SendPtr(c_sixteens_b.as_mut_ptr());
         let c_ge_ptr = parallel::SendPtr(c_groups_e.as_mut_ptr());
-        let c_fe_ptr = parallel::SendPtr(c_fours_e.as_mut_ptr());
+        let c_feg_ptr = parallel::SendPtr(c_fours_eg.as_mut_ptr());
         let c_se_ptr = parallel::SendPtr(c_sixteens_e.as_mut_ptr());
 
         parallel::for_each(tasks.len(), |task| {
@@ -542,39 +553,60 @@ pub(crate) fn build_leaves(
                 );
                 for blk in ext_g {
                     let leaves = unsafe { blk.fill(z0, leaves, cols) };
-                    let live = blk.rows.saturating_sub(z0).next_multiple_of(64).min(len);
-                    let live_g = live / 64;
+                    let live = blk.rows.saturating_sub(z0).next_multiple_of(256).min(len);
                     let at = blk.offset + z0;
-                    debug_assert_eq!(at % 64, 0);
+                    debug_assert_eq!(at % 256, 0);
                     let (p0, p1, p2, s0, s1, s2) = if blk.side < 2 {
                         (
                             ext_g_ptrs[blk.side],
-                            ext_f_ptrs[blk.side],
+                            ext_fg_ptrs[blk.side],
                             ext_s_ptrs[blk.side],
                             stream_ext_0[blk.side],
                             stream_ext_1[blk.side],
                             stream_ext_2[blk.side],
                         )
                     } else {
-                        (c_ge_ptr, c_fe_ptr, c_se_ptr, stream_c_0, stream_c_1, stream_c_2)
+                        (c_ge_ptr, c_feg_ptr, c_se_ptr, stream_c_0, stream_c_1, stream_c_2)
                     };
-                    // Stream `Group` directly from registers into `ext_groups` (ZERO `stage_g` copy!).
+                    // Stream BOTH `values` AND `fours` `Group`s straight from registers (0 extra transpose!).
                     let live_fours = gkr::pack_and_products_into(
                         &leaves[..live],
-                        unsafe { p0.slice(at / 64, live_g) },
+                        unsafe { p0.slice(at / 64, live / 64) },
                         &mut fours[..live / 4],
                         s0.then_some(&stream),
                     );
-                    gkr::products_into(live_fours, &mut sixteens[..live / 16]);
-                    fours[live / 4..].fill(MaybeUninit::new(F128::ONE));
+                    gkr::pack_and_products_into(
+                        live_fours,
+                        unsafe { p1.slice(at / 256, live / 256) },
+                        &mut sixteens[..live / 16],
+                        s1.then_some(&stream),
+                    );
+                    // Initialize any trailing padded groups to identity `1` so `assume_init_vec` has ZERO UB!
+                    if live < len {
+                        let ones_g = gkr::ones_group();
+                        let rem_g0 = (len - live) / 64;
+                        let rem_g1 = (len - live) / 256;
+                        unsafe {
+                            let d0 = p0.slice(at / 64 + live / 64, rem_g0);
+                            if s0 {
+                                for slot in d0.iter_mut() {
+                                    stream.copy_lines(slot.as_mut_ptr(), &ones_g);
+                                }
+                            } else {
+                                d0.fill(MaybeUninit::new(ones_g));
+                            }
+                            let d1 = p1.slice(at / 256 + live / 256, rem_g1);
+                            if s1 {
+                                for slot in d1.iter_mut() {
+                                    stream.copy_lines(slot.as_mut_ptr(), &ones_g);
+                                }
+                            } else {
+                                d1.fill(MaybeUninit::new(ones_g));
+                            }
+                        }
+                    }
                     sixteens[live / 16..].fill(MaybeUninit::new(F128::ONE));
                     unsafe {
-                        let f4 = fours.assume_init_ref();
-                        if s1 {
-                            stream.copy(p1.slice(at / 4, len / 4), f4);
-                        } else {
-                            p1.slice(at / 4, len / 4).write_copy_of_slice(f4);
-                        }
                         let f16 = sixteens.assume_init_ref();
                         if s2 {
                             stream.copy(p2.slice(at / 16, len / 16), f16);
@@ -591,26 +623,46 @@ pub(crate) fn build_leaves(
                     );
                     for blk in base_g {
                         let leaves_b = blk.fill_base(z0, leaves_b, cols);
-                        let live = blk.rows.saturating_sub(z0).next_multiple_of(64).min(len);
-                        let live_g = live / 64;
+                        let live = blk.rows.saturating_sub(z0).next_multiple_of(256).min(len);
                         let at = blk.offset + z0;
-                        debug_assert_eq!(at % 64, 0);
+                        debug_assert_eq!(at % 256, 0);
                         let live_fours = gkr::pack_and_products_f64_into(
                             &leaves_b[..live],
-                            unsafe { c_gb_ptr.slice(at / 64, live_g) },
+                            unsafe { c_gb_ptr.slice(at / 64, live / 64) },
                             &mut fours_b[..live / 4],
                             stream_c_0.then_some(&stream),
                         );
-                        gkr::products_f64_into(live_fours, &mut sixteens_b[..live / 16]);
-                        fours_b[live / 4..].fill(MaybeUninit::new(F64::ONE));
+                        gkr::pack_and_products_f64_into(
+                            live_fours,
+                            unsafe { c_fbg_ptr.slice(at / 256, live / 256) },
+                            &mut sixteens_b[..live / 16],
+                            stream_c_1.then_some(&stream),
+                        );
+                        if live < len {
+                            let ones_bg = gkr::ones_base_group();
+                            let rem_g0 = (len - live) / 64;
+                            let rem_g1 = (len - live) / 256;
+                            unsafe {
+                                let d0 = c_gb_ptr.slice(at / 64 + live / 64, rem_g0);
+                                if stream_c_0 {
+                                    for slot in d0.iter_mut() {
+                                        stream.copy_lines(slot.as_mut_ptr(), &ones_bg);
+                                    }
+                                } else {
+                                    d0.fill(MaybeUninit::new(ones_bg));
+                                }
+                                let d1 = c_fbg_ptr.slice(at / 256 + live / 256, rem_g1);
+                                if stream_c_1 {
+                                    for slot in d1.iter_mut() {
+                                        stream.copy_lines(slot.as_mut_ptr(), &ones_bg);
+                                    }
+                                } else {
+                                    d1.fill(MaybeUninit::new(ones_bg));
+                                }
+                            }
+                        }
                         sixteens_b[live / 16..].fill(MaybeUninit::new(F64::ONE));
                         unsafe {
-                            let f4 = fours_b.assume_init_ref();
-                            if stream_c_1 {
-                                stream.copy(c_fb_ptr.slice(at / 4, len / 4), f4);
-                            } else {
-                                c_fb_ptr.slice(at / 4, len / 4).write_copy_of_slice(f4);
-                            }
                             let f16 = sixteens_b.assume_init_ref();
                             if stream_c_2 {
                                 stream.copy(c_sb_ptr.slice(at / 16, len / 16), f16);
@@ -623,17 +675,18 @@ pub(crate) fn build_leaves(
             }
         });
 
-        // Small tail blocks (`kappa < CHUNKED_G = 6`) for sides 0 and 1.
+        // Small tail blocks (`kappa < CHUNKED_G = 8`) for sides 0 and 1.
         for side in 0..2 {
             let mut tail = lens[side];
             for blk in blocks.iter().filter(|b| b.side == side && b.kappa < CHUNKED_G) {
                 tail = tail.min(blk.offset);
             }
             if tail < lens[side] || sides[side].0.is_empty() {
-                let tail_aligned = (tail / 64) * 64;
-                assert_eq!(tail, tail_aligned, "descending stack_offsets aligns tail to 64");
+                let tail_aligned = (tail / 256) * 256;
+                assert_eq!(tail, tail_aligned, "descending stack_offsets aligns tail to 256");
                 let rem = lens[side] - tail;
-                let rem_padded = rem.max(1).next_multiple_of(64);
+                let rem_g0_len = rem.max(1).next_multiple_of(64);
+                let rem_padded = rem.max(1).next_multiple_of(256);
                 let mut tmp: Vec<MaybeUninit<F128>> = vec![MaybeUninit::new(F128::ONE); rem_padded];
                 for blk in blocks.iter().filter(|b| b.side == side && b.kappa < CHUNKED_G) {
                     let off = blk.offset - tail;
@@ -641,23 +694,38 @@ pub(crate) fn build_leaves(
                 }
                 let tmp = unsafe { primitives::assume_init_vec(tmp) };
                 let mut tmp_fours = gkr::level(rem_padded / 4);
-                gkr::pack_and_products_into(&tmp, &mut ext_groups[side][tail / 64..], &mut tmp_fours, None);
-                let fours = padded_products(&tmp[..rem], &mut ext_fours[side][tail / 4..]);
-                padded_products(fours, &mut ext_sixteens[side][tail / 16..]);
+                gkr::pack_and_products_into(
+                    &tmp[..rem_g0_len],
+                    &mut ext_groups[side][tail / 64..],
+                    &mut tmp_fours[..rem_g0_len / 4],
+                    None,
+                );
+                tmp_fours[rem_g0_len / 4..].fill(MaybeUninit::new(F128::ONE));
+                let tmp_fours_init = unsafe { tmp_fours.assume_init_ref() };
+                let mut tmp_sixteens = gkr::level(rem_padded / 16);
+                gkr::pack_and_products_into(
+                    tmp_fours_init,
+                    &mut ext_fours_g[side][tail / 256..],
+                    &mut tmp_sixteens,
+                    None,
+                );
+                let rem_fours = rem.div_ceil(4);
+                padded_products(&tmp_fours_init[..rem_fours], &mut ext_sixteens[side][tail / 16..]);
             }
         }
 
-        // Small tail blocks (`kappa < CHUNKED_G = 6`) for side 2.
+        // Small tail blocks (`kappa < CHUNKED_G = 8`) for side 2.
         {
             let mut tail = lens[2];
             for blk in blocks.iter().filter(|b| b.side == 2 && b.kappa < CHUNKED_G) {
                 tail = tail.min(blk.offset);
             }
             if tail < lens[2] || sides[2].0.is_empty() {
-                let tail_aligned = (tail / 64) * 64;
-                assert_eq!(tail, tail_aligned, "descending stack_offsets aligns tail to 64");
+                let tail_aligned = (tail / 256) * 256;
+                assert_eq!(tail, tail_aligned, "descending stack_offsets aligns tail to 256");
                 let rem = lens[2] - tail;
-                let rem_padded = rem.max(1).next_multiple_of(64);
+                let rem_g0_len = rem.max(1).next_multiple_of(64);
+                let rem_padded = rem.max(1).next_multiple_of(256);
                 if count_is_base {
                     let mut tmp: Vec<MaybeUninit<F64>> = vec![MaybeUninit::new(F64::ONE); rem_padded];
                     for blk in blocks.iter().filter(|b| b.side == 2 && b.kappa < CHUNKED_G) {
@@ -666,9 +734,23 @@ pub(crate) fn build_leaves(
                     }
                     let tmp = unsafe { primitives::assume_init_vec(tmp) };
                     let mut tmp_fours = gkr::level_f64(rem_padded / 4);
-                    gkr::pack_and_products_f64_into(&tmp, &mut c_groups_b[tail / 64..], &mut tmp_fours, None);
-                    let fours = padded_products_f64(&tmp[..rem], &mut c_fours_b[tail / 4..]);
-                    padded_products_f64(fours, &mut c_sixteens_b[tail / 16..]);
+                    gkr::pack_and_products_f64_into(
+                        &tmp[..rem_g0_len],
+                        &mut c_groups_b[tail / 64..],
+                        &mut tmp_fours[..rem_g0_len / 4],
+                        None,
+                    );
+                    tmp_fours[rem_g0_len / 4..].fill(MaybeUninit::new(F64::ONE));
+                    let tmp_fours_init = unsafe { tmp_fours.assume_init_ref() };
+                    let mut tmp_sixteens = gkr::level_f64(rem_padded / 16);
+                    gkr::pack_and_products_f64_into(
+                        tmp_fours_init,
+                        &mut c_fours_bg[tail / 256..],
+                        &mut tmp_sixteens,
+                        None,
+                    );
+                    let rem_fours = rem.div_ceil(4);
+                    padded_products_f64(&tmp_fours_init[..rem_fours], &mut c_sixteens_b[tail / 16..]);
                 } else {
                     let mut tmp: Vec<MaybeUninit<F128>> = vec![MaybeUninit::new(F128::ONE); rem_padded];
                     for blk in blocks.iter().filter(|b| b.side == 2 && b.kappa < CHUNKED_G) {
@@ -677,9 +759,23 @@ pub(crate) fn build_leaves(
                     }
                     let tmp = unsafe { primitives::assume_init_vec(tmp) };
                     let mut tmp_fours = gkr::level(rem_padded / 4);
-                    gkr::pack_and_products_into(&tmp, &mut c_groups_e[tail / 64..], &mut tmp_fours, None);
-                    let fours = padded_products(&tmp[..rem], &mut c_fours_e[tail / 4..]);
-                    padded_products(fours, &mut c_sixteens_e[tail / 16..]);
+                    gkr::pack_and_products_into(
+                        &tmp[..rem_g0_len],
+                        &mut c_groups_e[tail / 64..],
+                        &mut tmp_fours[..rem_g0_len / 4],
+                        None,
+                    );
+                    tmp_fours[rem_g0_len / 4..].fill(MaybeUninit::new(F128::ONE));
+                    let tmp_fours_init = unsafe { tmp_fours.assume_init_ref() };
+                    let mut tmp_sixteens = gkr::level(rem_padded / 16);
+                    gkr::pack_and_products_into(
+                        tmp_fours_init,
+                        &mut c_fours_eg[tail / 256..],
+                        &mut tmp_sixteens,
+                        None,
+                    );
+                    let rem_fours = rem.div_ceil(4);
+                    padded_products(&tmp_fours_init[..rem_fours], &mut c_sixteens_e[tail / 16..]);
                 }
             }
         }
@@ -695,31 +791,31 @@ pub(crate) fn build_leaves(
         };
 
         let [g0, g1] = ext_groups;
-        let [f0, f1] = ext_fours;
+        let [f0, f1] = ext_fours_g;
         let [s0, s1] = ext_sixteens;
         let l0 = gkr::Leaves {
             values: LevelData::ExtGroups(unsafe { primitives::assume_init_vec(g0) }, lens[0]),
-            fours: LevelData::Ext(unsafe { primitives::assume_init_vec(f0) }),
+            fours: LevelData::ExtGroups(unsafe { primitives::assume_init_vec(f0) }, lens[0].div_ceil(4)),
             sixteens: LevelData::Ext(unsafe { primitives::assume_init_vec(s0) }),
             ones: make_ones(0),
         };
         let l1 = gkr::Leaves {
             values: LevelData::ExtGroups(unsafe { primitives::assume_init_vec(g1) }, lens[1]),
-            fours: LevelData::Ext(unsafe { primitives::assume_init_vec(f1) }),
+            fours: LevelData::ExtGroups(unsafe { primitives::assume_init_vec(f1) }, lens[1].div_ceil(4)),
             sixteens: LevelData::Ext(unsafe { primitives::assume_init_vec(s1) }),
             ones: make_ones(1),
         };
         let l2 = if count_is_base {
             gkr::Leaves {
                 values: LevelData::BaseGroups(unsafe { primitives::assume_init_vec(c_groups_b) }, lens[2]),
-                fours: LevelData::Base(unsafe { primitives::assume_init_vec(c_fours_b) }),
+                fours: LevelData::BaseGroups(unsafe { primitives::assume_init_vec(c_fours_bg) }, lens[2].div_ceil(4)),
                 sixteens: LevelData::Base(unsafe { primitives::assume_init_vec(c_sixteens_b) }),
                 ones: make_ones(2),
             }
         } else {
             gkr::Leaves {
                 values: LevelData::ExtGroups(unsafe { primitives::assume_init_vec(c_groups_e) }, lens[2]),
-                fours: LevelData::Ext(unsafe { primitives::assume_init_vec(c_fours_e) }),
+                fours: LevelData::ExtGroups(unsafe { primitives::assume_init_vec(c_fours_eg) }, lens[2].div_ceil(4)),
                 sixteens: LevelData::Ext(unsafe { primitives::assume_init_vec(c_sixteens_e) }),
                 ones: make_ones(2),
             }
@@ -1029,6 +1125,22 @@ impl BusForm {
             out.prods.extend(form.prods);
         }
         out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn eval(&self, evals: &[F128], quadratic: bool) -> F128 {
+        let linear = if quadratic { F128::ZERO } else { self.linear(evals) };
+        self.prods
+            .iter()
+            .fold(linear, |acc, &(a, b, c)| acc + evals[a] * evals[b] * c)
+    }
+
+    #[cfg(test)]
+    fn linear(&self, evals: &[F128]) -> F128 {
+        self.coeffs
+            .iter()
+            .zip(evals)
+            .fold(self.constant, |acc, (&w, &v)| acc + w * v)
     }
 }
 

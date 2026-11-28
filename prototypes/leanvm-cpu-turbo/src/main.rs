@@ -274,8 +274,10 @@ fn main() {
         );
         if repeat > 1 {
             let mut sum = StageTimes::default();
+            let mut last_proof = None;
             for _ in 0..repeat {
-                let (_, t) = prove_ef_baseline(shape, &inputs, &config);
+                let (p, t) = prove_ef_baseline(shape, &inputs, &config);
+                last_proof = Some(p);
                 sum.witness_ms += t.witness_ms;
                 sum.commit_ms += t.commit_ms;
                 sum.output_ms += t.output_ms;
@@ -283,6 +285,8 @@ fn main() {
                 sum.open_ms += t.open_ms;
                 sum.total_ms += t.total_ms;
             }
+            verifier::verify_keccak_batch(&iv, n_log, DEPTH, LOG_INV_RATE, last_proof.as_ref().unwrap())
+                .expect("EF warm proof verify");
             let r = repeat as f64;
             println!(
                 "EF-ONLY warm({repeat}) (N_LOG={n_log}): total={:6.1} ms | witness={:5.1} commit={:5.1} output={:4.1} gkr={:5.1} open={:5.1} | PeakRSS={:.2} GiB",
@@ -306,11 +310,13 @@ fn main() {
         if repeat > 1 {
             let mut sum = StageTimes::default();
             let mut bd_sum = GkrBreakdown::default();
+            let mut last_proof = None;
             for _ in 0..repeat {
                 if !persist {
                     ws = TurboWorkspace::default();
                 }
-                let (_, t, bd) = prove_turbo(shape, &inputs, &config, ckpt_k, &mut ws);
+                let (p, t, bd) = prove_turbo(shape, &inputs, &config, ckpt_k, &mut ws);
+                last_proof = Some(p);
                 sum.witness_ms += t.witness_ms;
                 sum.commit_ms += t.commit_ms;
                 sum.output_ms += t.output_ms;
@@ -325,6 +331,8 @@ fn main() {
                 bd_sum.local_ms += bd.local_ms;
                 bd_sum.openings_ms += bd.openings_ms;
             }
+            verifier::verify_keccak_batch(&iv, n_log, DEPTH, LOG_INV_RATE, last_proof.as_ref().unwrap())
+                .expect("TURBO warm workspace-reused proof verify");
             let r = repeat as f64;
             println!(
                 "TURBO-ONLY warm({repeat}) (N_LOG={n_log}, K={ckpt_k}): total={:6.1} ms | witness={:5.1} commit={:5.1} output={:4.1} gkr={:5.1} open={:5.1} | PeakRSS={:.2} GiB",
@@ -366,12 +374,16 @@ fn main() {
     let mut ef_sum = StageTimes::default();
     let mut tb_sum = StageTimes::default();
     let mut bd_sum = GkrBreakdown::default();
+    let mut last_ef = None;
+    let mut last_tb = None;
     for _ in 0..repeat {
-        let (_, ef_t) = prove_ef_baseline(shape, &inputs, &config);
+        let (ep, ef_t) = prove_ef_baseline(shape, &inputs, &config);
+        last_ef = Some(ep);
         if !persist {
             ws = TurboWorkspace::default();
         }
-        let (_, tb_t, bd) = prove_turbo(shape, &inputs, &config, ckpt_k, &mut ws);
+        let (tp, tb_t, bd) = prove_turbo(shape, &inputs, &config, ckpt_k, &mut ws);
+        last_tb = Some(tp);
         ef_sum.witness_ms += ef_t.witness_ms;
         ef_sum.commit_ms += ef_t.commit_ms;
         ef_sum.output_ms += ef_t.output_ms;
@@ -394,6 +406,8 @@ fn main() {
         bd_sum.local_ms += bd.local_ms;
         bd_sum.openings_ms += bd.openings_ms;
     }
+    // Verify the final warm workspace-reused proof is ALSO 0-byte-diff & valid!
+    verify_and_compare(n_log, last_ef.as_ref().unwrap(), last_tb.as_ref().unwrap());
     let r = repeat as f64;
     println!(
         "\n=== Mean over {repeat} runs (N_LOG={n_log}, n={n}) ===\nEF    : total={:6.1} ms | witness={:5.1} commit={:5.1} output={:4.1} gkr={:5.1} open={:5.1}",

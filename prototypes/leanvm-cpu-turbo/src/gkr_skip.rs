@@ -22,7 +22,7 @@ use primitives::simd::transpose8;
 
 const BLOCK_WORDS: usize = 8;
 const LANES: usize = 8;
-/// Tight 22-point CRT (`deg(w * e1 * e2) <= 127 + 22 + 22 = 171 < 176 = 22 * 8`).
+/// Tight 22-point CRT (`deg(w * e1 * e2) <= 127 + 23 + 23 = 173 < 176 = 22 * 8`).
 const ACTIVE_POINTS: usize = 22;
 const POINTS: usize = 24;
 const RESIDUES: usize = POINTS / LANES; // 3

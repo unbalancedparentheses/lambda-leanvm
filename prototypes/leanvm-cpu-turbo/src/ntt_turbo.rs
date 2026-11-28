@@ -36,6 +36,19 @@ struct Line([F64; 8]);
 
 unsafe impl primitives::Plain for Line {}
 
+/// Alignment-checked 64-byte NT streaming store (zero UB / zero panic on unaligned src or dst!).
+#[inline(always)]
+unsafe fn stream_line_f64(stream: &Stream, dst: *mut F64, src: &[F64]) {
+    debug_assert_eq!(src.len(), 8);
+    if (dst as usize).is_multiple_of(64) {
+        let mut line = Line([F64::ZERO; 8]);
+        line.0.copy_from_slice(src);
+        unsafe { stream.copy_lines(dst.cast::<Line>(), &line) };
+    } else {
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst, 8) };
+    }
+}
+
 thread_local! {
     static SCRATCH: RefCell<Vec<F64>> = const { RefCell::new(Vec::new()) };
 }
@@ -207,6 +220,90 @@ fn fused_rows<const N: usize>(
     }
 }
 
+#[inline(always)]
+fn fused_lanes_avx512_masked<const N: usize, const TW: usize>(
+    src: Option<[&[F64]; N]>,
+    rows: &mut [&mut [F64]; N],
+    twiddles: &[F64; TW],
+    store_mask: u8,
+    mut kernel: impl FnMut(&mut RowVectors<N>, &[Twiddle; TW], usize),
+) {
+    const CHUNK: usize = LANE_VECTORS * 8;
+    let len = rows[0].len();
+    let tw = twiddles.map(|t| {
+        let kind = if t == F64::ZERO {
+            1
+        } else if t == F64::ONE {
+            2
+        } else {
+            0
+        };
+        (unsafe { _mm512_set1_epi64(t.0 as i64) }, kind)
+    });
+    let mut lane = 0;
+    while lane + CHUNK <= len {
+        let chunks: [&mut [F64; CHUNK]; N] = rows
+            .each_mut()
+            .map(|row| (&mut row[lane..lane + CHUNK]).try_into().unwrap());
+        let mut v: RowVectors<N> = match &src {
+            Some(src) => std::array::from_fn(|i| {
+                let from: &[F64; CHUNK] = src[i][lane..lane + CHUNK].try_into().unwrap();
+                std::array::from_fn(|k| load(from, k))
+            }),
+            None => std::array::from_fn(|i| std::array::from_fn(|k| load(&*chunks[i], k))),
+        };
+        kernel(&mut v, &tw, LANE_VECTORS);
+        for i in 0..N {
+            if (store_mask >> i) & 1 != 0 {
+                for k in 0..LANE_VECTORS {
+                    store(chunks[i], k, v[i][k]);
+                }
+            }
+        }
+        lane += CHUNK;
+    }
+    if lane < len {
+        let rem = len - lane;
+        if rem == 8 {
+            let mut v: RowVectors<N> = std::array::from_fn(|i| {
+                let v0 = match &src {
+                    Some(src) => load(&src[i][lane..lane + 8], 0),
+                    None => load(&rows[i][lane..lane + 8], 0),
+                };
+                [v0, unsafe { _mm512_setzero_si512() }]
+            });
+            kernel(&mut v, &tw, 1);
+            for i in 0..N {
+                if (store_mask >> i) & 1 != 0 {
+                    store(&mut rows[i][lane..lane + 8], 0, v[i][0]);
+                }
+            }
+        } else {
+            let reg = lane / 8;
+            let n = |k: usize| (rem - 8 * k).min(8);
+            let vectors = rem.div_ceil(8);
+            let mut v: RowVectors<N> = std::array::from_fn(|i| {
+                std::array::from_fn(|k| match &src {
+                    _ if k >= vectors => unsafe { _mm512_setzero_si512() },
+                    Some(src) => load_prefix(src[i], reg + k, n(k)),
+                    None => load_prefix(&*rows[i], reg + k, n(k)),
+                })
+            });
+            match vectors {
+                1 => kernel(&mut v, &tw, 1),
+                _ => kernel(&mut v, &tw, LANE_VECTORS),
+            }
+            for i in 0..N {
+                if (store_mask >> i) & 1 != 0 {
+                    for k in 0..vectors {
+                        store_prefix(rows[i], reg + k, n(k), v[i][k]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn butterfly_fused_3layer(block: &mut [F64], src: Option<&[F64]>, t: &[F64; 7], eighth: usize, num_ntts: usize) {
     fused_rows::<8>(block, src, eighth, num_ntts, |src, rows| {
         fused_lanes_avx512::<8, 7>(src, rows, t, |v, t, vecs| {
@@ -226,6 +323,51 @@ fn butterfly_fused_3layer(block: &mut [F64], src: Option<&[F64]>, t: &[F64; 7], 
     });
 }
 
+/// Pruned 3-layer butterfly for sparse query reconstruction: skips dead sub-blocks' Layer+1/+2
+/// butterflies and dead stores (`mask` bit `i` = sub-block `i` has >= 1 live queried row).
+fn butterfly_fused_3layer_masked(
+    block: &mut [F64],
+    src: Option<&[F64]>,
+    t: &[F64; 7],
+    eighth: usize,
+    num_ntts: usize,
+    mask: u8,
+) {
+    if mask == 0xFF {
+        return butterfly_fused_3layer(block, src, t, eighth, num_ntts);
+    }
+    let need_lo = (mask & 0x0F) != 0;
+    let need_hi = (mask & 0xF0) != 0;
+    fused_rows::<8>(block, src, eighth, num_ntts, |src, rows| {
+        fused_lanes_avx512_masked::<8, 7>(src, rows, t, mask, |v, t, vecs| {
+            butterfly_regs(v, 0, 4, t[0], vecs);
+            butterfly_regs(v, 1, 5, t[0], vecs);
+            butterfly_regs(v, 2, 6, t[0], vecs);
+            butterfly_regs(v, 3, 7, t[0], vecs);
+            if need_lo {
+                butterfly_regs(v, 0, 2, t[1], vecs);
+                butterfly_regs(v, 1, 3, t[1], vecs);
+                if (mask & 0x03) != 0 {
+                    butterfly_regs(v, 0, 1, t[3], vecs);
+                }
+                if (mask & 0x0C) != 0 {
+                    butterfly_regs(v, 2, 3, t[4], vecs);
+                }
+            }
+            if need_hi {
+                butterfly_regs(v, 4, 6, t[2], vecs);
+                butterfly_regs(v, 5, 7, t[2], vecs);
+                if (mask & 0x30) != 0 {
+                    butterfly_regs(v, 4, 5, t[5], vecs);
+                }
+                if (mask & 0xC0) != 0 {
+                    butterfly_regs(v, 6, 7, t[6], vecs);
+                }
+            }
+        });
+    });
+}
+
 fn butterfly_fused_2layer(block: &mut [F64], src: Option<&[F64]>, t: &[F64; 3], quarter: usize, num_ntts: usize) {
     fused_rows::<4>(block, src, quarter, num_ntts, |src, rows| {
         fused_lanes_avx512::<4, 3>(src, rows, t, |v, t, vecs| {
@@ -233,6 +375,31 @@ fn butterfly_fused_2layer(block: &mut [F64], src: Option<&[F64]>, t: &[F64; 3], 
             butterfly_regs(v, 1, 3, t[0], vecs);
             butterfly_regs(v, 0, 1, t[1], vecs);
             butterfly_regs(v, 2, 3, t[2], vecs);
+        });
+    });
+}
+
+fn butterfly_fused_2layer_masked(
+    block: &mut [F64],
+    src: Option<&[F64]>,
+    t: &[F64; 3],
+    quarter: usize,
+    num_ntts: usize,
+    mask: u8,
+) {
+    if mask == 0x0F {
+        return butterfly_fused_2layer(block, src, t, quarter, num_ntts);
+    }
+    fused_rows::<4>(block, src, quarter, num_ntts, |src, rows| {
+        fused_lanes_avx512_masked::<4, 3>(src, rows, t, mask, |v, t, vecs| {
+            butterfly_regs(v, 0, 2, t[0], vecs);
+            butterfly_regs(v, 1, 3, t[0], vecs);
+            if (mask & 0x03) != 0 {
+                butterfly_regs(v, 0, 1, t[1], vecs);
+            }
+            if (mask & 0x0C) != 0 {
+                butterfly_regs(v, 2, 3, t[2], vecs);
+            }
         });
     });
 }
@@ -306,12 +473,12 @@ fn radix_layers(left: usize) -> usize {
     }
 }
 
-fn for_each_block(num_blocks: usize, log_rows: usize, live: Option<&[usize]>, mut f: impl FnMut(usize)) {
+fn for_each_block(num_blocks: usize, log_rows: usize, live: Option<&[usize]>, mut f: impl FnMut(usize, Option<&[usize]>)) {
     match live {
-        None => (0..num_blocks).for_each(f),
+        None => (0..num_blocks).for_each(|b| f(b, None)),
         Some(rows) => rows
             .chunk_by(|a, b| a >> log_rows == b >> log_rows)
-            .for_each(|run| f(run[0] >> log_rows)),
+            .for_each(|run| f(run[0] >> log_rows, Some(run))),
     }
 }
 
@@ -338,7 +505,8 @@ fn run_layers(
         let radix = radix_layers(log_d - layer);
         if radix == 3 {
             let eighth = block_size >> 3;
-            for_each_block(num_blocks_in_buf, log_d - layer, live, |b| {
+            let sub_shift = log_d - layer - 3;
+            for_each_block(num_blocks_in_buf, log_d - layer, live, |b, run| {
                 let g = global(b);
                 let t = [
                     ntt.twiddle(layer, g),
@@ -350,18 +518,34 @@ fn run_layers(
                     ntt.twiddle(layer + 2, 4 * g + 3),
                 ];
                 let start = b * block_elems;
-                butterfly_fused_3layer(
-                    &mut buf[start..start + block_elems],
-                    src.map(|s| &s[start..start + block_elems]),
-                    &t,
-                    eighth,
-                    num_ntts,
-                );
+                if let Some(run) = run {
+                    let mut mask = 0u8;
+                    for &r in run {
+                        mask |= 1u8 << ((r >> sub_shift) & 7);
+                    }
+                    butterfly_fused_3layer_masked(
+                        &mut buf[start..start + block_elems],
+                        src.map(|s| &s[start..start + block_elems]),
+                        &t,
+                        eighth,
+                        num_ntts,
+                        mask,
+                    );
+                } else {
+                    butterfly_fused_3layer(
+                        &mut buf[start..start + block_elems],
+                        src.map(|s| &s[start..start + block_elems]),
+                        &t,
+                        eighth,
+                        num_ntts,
+                    );
+                }
             });
             layer += 3;
         } else if radix == 2 {
             let quarter = block_size >> 2;
-            for_each_block(num_blocks_in_buf, log_d - layer, live, |b| {
+            let sub_shift = log_d - layer - 2;
+            for_each_block(num_blocks_in_buf, log_d - layer, live, |b, run| {
                 let g = global(b);
                 let t = [
                     ntt.twiddle(layer, g),
@@ -369,18 +553,33 @@ fn run_layers(
                     ntt.twiddle(layer + 1, 2 * g + 1),
                 ];
                 let start = b * block_elems;
-                butterfly_fused_2layer(
-                    &mut buf[start..start + block_elems],
-                    src.map(|s| &s[start..start + block_elems]),
-                    &t,
-                    quarter,
-                    num_ntts,
-                );
+                if let Some(run) = run {
+                    let mut mask = 0u8;
+                    for &r in run {
+                        mask |= 1u8 << ((r >> sub_shift) & 3);
+                    }
+                    butterfly_fused_2layer_masked(
+                        &mut buf[start..start + block_elems],
+                        src.map(|s| &s[start..start + block_elems]),
+                        &t,
+                        quarter,
+                        num_ntts,
+                        mask,
+                    );
+                } else {
+                    butterfly_fused_2layer(
+                        &mut buf[start..start + block_elems],
+                        src.map(|s| &s[start..start + block_elems]),
+                        &t,
+                        quarter,
+                        num_ntts,
+                    );
+                }
             });
             layer += 2;
         } else {
             let half = block_size >> 1;
-            for_each_block(num_blocks_in_buf, log_d - layer, live, |b| {
+            for_each_block(num_blocks_in_buf, log_d - layer, live, |b, _| {
                 let tw = ntt.twiddle(layer, global(b));
                 let start = b * block_elems;
                 if let Some(s) = src {
@@ -501,6 +700,18 @@ fn fill_stage_tiles(
     let block = |k: usize| row_words - 1 - (8 * octet + k);
     let pad_lines = (0..8).filter(|k| 8 * octet + k < pad).fold(0u8, |m, k| m | (1 << k));
     for i in 0..rows {
+        let pf = i + 4;
+        if pf < rows {
+            let pf_off = t0 + (pf << log_step);
+            for k in 0..8 {
+                if (pad_lines >> k) & 1 == 0 {
+                    let off = block(k) * msg_rows + pf_off;
+                    unsafe {
+                        _mm_prefetch(msg.as_ptr().add(off).cast::<i8>(), _MM_HINT_T0);
+                    }
+                }
+            }
+        }
         let r: [__m512i; 8] = std::array::from_fn(|k| {
             if (pad_lines >> k) & 1 == 1 {
                 unsafe { _mm512_setzero_si512() }
@@ -572,7 +783,10 @@ pub fn encode_lane_major_reusing(
     buf_reuse: &mut Option<Vec<MaybeUninit<F64>>>,
     on_rows: &(dyn Fn(usize, &[F64]) + Sync),
 ) -> TurboCodeword {
+    assert!(n_lanes > 0 && n_lanes <= row_words, "n_lanes must lie in 1..={row_words}");
+    assert!(msg.len().is_multiple_of(n_lanes), "msg must hold whole lanes");
     let msg_rows = msg.len() / n_lanes;
+    assert!(msg_rows > 0 && msg_rows.is_power_of_two(), "msg_rows must be a power of two");
     let log_rows = log2_strict_usize(msg_rows);
     let log_d = log_rows + log_inv_rate;
     let plan = Plan::new(log_d, row_words, log_inv_rate);
@@ -595,7 +809,7 @@ pub fn encode_lane_major_reusing(
         let outer = plan.log_d - log_task;
         let task_len = plan.num_ntts << log_task;
         let tasks_per_half = half_words / task_len;
-        let mut buf = primitives::uninit_vec::<F64>(half_words);
+        let mut buf = crate::huge::uninit_huge_vec::<F64>(half_words);
         let base = SendPtr(buf.as_mut_ptr().cast::<F64>());
 
         for first_coset in (0..n_cosets).step_by(half_cosets).rev() {
@@ -624,8 +838,7 @@ pub fn encode_lane_major_reusing(
                                 for (i, row) in scratch.chunks_exact(width).enumerate() {
                                     for (k, piece) in row.chunks_exact(8).enumerate() {
                                         unsafe {
-                                            let at = base.add(dst0 + (i * step + k) * row_words);
-                                            stream.copy_lines(at.cast::<Line>(), &cast_slice::<F64, Line>(piece)[0]);
+                                            stream_line_f64(&stream, base.add(dst0 + (i * step + k) * row_words), piece);
                                         }
                                     }
                                 }
@@ -691,7 +904,7 @@ pub fn encode_lane_major_reusing(
                                         unsafe {
                                             let at = base.add(dst0 + (i * step + k) * row_words);
                                             if let Some(ref s) = stream {
-                                                s.copy_lines(at.cast::<Line>(), &cast_slice::<F64, Line>(piece)[0]);
+                                                stream_line_f64(s, at, piece);
                                             } else {
                                                 at.copy_from_nonoverlapping(piece.as_ptr(), 8);
                                             }
@@ -742,7 +955,7 @@ pub fn encode_lane_major_reusing(
                                     unsafe {
                                         let at = base.add(dst0 + i * step * row_words + k * piece);
                                         if let Some(ref s) = stream {
-                                            s.copy_lines(at.cast::<Line>(), &cast_slice::<F64, Line>(p)[0]);
+                                            stream_line_f64(s, at, p);
                                         } else {
                                             at.copy_from_nonoverlapping(p.as_ptr(), piece);
                                         }
@@ -828,7 +1041,9 @@ pub fn encode_interleaved_reusing(
     on_rows: &(dyn Fn(usize, &[F64]) + Sync),
     reuse: &mut Option<Vec<MaybeUninit<F64>>>,
 ) -> TurboCodeword {
+    assert!(num_ntts > 0 && msg.len().is_multiple_of(num_ntts), "msg must hold whole interleaved rows");
     let msg_rows = msg.len() / num_ntts;
+    assert!(msg_rows > 0 && msg_rows.is_power_of_two(), "msg_rows must be a power of two");
     let log_d = log2_strict_usize(msg_rows) + log_inv_rate;
     let plan = Plan::new(log_d, num_ntts, log_inv_rate);
 
@@ -856,14 +1071,7 @@ pub fn encode_interleaved_reusing(
     }
 
     let total_words = (1usize << log_d) * num_ntts;
-    let mut buf = if let Some(mut v) = reuse.take()
-        && v.capacity() >= total_words
-    {
-        unsafe { v.set_len(total_words) };
-        v
-    } else {
-        primitives::uninit_vec::<F64>(total_words)
-    };
+    let mut buf = take_or_alloc_huge::<F64>(reuse, total_words);
     let base = SendPtr(buf.as_mut_ptr().cast::<F64>());
     let mut cur_layer = plan.start;
     let mut from_msg = true;
@@ -912,10 +1120,7 @@ pub fn encode_interleaved_reusing(
                                 if let Some(ref s) = stream {
                                     for (k, p) in row.chunks_exact(8).enumerate() {
                                         unsafe {
-                                            s.copy_lines(
-                                                base.add(row_dst + 8 * k).cast::<Line>(),
-                                                &cast_slice::<F64, Line>(p)[0],
-                                            );
+                                            stream_line_f64(s, base.add(row_dst + 8 * k), p);
                                         }
                                     }
                                 } else {
@@ -964,7 +1169,7 @@ pub fn encode_interleaved_reusing(
                                 unsafe {
                                     let at = base.add(dst0 + i * step * num_ntts + k * piece);
                                     if let Some(ref s) = stream {
-                                        s.copy_lines(at.cast::<Line>(), &cast_slice::<F64, Line>(p)[0]);
+                                        stream_line_f64(s, at, p);
                                     } else {
                                         at.copy_from_nonoverlapping(p.as_ptr(), piece);
                                     }
@@ -1077,11 +1282,14 @@ pub fn codeword_rows(ntt: &AdditiveNttF64, cw: &TurboCodeword, msg: &[F64], posi
         TurboCodeword::Nothing(plan, n_lanes) => {
             let n = plan.num_ntts;
             let log_sub = plan.log_sub();
-            let sub_len = plan.sub_len();
             let g = plan.deep_start - plan.start;
             let rows = 1usize << g;
             let step = 1usize << log_sub;
             let msg_rows = 1usize << (plan.log_d - plan.start);
+            assert!(
+                step >= BATCH && n.is_multiple_of(8) && *n_lanes > 0 && *n_lanes <= n && msg.len() == *n_lanes * msg_rows,
+                "invalid Nothing rebuild plan or msg length"
+            );
             let width = BATCH * 8;
             let group_len = rows * width;
 
@@ -1097,16 +1305,36 @@ pub fn codeword_rows(ntt: &AdditiveNttF64, cw: &TurboCodeword, msg: &[F64], posi
                 next += run.len();
             }
 
-            // Rebuild ONLY the queried deep sub-blocks directly from `msg` with non-temporal streaming stores!
-            let mut built = primitives::uninit_vec::<F64>(subs.len() * sub_len);
-            let built_ptr = SendPtr(built.as_mut_ptr().cast::<F64>());
-            parallel::for_each_chunk(step / BATCH, |lo, hi| {
-                let stream = Stream::new();
-                with_scratch(2 * group_len, |all| {
-                    let (stage, scratch) = all.split_at_mut(group_len);
-                    for t in lo..hi {
-                        let r = t * BATCH;
-                        for octet in 0..n / 8 {
+            let places: Vec<usize> = positions.iter().map(|q| q & ((1 << log_sub) - 1)).collect();
+            let mut out = vec![F64::ZERO; positions.len() * n];
+            let mut parts: Vec<(usize, usize, usize, &[usize])> = Vec::with_capacity(subs.len());
+            let mut at = 0usize;
+            for (i, run) in positions.chunk_by(|a, b| a >> log_sub == b >> log_sub).enumerate() {
+                let live = &places[at..at + run.len()];
+                parts.push((at, i, run[0] >> log_sub, live));
+                at += run.len();
+            }
+
+            // L3-resident octet-by-octet rebuild + deep pass!
+            // Each octet (`8` lanes) needs only `subs.len() * step * 8` words (~14 MiB on Rate 1/4),
+            // staying 100% hot in L3 cache (ZERO 84 MiB DRAM round-trip, ZERO 856-way WC-buffer
+            // scatter: every `(coset, keep_row)` is a single contiguous 512 B L3 write!), and each
+            // deep sub-block is only 128 KiB (L2-hot!) instead of 786 KiB!
+            let prof = std::env::var_os("PROFILE").is_some();
+            let mut t_rebuild = 0.0f64;
+            let mut t_deep = 0.0f64;
+            let oct_sub_len = step * 8;
+            let mut built_oct = crate::huge::uninit_huge_vec::<F64>(subs.len() * oct_sub_len);
+            let built_ptr = SendPtr(built_oct.as_mut_ptr().cast::<F64>());
+            let out_ptr = SendPtr(out.as_mut_ptr());
+
+            for octet in 0..n / 8 {
+                let t0 = std::time::Instant::now();
+                parallel::for_each_chunk(step / BATCH, |lo, hi| {
+                    with_scratch(2 * group_len, |all| {
+                        let (stage, scratch) = all.split_at_mut(group_len);
+                        for t in lo..hi {
+                            let r = t * BATCH;
                             fill_stage_tiles(stage, msg, r, log_sub, msg_rows, *n_lanes, n, octet);
                             for (coset, range, keep_rows) in &cosets {
                                 run_layers(
@@ -1122,59 +1350,58 @@ pub fn codeword_rows(ntt: &AdditiveNttF64, cw: &TurboCodeword, msg: &[F64], posi
                                 );
                                 for (idx, &row_i) in keep_rows.iter().enumerate() {
                                     let row = &scratch[row_i * width..(row_i + 1) * width];
-                                    let sub_base = (range.start + idx) * sub_len + r * n + 8 * octet;
-                                    for (k, piece) in row.chunks_exact(8).enumerate() {
-                                        unsafe {
-                                            stream.copy_lines(
-                                                built_ptr.add(sub_base + k * n).cast::<Line>(),
-                                                &cast_slice::<F64, Line>(piece)[0],
-                                            );
-                                        }
+                                    let dst_off = (range.start + idx) * oct_sub_len + r * 8;
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(row.as_ptr(), built_ptr.add(dst_off), width);
                                     }
                                 }
                             }
                         }
-                    }
+                    });
                 });
-            });
-            let built = unsafe { assume_init_vec(built) };
+                t_rebuild += t0.elapsed().as_secs_f64() * 1e3;
 
-            // Finish only the queried rows of those rebuilt sub-blocks.
-            let places: Vec<usize> = positions.iter().map(|q| q & ((1 << log_sub) - 1)).collect();
-            let mut out = vec![F64::ZERO; positions.len() * n];
-            let mut rest = &mut out[..];
-            let mut at = 0usize;
-            let mut parts: Vec<_> = positions
-                .chunk_by(|a, b| a >> log_sub == b >> log_sub)
-                .enumerate()
-                .map(|(i, run)| {
-                    let (head, tail) = std::mem::take(&mut rest).split_at_mut(run.len() * n);
-                    rest = tail;
-                    let live = &places[at..at + run.len()];
-                    at += run.len();
-                    (head, i, run[0] >> log_sub, live)
-                })
-                .collect();
-            parallel::chunks_mut(&mut parts, 1, |_, part| {
-                let (dst, i, sub_idx, live) = &mut part[0];
-                let src = &built[*i * sub_len..(*i + 1) * sub_len];
-                with_scratch(sub_len, |scratch| {
-                    run_layers(
-                        ntt,
-                        scratch,
-                        Some(src),
-                        plan.log_d,
-                        n,
-                        plan.deep_start,
-                        plan.deep_start,
-                        *sub_idx,
-                        Some(live),
-                    );
-                    for (dst_r, &p) in dst.chunks_exact_mut(n).zip(live.iter()) {
-                        dst_r.copy_from_slice(&scratch[p * n..][..n]);
-                    }
+                let t1 = std::time::Instant::now();
+                let built_slice = unsafe { built_oct.assume_init_ref() };
+                parallel::for_each(parts.len(), |p_idx| {
+                    let (row_base, i, sub_idx, live) = parts[p_idx];
+                    let src = &built_slice[i * oct_sub_len..(i + 1) * oct_sub_len];
+                    with_scratch(oct_sub_len, |scratch| {
+                        run_layers(
+                            ntt,
+                            scratch,
+                            Some(src),
+                            plan.log_d,
+                            8,
+                            plan.deep_start,
+                            plan.deep_start,
+                            sub_idx,
+                            Some(live),
+                        );
+                        for (k, &p) in live.iter().enumerate() {
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    scratch.as_ptr().add(p * 8),
+                                    out_ptr.add((row_base + k) * n + 8 * octet),
+                                    8,
+                                );
+                            }
+                        }
+                    });
                 });
-            });
+                t_deep += t1.elapsed().as_secs_f64() * 1e3;
+            }
+            if prof {
+                println!(
+                    "      [PROF nothing] subs={}/{} cosets={} step={} g={} n={} | rebuild={t_rebuild:.2} deep={t_deep:.2} ms",
+                    subs.len(),
+                    1usize << (plan.start + g),
+                    cosets.len(),
+                    step,
+                    g,
+                    n
+                );
+            }
             out
         }
     }
@@ -1596,6 +1823,7 @@ impl Nodes {
 }
 
 struct Progress {
+    block_n: OnceLock<usize>,
     blocks: OnceLock<Box<[AtomicBool]>>,
     units: Box<[Box<[AtomicUsize]>]>,
     num_leaves: usize,
@@ -1605,6 +1833,7 @@ impl Progress {
     fn new(num_leaves: usize) -> Self {
         let counters = |width: usize| (0..width.div_ceil(UNIT)).map(|_| AtomicUsize::new(0)).collect();
         Self {
+            block_n: OnceLock::new(),
             blocks: OnceLock::new(),
             units: (0..=num_leaves.ilog2()).map(|j| counters(num_leaves >> j)).collect(),
             num_leaves,
@@ -1612,6 +1841,14 @@ impl Progress {
     }
 
     fn claim(&self, first: usize, n: usize) {
+        assert!(
+            n > 0 && n.is_power_of_two() && n <= self.num_leaves && first.is_multiple_of(n) && first + n <= self.num_leaves,
+            "absorb range [{first}..{}) invalid for num_leaves={}",
+            first + n,
+            self.num_leaves
+        );
+        let expected_n = *self.block_n.get_or_init(|| n);
+        assert_eq!(n, expected_n, "absorb block sizes must be uniform ({n} != {expected_n})");
         let count = self.num_leaves / n;
         let blocks = self.blocks.get_or_init(|| (0..count).map(|_| AtomicBool::new(false)).collect());
         assert!(!blocks[first / n].swap(true, Ordering::AcqRel), "block absorbed twice");
@@ -1635,6 +1872,8 @@ pub struct TurboMerkleBuilder {
 
 impl TurboMerkleBuilder {
     pub fn new(num_leaves: usize, row_words: usize, leaf_words: usize) -> Self {
+        assert!(num_leaves > 0 && num_leaves.is_power_of_two(), "num_leaves must be a power of two");
+        assert!(row_words > 0 && row_words <= leaf_words, "row_words must lie in 1..={leaf_words}");
         let cut = if num_leaves >= CUT_FROM { CUT } else { 0 };
         Self {
             nodes: Nodes::new(num_leaves, cut),
@@ -1647,7 +1886,11 @@ impl TurboMerkleBuilder {
     pub fn absorb(&self, first_leaf: usize, rows: &[F64]) {
         let rows_u64: &[u64] = cast_slice(rows);
         let rw = self.leaves.row_words();
+        assert!(rows_u64.len().is_multiple_of(rw), "absorb rows must be whole leaves");
         let n = rows_u64.len() / rw;
+        if self.cut > 0 {
+            assert!(n >= (1usize << self.cut), "absorb block {n} smaller than cut size {}", 1usize << self.cut);
+        }
         let chunk = n.min(SCRATCH_LEAVES);
         self.progress.claim(first_leaf, n);
         unsafe {
@@ -1734,6 +1977,13 @@ impl TurboCutTree {
     ) -> Vec<MerklePath> {
         let (groups, size) = (self.groups(positions), 1usize << self.cut);
         let n = groups.len() * size;
+        assert!(
+            row_words > 0 && row_words <= leaf_words && group_rows.len() >= n * row_words,
+            "group_rows len {} too short for {} leaves x {} words",
+            group_rows.len(),
+            n,
+            row_words
+        );
         let local = if self.cut == 0 || n == 0 {
             Vec::new()
         } else {
@@ -1767,5 +2017,25 @@ impl TurboCutTree {
         };
         let row = |q| row(q).iter().map(|w| w.0);
         fiat_shamir::merkle::open(self.num_leaves, positions, leaf_words, node, row)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic]
+    fn merkle_rejects_partial_non_power_of_two_absorb() {
+        let b = TurboMerkleBuilder::new(4, 1, 1);
+        b.absorb(0, &[F64::ONE; 3]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn merkle_rejects_mixed_block_sizes() {
+        let b = TurboMerkleBuilder::new(4, 1, 1);
+        b.absorb(0, &[F64::ONE; 2]);
+        b.absorb(2, &[F64::ONE; 1]);
     }
 }
