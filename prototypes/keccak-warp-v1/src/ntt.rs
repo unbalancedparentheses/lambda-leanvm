@@ -104,18 +104,57 @@ impl AdditiveNtt {
         let num_l1_blocks = n >> inner_log;
         for b_idx in 0..num_l1_blocks {
             let blk = &mut data[b_idx * blk_len..(b_idx + 1) * blk_len];
-            for level in (0..inner_log).rev() {
-                let half = 1 << level;
-                let step = half << 1;
-                let sub_blocks = blk_len >> (level + 1);
-                let tw_offset = b_idx << (inner_log - 1 - level);
-                let tws = &self.coset_evals[level];
-                for sb in 0..sub_blocks {
-                    let tw = tws[tw_offset + sb];
-                    let base = sb * step;
-                    let (lo, hi) = blk[base..base + step].split_at_mut(half);
-                    butterfly_k_slice(lo, hi, tw);
-                }
+            self.finish_l1_block_k(blk, inner_log, b_idx);
+        }
+    }
+
+    /// Finish a single L1-resident block of length `1 << inner_log` (`<= 4096` `K`s),
+    /// fusing the bottom 3 levels (`level = 2, 1, 0`) into a single 16-wide AVX-512 `VPCLMULQDQ` pass!
+    #[inline(always)]
+    fn finish_l1_block_k(&self, blk: &mut [K], inner_log: usize, b_idx: usize) {
+        let l1_len = 1usize << inner_log;
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        ))]
+        let stop_level = if inner_log >= 4 { 3 } else { 0 };
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        )))]
+        let stop_level = 0usize;
+
+        for level in (stop_level..inner_log).rev() {
+            let half = 1 << level;
+            let step = half << 1;
+            let sub_blocks = l1_len >> (level + 1);
+            let tw_offset = b_idx << (inner_log - 1 - level);
+            let tws = &self.coset_evals[level];
+            for sb in 0..sub_blocks {
+                let tw = tws[tw_offset + sb];
+                let base = sb * step;
+                let (lo, hi) = blk[base..base + step].split_at_mut(half);
+                butterfly_k_slice(lo, hi, tw);
+            }
+        }
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq"
+        ))]
+        if stop_level == 3 {
+            let off2 = b_idx << (inner_log - 3);
+            let off1 = b_idx << (inner_log - 2);
+            let off0 = b_idx << (inner_log - 1);
+            unsafe {
+                butterfly_k_bottom3_avx512(
+                    blk,
+                    &self.coset_evals[2][off2..],
+                    &self.coset_evals[1][off1..],
+                    &self.coset_evals[0][off0..],
+                );
             }
         }
     }
@@ -561,19 +600,7 @@ impl AdditiveNtt {
             for l1_sub in 0..l1_per_l2 {
                 let b_idx = l2_idx * l1_per_l2 + l1_sub;
                 let blk = &mut l2_blk[l1_sub * l1_len..(l1_sub + 1) * l1_len];
-                for level in (0..inner_log).rev() {
-                    let half = 1 << level;
-                    let step = half << 1;
-                    let sub_blocks = l1_len >> (level + 1);
-                    let tw_offset = b_idx << (inner_log - 1 - level);
-                    let tws = &self.coset_evals[level];
-                    for sb in 0..sub_blocks {
-                        let tw = tws[tw_offset + sb];
-                        let base = sb * step;
-                        let (lo, hi) = blk[base..base + step].split_at_mut(half);
-                        butterfly_k_slice(lo, hi, tw);
-                    }
-                }
+                self.finish_l1_block_k(blk, inner_log, b_idx);
             }
         }
     }
@@ -768,19 +795,7 @@ impl AdditiveNtt {
             for l1_sub in 0..l1_per_l2 {
                 let b_idx = l2_idx * l1_per_l2 + l1_sub;
                 let blk = &mut l2_blk[l1_sub * l1_len..(l1_sub + 1) * l1_len];
-                for level in (0..inner_log).rev() {
-                    let half = 1 << level;
-                    let step = half << 1;
-                    let sub_blocks = l1_len >> (level + 1);
-                    let tw_offset = b_idx << (inner_log - 1 - level);
-                    let tws = &self.coset_evals[level];
-                    for sb in 0..sub_blocks {
-                        let tw = tws[tw_offset + sb];
-                        let base = sb * step;
-                        let (lo, hi) = blk[base..base + step].split_at_mut(half);
-                        butterfly_k_slice(lo, hi, tw);
-                    }
-                }
+                self.finish_l1_block_k(blk, inner_log, b_idx);
             }
         }
     }
@@ -959,6 +974,98 @@ impl AdditiveNtt {
     }
 }
 
+/// Fused bottom-3-level (`level = 2, 1, 0`) 16-wide AVX-512 `VPCLMULQDQ` butterfly over `K`:
+/// eliminates scalar `level 0, 1` loops, `K4` `level 2`, and 2 of 3 L1d memory passes!
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "vpclmulqdq"
+))]
+#[inline(always)]
+unsafe fn butterfly_k_bottom3_avx512(blk: &mut [K], tw2: &[K], tw1: &[K], tw0: &[K]) {
+    use core::arch::x86_64::*;
+    debug_assert_eq!(blk.len() & 15, 0);
+    #[inline(always)]
+    unsafe fn mul_k8(v: __m512i, tw: __m512i) -> __m512i {
+        unsafe {
+            let pe = _mm512_clmulepi64_epi128::<0x00>(v, tw);
+            let po = _mm512_clmulepi64_epi128::<0x11>(v, tw);
+            let plo = _mm512_unpacklo_epi64(pe, po);
+            let phi = _mm512_unpackhi_epi64(pe, po);
+            let s63 = _mm512_srli_epi64::<63>(phi);
+            let s61 = _mm512_srli_epi64::<61>(phi);
+            let s60 = _mm512_srli_epi64::<60>(phi);
+            let rv = _mm512_ternarylogic_epi64::<0x96>(phi, s63, _mm512_xor_si512(s61, s60));
+            _mm512_ternarylogic_epi64::<0x96>(
+                plo,
+                rv,
+                _mm512_ternarylogic_epi64::<0x96>(
+                    _mm512_slli_epi64::<1>(rv),
+                    _mm512_slli_epi64::<3>(rv),
+                    _mm512_slli_epi64::<4>(rv),
+                ),
+            )
+        }
+    }
+    unsafe {
+        let idx_tw2 = _mm512_set_epi64(1, 1, 1, 1, 0, 0, 0, 0);
+        let idx_tw1 = _mm512_set_epi64(3, 3, 1, 1, 2, 2, 0, 0);
+        let idx_tw0 = _mm512_set_epi64(7, 6, 3, 2, 5, 4, 1, 0);
+        let ptr = blk.as_mut_ptr();
+        let tw2_ptr = tw2.as_ptr();
+        let tw1_ptr = tw1.as_ptr();
+        let tw0_ptr = tw0.as_ptr();
+        let n_groups = blk.len() >> 4;
+        for q in 0..n_groups {
+            let p = ptr.add(16 * q);
+            let v0 = _mm512_loadu_si512(p.cast());
+            let v1 = _mm512_loadu_si512(p.add(8).cast());
+
+            // Level 2 (`half = 4`): lo2 = [0..4, 8..12], hi2 = [4..8, 12..16]
+            let lo2 = _mm512_shuffle_i64x2::<0b01_00_01_00>(v0, v1);
+            let hi2 = _mm512_shuffle_i64x2::<0b11_10_11_10>(v0, v1);
+            let t2 = _mm512_permutexvar_epi64(
+                idx_tw2,
+                _mm512_castsi128_si512(_mm_loadu_si128(tw2_ptr.add(2 * q).cast())),
+            );
+            let lo2_n = _mm512_xor_si512(lo2, mul_k8(hi2, t2));
+            let hi2_n = _mm512_xor_si512(lo2_n, hi2);
+
+            // Level 1 (`half = 2`):
+            // lo1 = [(0,1), (8,9), (4,5), (12,13)], hi1 = [(2,3), (10,11), (6,7), (14,15)]
+            let lo1 = _mm512_shuffle_i64x2::<0b10_00_10_00>(lo2_n, hi2_n);
+            let hi1 = _mm512_shuffle_i64x2::<0b11_01_11_01>(lo2_n, hi2_n);
+            let t1 = _mm512_permutexvar_epi64(
+                idx_tw1,
+                _mm512_castsi256_si512(_mm256_loadu_si256(tw1_ptr.add(4 * q).cast())),
+            );
+            let lo1_n = _mm512_xor_si512(lo1, mul_k8(hi1, t1));
+            let hi1_n = _mm512_xor_si512(lo1_n, hi1);
+
+            // Level 0 (`half = 1`):
+            // lo0 = [0, 2, 8, 10, 4, 6, 12, 14], hi0 = [1, 3, 9, 11, 5, 7, 13, 15]
+            let lo0 = _mm512_unpacklo_epi64(lo1_n, hi1_n);
+            let hi0 = _mm512_unpackhi_epi64(lo1_n, hi1_n);
+            let t0 = _mm512_permutexvar_epi64(
+                idx_tw0,
+                _mm512_loadu_si512(tw0_ptr.add(8 * q).cast()),
+            );
+            let lo0_n = _mm512_xor_si512(lo0, mul_k8(hi0, t0));
+            let hi0_n = _mm512_xor_si512(lo0_n, hi0);
+
+            // Reassemble `[0..8]` and `[8..16]` in contiguous order!
+            let u_lo = _mm512_unpacklo_epi64(lo0_n, hi0_n); // [(0,1), (8,9), (4,5), (12,13)]
+            let u_hi = _mm512_unpackhi_epi64(lo0_n, hi0_n); // [(2,3), (10,11), (6,7), (14,15)]
+            let p0 = _mm512_shuffle_i64x2::<0b10_00_10_00>(u_lo, u_hi); // [(0,1), (4,5), (2,3), (6,7)]
+            let p1 = _mm512_shuffle_i64x2::<0b11_01_11_01>(u_lo, u_hi); // [(8,9), (12,13), (10,11), (14,15)]
+            let out0 = _mm512_shuffle_i64x2::<0b11_01_10_00>(p0, p0);
+            let out1 = _mm512_shuffle_i64x2::<0b11_01_10_00>(p1, p1);
+            _mm512_storeu_si512(p.cast(), out0);
+            _mm512_storeu_si512(p.add(8).cast(), out1);
+        }
+    }
+}
+
 /// One-sided in-place `lo` butterfly: `lo[j] = lo[j] + hi[j] * tw` (skips writing `hi`!).
 #[inline(always)]
 fn butterfly_k_lo_only(lo: &mut [K], hi: &[K], tw: K) {
@@ -967,6 +1074,20 @@ fn butterfly_k_lo_only(lo: &mut [K], hi: &[K], tw: K) {
         return;
     }
     if tw == K::ONE {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+        if half >= 8 {
+            unsafe {
+                use core::arch::x86_64::*;
+                let mut j = 0;
+                while j + 8 <= half {
+                    let u = _mm512_loadu_si512(lo.as_ptr().add(j).cast());
+                    let v = _mm512_loadu_si512(hi.as_ptr().add(j).cast());
+                    _mm512_storeu_si512(lo.as_mut_ptr().add(j).cast(), _mm512_xor_si512(u, v));
+                    j += 8;
+                }
+                return;
+            }
+        }
         for j in 0..half {
             lo[j] += hi[j];
         }
@@ -1026,6 +1147,20 @@ fn butterfly_k_hi_only(lo: &[K], hi: &mut [K], tw_plus_1: K) {
         return;
     }
     if tw_plus_1 == K::ONE {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+        if half >= 8 {
+            unsafe {
+                use core::arch::x86_64::*;
+                let mut j = 0;
+                while j + 8 <= half {
+                    let u = _mm512_loadu_si512(lo.as_ptr().add(j).cast());
+                    let v = _mm512_loadu_si512(hi.as_ptr().add(j).cast());
+                    _mm512_storeu_si512(hi.as_mut_ptr().add(j).cast(), _mm512_xor_si512(u, v));
+                    j += 8;
+                }
+                return;
+            }
+        }
         for j in 0..half {
             hi[j] += lo[j];
         }
@@ -1140,6 +1275,21 @@ fn butterfly_k_copy_one(src_lo: &[K], src_hi: &[K], dst: &mut [K], tw: K) {
 fn butterfly_k_copy(src_lo: &[K], src_hi: &[K], dst_lo: &mut [K], dst_hi: &mut [K], tw: K) {
     let half = src_lo.len();
     if tw == K::ZERO {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+        if half >= 8 {
+            unsafe {
+                use core::arch::x86_64::*;
+                let mut j = 0;
+                while j + 8 <= half {
+                    let u = _mm512_loadu_si512(src_lo.as_ptr().add(j).cast());
+                    let v = _mm512_loadu_si512(src_hi.as_ptr().add(j).cast());
+                    _mm512_storeu_si512(dst_lo.as_mut_ptr().add(j).cast(), u);
+                    _mm512_storeu_si512(dst_hi.as_mut_ptr().add(j).cast(), _mm512_xor_si512(u, v));
+                    j += 8;
+                }
+                return;
+            }
+        }
         dst_lo.copy_from_slice(src_lo);
         for j in 0..half {
             dst_hi[j] = src_lo[j] + src_hi[j];

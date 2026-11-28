@@ -203,25 +203,20 @@ impl MerkleTree {
         Self { num_leaves, nodes }
     }
 
-    /// Build a Keccak-384 Merkle tree directly from pre-hashed leaf digests (computed in-cache
-    /// during fused encode/fold passes — eliminates cold DRAM re-read of multi-GiB leaf buffers!).
-    pub fn build_from_leaf_digests(leaf_digests: &[Digest384]) -> Self {
-        let num_real_leaves = leaf_digests.len();
+    /// Build a Keccak-384 Merkle tree directly by having `writer` populate `&mut nodes[num_leaves..]`
+    /// in-place, eliminating a separate `192 MiB` `leaf_digests` allocation, copy, and `munmap`!
+    pub fn build_with_leaf_writer<F>(num_real_leaves: usize, writer: F) -> Self
+    where
+        F: FnOnce(&mut [Digest384]),
+    {
         assert!(num_real_leaves >= 1);
         let num_leaves = num_real_leaves.next_power_of_two().max(2);
         let total = 2 * num_leaves;
         let mut nodes: Vec<Digest384> = Vec::with_capacity(total);
-        // SAFETY: `Digest384 = [u8; 48]` is POD; slot 0 and padding leaves are zeroed and every active node is written.
+        // SAFETY: `Digest384 = [u8; 48]` is POD; slot 0 and padding leaves are zeroed, `writer` initializes all active leaves.
         unsafe { nodes.set_len(total); }
         nodes[0] = [0u8; DIGEST_BYTES];
-        if num_real_leaves >= 4096 {
-            nodes[num_leaves..num_leaves + num_real_leaves]
-                .par_chunks_mut(4096)
-                .zip(leaf_digests.par_chunks(4096))
-                .for_each(|(dst, src)| dst.copy_from_slice(src));
-        } else {
-            nodes[num_leaves..num_leaves + num_real_leaves].copy_from_slice(leaf_digests);
-        }
+        writer(&mut nodes[num_leaves..num_leaves + num_real_leaves]);
         if num_real_leaves < num_leaves {
             nodes[num_leaves + num_real_leaves..total].fill([0u8; DIGEST_BYTES]);
         }
@@ -259,6 +254,21 @@ impl MerkleTree {
             level_size /= 2;
         }
         Self { num_leaves, nodes }
+    }
+
+    /// Build a Keccak-384 Merkle tree directly from pre-hashed leaf digests (computed in-cache
+    /// during fused encode/fold passes — eliminates cold DRAM re-read of multi-GiB leaf buffers!).
+    pub fn build_from_leaf_digests(leaf_digests: &[Digest384]) -> Self {
+        Self::build_with_leaf_writer(leaf_digests.len(), |dst_leaves| {
+            if leaf_digests.len() >= 4096 {
+                dst_leaves
+                    .par_chunks_mut(4096)
+                    .zip(leaf_digests.par_chunks(4096))
+                    .for_each(|(dst, src)| dst.copy_from_slice(src));
+            } else {
+                dst_leaves.copy_from_slice(leaf_digests);
+            }
+        })
     }
 
     pub fn verify_pruned_padded(

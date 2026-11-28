@@ -3481,6 +3481,37 @@ impl RingSwitchLut {
             *v = self.apply(*v);
         }
     }
+
+    /// Paired 2-row `Phi` in-place (`row0`, `row1`, each 64 `E256` slots) sharing GFNI broadcasts!
+    #[inline(always)]
+    pub fn apply_row64_x2_in_place(&self, row0: &mut [E256], row1: &mut [E256]) {
+        debug_assert_eq!(row0.len(), 64);
+        debug_assert_eq!(row1.len(), 64);
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "gfni"
+        ))]
+        {
+            crate::keccak_gkr_hc2::apply_gfni_32x32_64_x2(&self.gfni_mats, row0, row1);
+            return;
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "gfni"
+        )))]
+        {
+            for v in row0.iter_mut() {
+                *v = self.apply(*v);
+            }
+            for v in row1.iter_mut() {
+                *v = self.apply(*v);
+            }
+        }
+    }
 }
 
 // =============================================================================
@@ -4192,14 +4223,19 @@ pub struct BatchedWeightSpec {
     pub target: E256,
 }
 
-/// Precomputed zero-allocation row evaluator + lane-bucketed sparse public deltas for
-/// Milestone 13 Direct-Spec Streaming L0 WHIR (eliminates `combine_sc` completely!).
+/// Precomputed L2-resident `SplitEq` row evaluator + lane-bucketed sparse public deltas for
+/// Milestone 15 Direct-Spec Streaming L0 WHIR (eliminates `256 MiB` `eq_*_p` alloc/munmap + dTLB thrashing!).
 pub struct DirectL0WeightEval {
-    sh: BatchedSharedTables,
+    rs_lut: RingSwitchLut,
+    eq_mid_p: SplitEq,
+    eq_out_p: Option<SplitEq>,
+    eq_end_p: SplitEq,
+    eq_sh_p: SplitEq,
+    eq_wp_p: SplitEq,
     n_perms: usize,
     w_shift4: E256x4,
     g_we_scaled4: [E256x4; 2],
-    /// Pre-scaled slot tables (`mid_out_s4` fuses `cm*eq_mid_s + co*eq_out_s` when `p_mid[..b] == p_out[..b]`!).
+    /// Pre-scaled slot tables (`mid_s4` fuses `cm*eq_mid_s + co*eq_out_s` when `p_mid[..b] == p_out[..b]`!).
     same_mid_out_p: bool,
     mid_s4: [E256x4; 16],
     out_s4: [E256x4; 16],
@@ -4212,12 +4248,31 @@ pub struct DirectL0WeightEval {
 }
 
 impl DirectL0WeightEval {
-    /// Compute the 64-slot dense weight row (Ring-Switching + 1-Shift + Wiring, excluding sparse
-    /// public deltas which live in `pub_deltas_by_lane`) for permutation `t in 0..2^b` in L1 cache!
+    /// Evaluate `(eq_mid, eq_end, eq_sh, eq_wp)` at permutation `t` in ONE single AVX-512 `E256x4::mul`
+    /// from L2-hot `SplitEq` tables (`~480 KiB` total vs `256 MiB`!).
     #[inline(always)]
-    pub fn build_dense_row(&self, t: usize, row: &mut [E256; SLOTS_PER_PERM]) {
-        let mp4 = E256x4::splat(self.sh.eq_mid_p[t]);
-        let ep4 = E256x4::splat(self.sh.eq_end_p[t]);
+    fn eval_eq4(&self, t: usize) -> [E256; 4] {
+        let hi_i = t >> self.eq_mid_p.lo_bits;
+        let lo_i = t & self.eq_mid_p.lo_mask;
+        let hi = E256x4::from_array([
+            self.eq_mid_p.hi[hi_i],
+            self.eq_end_p.hi[hi_i],
+            self.eq_sh_p.hi[hi_i],
+            self.eq_wp_p.hi[hi_i],
+        ]);
+        let lo = E256x4::from_array([
+            self.eq_mid_p.lo[lo_i],
+            self.eq_end_p.lo[lo_i],
+            self.eq_sh_p.lo[lo_i],
+            self.eq_wp_p.lo[lo_i],
+        ]);
+        hi.mul(lo).to_array()
+    }
+
+    #[inline(always)]
+    fn fill_pre_rs(&self, t: usize, mp: E256, ep: E256, row: &mut [E256; SLOTS_PER_PERM]) {
+        let mp4 = E256x4::splat(mp);
+        let ep4 = E256x4::splat(ep);
         if self.same_mid_out_p {
             for c in 0..16 {
                 let mut acc = E256x4Acc::zero();
@@ -4228,7 +4283,7 @@ impl DirectL0WeightEval {
                 acc.finish().write_slice(&mut row[c * 4..]);
             }
         } else {
-            let op4 = E256x4::splat(self.sh.eq_out_p[t]);
+            let op4 = E256x4::splat(self.eq_out_p.as_ref().unwrap().at(t));
             for c in 0..16 {
                 let mut acc = E256x4Acc::zero();
                 acc.mul_acc(ep4, self.end_s4[c]);
@@ -4241,11 +4296,12 @@ impl DirectL0WeightEval {
                 acc.finish().write_slice(&mut row[c * 4..]);
             }
         }
-        self.sh.rs_lut.apply_row64_in_place(row);
-        // Pack all 12 shift + wiring `E256` multiplies into 3 AVX-512 `E256x4::mul`s (`6.4×` faster!)
-        let es = self.sh.eq_sh_p[t];
+    }
+
+    #[inline(always)]
+    fn apply_sparse_shift_wire(&self, t: usize, es: E256, ew: E256, row: &mut [E256; SLOTS_PER_PERM]) {
         let es_next = if t + 1 < self.n_perms {
-            self.sh.eq_sh_p[t + 1]
+            self.eq_sh_p.at(t + 1)
         } else {
             E256::ZERO
         };
@@ -4257,7 +4313,7 @@ impl DirectL0WeightEval {
         row[SLOT_PREV1] += sh_vals[1];
         row[SLOT_OUT0] += sh_vals[2];
         row[SLOT_OUT1] += sh_vals[3];
-        let ew4 = E256x4::splat(self.sh.eq_wp_p[t]);
+        let ew4 = E256x4::splat(ew);
         let w0 = ew4.mul(self.g_we_scaled4[0]).to_array();
         let w1 = ew4.mul(self.g_we_scaled4[1]).to_array();
         for k in 0..4 {
@@ -4265,37 +4321,85 @@ impl DirectL0WeightEval {
             row[WIRE_SLOTS[4 + k]] += w1[k];
         }
     }
+
+    /// Compute the 64-slot dense weight row (Ring-Switching + 1-Shift + Wiring, excluding sparse
+    /// public deltas which live in `pub_deltas_by_lane`) for permutation `t in 0..2^b` in L1 cache!
+    #[inline(always)]
+    pub fn build_dense_row(&self, t: usize, row: &mut [E256; SLOTS_PER_PERM]) {
+        let [mp, ep, es, ew] = self.eval_eq4(t);
+        self.fill_pre_rs(t, mp, ep, row);
+        self.rs_lut.apply_row64_in_place(row);
+        self.apply_sparse_shift_wire(t, es, ew, row);
+    }
+
+    /// Compute TWO 64-slot dense weight rows (`t0`, `t1`) together, sharing GFNI `32x32` broadcasts!
+    #[inline(always)]
+    pub fn build_dense_row_2x(
+        &self,
+        t0: usize,
+        t1: usize,
+        row0: &mut [E256; SLOTS_PER_PERM],
+        row1: &mut [E256; SLOTS_PER_PERM],
+    ) {
+        let [mp0, ep0, es0, ew0] = self.eval_eq4(t0);
+        let [mp1, ep1, es1, ew1] = self.eval_eq4(t1);
+        self.fill_pre_rs(t0, mp0, ep0, row0);
+        self.fill_pre_rs(t1, mp1, ep1, row1);
+        self.rs_lut.apply_row64_x2_in_place(row0, row1);
+        self.apply_sparse_shift_wire(t0, es0, ew0, row0);
+        self.apply_sparse_shift_wire(t1, es1, ew1, row1);
+    }
 }
 
 impl BatchedWeightSpec {
-    /// Build a zero-allocation `DirectL0WeightEval` for Direct-Spec Streaming L0 WHIR (`m_batches == 1`, `b >= k0`).
+    /// Build an L2-resident `DirectL0WeightEval` for Direct-Spec Streaming L0 WHIR (`m_batches == 1`, `b >= k0`).
+    /// Uses `SplitEq` (`~480 KiB` total vs `256 MiB`!) -> zero cold allocations & zero dTLB thrashing!
     pub fn build_direct_l0_eval(&self, k0: usize) -> DirectL0WeightEval {
         assert_eq!(self.m_batches, 1);
         assert_eq!(self.m_log, 0);
         assert!(self.b >= k0);
-        let n_perms = 1usize << self.b;
+        let ml = self.m_log;
+        let b = self.b;
+        let n_perms = 1usize << b;
         let lanes0 = 1usize << k0;
-        let perms_per_lane = 1usize << (self.b - k0);
-        let sh = self.build_shared_tables();
-        let cm = sh.eq_mid_b[0];
-        let co = self.eta * sh.eq_out_b[0];
-        let ce = self.eta.square() * sh.eq_end_b[0];
-        let w_shift = self.w_shift * sh.eq_sh_b[0];
-        let w_shift_g = w_shift * self.gamma_shift;
-        let w_wire = self.w_wire * sh.eq_wire_b[0];
-        let wp = self.w_pub * sh.eq_pub_b[0];
-        let g_we_scaled: [E256; 8] = core::array::from_fn(|k| w_wire * sh.g_we[k]);
+        let perms_per_lane = 1usize << (b - k0);
+        let rs_lut = self.rs_map.build_lut();
+        let same_mid_out_p = self.p_mid[ml..ml + b] == self.p_out[ml..ml + b];
+        let eq_mid_p = SplitEq::new(&self.p_mid[ml..ml + b]);
+        let eq_out_p = if same_mid_out_p {
+            None
+        } else {
+            Some(SplitEq::new(&self.p_out[ml..ml + b]))
+        };
+        let eq_end_p = SplitEq::new(&self.p_end[ml..ml + b]);
+        let eq_sh_p = SplitEq::new(&self.r_shift[ml..]);
+        let eq_wp_p = SplitEq::new(&self.r_wire_prime[ml..]);
+        let eq_pub_p = SplitEq::new(&self.r_pub[ml..]);
 
-        let same_mid_out_p = self.p_mid[..self.b] == self.p_out[..self.b];
+        let eq_mid_s = eq_table_e256(&self.p_mid[ml + b..]);
+        let eq_out_s = eq_table_e256(&self.p_out[ml + b..]);
+        let eq_end_s = eq_table_e256(&self.p_end[ml + b..]);
+        let g_we = powers_e256(self.gamma_wire_evals, 8);
+        let gp = powers_e256(self.gamma_pub, 12);
+
+        let cm = E256::ONE;
+        let co = self.eta;
+        let ce = self.eta.square();
+        let w_shift = self.w_shift;
+        let w_shift_g = w_shift * self.gamma_shift;
+        let w_wire = self.w_wire;
+        let wp = self.w_pub;
+        let g_we_scaled: [E256; 8] = core::array::from_fn(|k| w_wire * g_we[k]);
+
         let mid_scaled: [E256; SLOTS_PER_PERM] = core::array::from_fn(|s| {
             if same_mid_out_p {
-                cm * sh.eq_mid_s[s] + co * sh.eq_out_s[s]
+                cm * eq_mid_s[s] + co * eq_out_s[s]
             } else {
-                cm * sh.eq_mid_s[s]
+                cm * eq_mid_s[s]
             }
         });
-        let out_scaled: [E256; SLOTS_PER_PERM] = core::array::from_fn(|s| co * sh.eq_out_s[s]);
-        let end_scaled: [E256; SLOTS_PER_PERM] = core::array::from_fn(|s| ce * sh.eq_end_s[s]);
+        let out_scaled: [E256; SLOTS_PER_PERM] = core::array::from_fn(|s| co * eq_out_s[s]);
+        let end_scaled: [E256; SLOTS_PER_PERM] = core::array::from_fn(|s| ce * eq_end_s[s]);
 
         let mid_s4: [E256x4; 16] =
             core::array::from_fn(|c| E256x4::from_slice(&mid_scaled[c * 4..]));
@@ -4308,43 +4412,56 @@ impl BatchedWeightSpec {
         let out_nz: [bool; 16] =
             core::array::from_fn(|c| (0..4).any(|k| out_scaled[c * 4 + k] != E256::ZERO));
 
+        const DELTAS_PER_SIG: usize = 14 + 4 * LAYER_HEIGHT;
         let mut pub_deltas_by_lane: Vec<Vec<(usize, E256)>> = vec![Vec::new(); lanes0];
-        let mut push_delta = |t: usize, slot: usize, delta: E256| {
-            let lane = t / perms_per_lane;
-            let local_t = t - lane * perms_per_lane;
-            pub_deltas_by_lane[lane].push((local_t * SLOTS_PER_PERM + slot, delta));
-        };
-        let gp = &sh.gp;
-        for s in 0..self.sigs_per_batch {
-            let base_t = s * VERIFY_PERMS_PER_SIG;
-            let t_end = base_t + (VERIFY_PERMS_PER_SIG - 1);
-            let e_end = wp * sh.eq_pub_p.at(t_end);
-            push_delta(t_end, SLOT_OUT0, e_end * gp[0]);
-            push_delta(t_end, SLOT_OUT1, e_end * gp[1]);
+        let per_sig: Vec<[(usize, usize, E256); DELTAS_PER_SIG]> = (0..self.sigs_per_batch)
+            .into_par_iter()
+            .map(|s| {
+                let mut out = [(0usize, 0usize, E256::ZERO); DELTAS_PER_SIG];
+                let mut idx = 0usize;
+                let mut push = |t: usize, slot: usize, delta: E256| {
+                    let lane = t / perms_per_lane;
+                    let local_t = t - lane * perms_per_lane;
+                    out[idx] = (lane, local_t * SLOTS_PER_PERM + slot, delta);
+                    idx += 1;
+                };
+                let base_t = s * VERIFY_PERMS_PER_SIG;
+                let t_end = base_t + (VERIFY_PERMS_PER_SIG - 1);
+                let e_end = wp * eq_pub_p.at(t_end);
+                push(t_end, SLOT_OUT0, e_end * gp[0]);
+                push(t_end, SLOT_OUT1, e_end * gp[1]);
 
-            let t_m0 = base_t;
-            let e_m0 = wp * sh.eq_pub_p.at(t_m0);
-            push_delta(t_m0, 0, e_m0 * gp[2]);
-            push_delta(t_m0, 1, e_m0 * gp[3]);
-            push_delta(t_m0, 6, e_m0 * gp[4]);
-            push_delta(t_m0, 7, e_m0 * gp[5]);
-            push_delta(t_m0, 8, e_m0 * gp[6]);
-            push_delta(t_m0, 9, e_m0 * gp[7]);
+                let t_m0 = base_t;
+                let e_m0 = wp * eq_pub_p.at(t_m0);
+                push(t_m0, 0, e_m0 * gp[2]);
+                push(t_m0, 1, e_m0 * gp[3]);
+                push(t_m0, 6, e_m0 * gp[4]);
+                push(t_m0, 7, e_m0 * gp[5]);
+                push(t_m0, 8, e_m0 * gp[6]);
+                push(t_m0, 9, e_m0 * gp[7]);
 
-            let t_m1 = base_t + 93;
-            let e_m1 = wp * sh.eq_pub_p.at(t_m1);
-            push_delta(t_m1, 0, e_m1 * gp[8]);
-            push_delta(t_m1, 1, e_m1 * gp[9]);
-            push_delta(t_m1, 6, e_m1 * gp[10]);
-            push_delta(t_m1, SLOT_PREV0, e_m1 * gp[10]);
-            push_delta(t_m1, 7, e_m1 * gp[11]);
-            push_delta(t_m1, SLOT_PREV1, e_m1 * gp[11]);
+                let t_m1 = base_t + 93;
+                let e_m1 = wp * eq_pub_p.at(t_m1);
+                push(t_m1, 0, e_m1 * gp[8]);
+                push(t_m1, 1, e_m1 * gp[9]);
+                push(t_m1, 6, e_m1 * gp[10]);
+                push(t_m1, SLOT_PREV0, e_m1 * gp[10]);
+                push(t_m1, 7, e_m1 * gp[11]);
+                push(t_m1, SLOT_PREV1, e_m1 * gp[11]);
 
-            for off in (77..77 + LAYER_HEIGHT).chain(170..170 + LAYER_HEIGHT) {
-                let tm = base_t + off;
-                let em = wp * sh.eq_pub_p.at(tm) * gp[11];
-                push_delta(tm, SLOT_SEL45, em);
-                push_delta(tm, SLOT_SEL67, em);
+                for off in (77..77 + LAYER_HEIGHT).chain(170..170 + LAYER_HEIGHT) {
+                    let tm = base_t + off;
+                    let em = wp * eq_pub_p.at(tm) * gp[11];
+                    push(tm, SLOT_SEL45, em);
+                    push(tm, SLOT_SEL67, em);
+                }
+                debug_assert_eq!(idx, DELTAS_PER_SIG);
+                out
+            })
+            .collect();
+        for arr in &per_sig {
+            for &(lane, local_j, delta) in arr {
+                pub_deltas_by_lane[lane].push((local_j, delta));
             }
         }
 
@@ -4355,7 +4472,12 @@ impl BatchedWeightSpec {
         ];
 
         DirectL0WeightEval {
-            sh,
+            rs_lut,
+            eq_mid_p,
+            eq_out_p,
+            eq_end_p,
+            eq_sh_p,
+            eq_wp_p,
             n_perms,
             w_shift4,
             g_we_scaled4,
@@ -5604,44 +5726,51 @@ pub fn prove_batched_circuits_with_arena(
 
         let chal4 = E256x4::splat(chal);
         if half >= 4096 {
-            let (lo, hi) = eq_w.split_at_mut(half);
-            lo.par_chunks_mut(4096)
-                .zip(hi.par_chunks(4096))
-                .for_each(|(l, h)| {
+            let eq_ptr = eq_w.as_mut_ptr() as usize;
+            let col_ptrs: [usize; 8] = core::array::from_fn(|k| cols[k].as_mut_ptr() as usize);
+            let n_chunks = half / 4096;
+            (0..n_chunks).into_par_iter().for_each(|cid| {
+                let base = cid * 4096;
+                unsafe {
+                    let ep = eq_ptr as *mut E256;
                     let mut i = 0;
-                    while i + 4 <= l.len() {
-                        let e0 = E256x4::from_slice(&l[i..]);
-                        let e1 = E256x4::from_slice(&h[i..]);
-                        e0.mul_acc(e0.add(e1), chal4).write_slice(&mut l[i..]);
+                    while i < 4096 {
+                        let lo = core::slice::from_raw_parts_mut(ep.add(base + i), 4);
+                        let hi = core::slice::from_raw_parts(ep.add(base + half + i), 4);
+                        let e0 = E256x4::from_slice(lo);
+                        let e1 = E256x4::from_slice(hi);
+                        e0.mul_acc(e0.add(e1), chal4).write_slice(lo);
                         i += 4;
                     }
-                });
+                    for k in 0..8 {
+                        let cp = col_ptrs[k] as *mut E256;
+                        let mut i = 0;
+                        while i < 4096 {
+                            let lo = core::slice::from_raw_parts_mut(cp.add(base + i), 4);
+                            let hi = core::slice::from_raw_parts(cp.add(base + half + i), 4);
+                            let c0 = E256x4::from_slice(lo);
+                            let c1 = E256x4::from_slice(hi);
+                            c0.mul_acc(c0.add(c1), chal4).write_slice(lo);
+                            i += 4;
+                        }
+                    }
+                }
+            });
+            eq_w.truncate(half);
+            for col in &mut cols {
+                col.truncate(half);
+            }
         } else {
             for i in 0..half {
                 eq_w[i] = eq_w[i] + (eq_w[i] + eq_w[i + half]) * chal;
             }
-        }
-        eq_w.truncate(half);
-        for col in &mut cols {
-            if half >= 4096 {
-                let (lo, hi) = col.split_at_mut(half);
-                lo.par_chunks_mut(4096)
-                    .zip(hi.par_chunks(4096))
-                    .for_each(|(l, h)| {
-                        let mut i = 0;
-                        while i + 4 <= l.len() {
-                            let c0 = E256x4::from_slice(&l[i..]);
-                            let c1 = E256x4::from_slice(&h[i..]);
-                            c0.mul_acc(c0.add(c1), chal4).write_slice(&mut l[i..]);
-                            i += 4;
-                        }
-                    });
-            } else {
+            eq_w.truncate(half);
+            for col in &mut cols {
                 for i in 0..half {
                     col[i] = col[i] + (col[i] + col[i + half]) * chal;
                 }
+                col.truncate(half);
             }
-            col.truncate(half);
         }
         half /= 2;
     }

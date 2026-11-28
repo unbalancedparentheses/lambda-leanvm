@@ -645,6 +645,33 @@ mod e256x4_avx512 {
         }
     }
 
+    /// 4-wide unreduced `E128 * E128` fused XOR-accumulate (`vpternlogq(0x96)` saves 2 XORs per call!).
+    #[inline(always)]
+    pub unsafe fn e128x4_mul_acc_unreduced(
+        lo_acc: &mut __m512i,
+        hi_acc: &mut __m512i,
+        a: __m512i,
+        b: __m512i,
+    ) {
+        unsafe {
+            let p0 = _mm512_clmulepi64_epi128::<0x00>(a, b);
+            let p1 = _mm512_clmulepi64_epi128::<0x11>(a, b);
+            let a_sw = _mm512_shuffle_epi32::<0x4E>(a);
+            let b_sw = _mm512_shuffle_epi32::<0x4E>(b);
+            let a_xor = _mm512_xor_si512(a, a_sw);
+            let b_xor = _mm512_xor_si512(b, b_sw);
+            let p_mid = _mm512_clmulepi64_epi128::<0x00>(a_xor, b_xor);
+
+            let lo_bit63 = _mm512_srli_epi64::<63>(p1);
+            let carry_hi = _mm512_maskz_mov_epi64(0xAA, _mm512_shuffle_epi32::<0x4E>(lo_bit63));
+            let p1_shl1 = _mm512_xor_si512(_mm512_slli_epi64::<1>(p1), carry_hi);
+
+            *lo_acc = _mm512_ternarylogic_epi64(*lo_acc, p0, p1, 0x96);
+            let mid = _mm512_ternarylogic_epi64(p_mid, p0, p1, 0x96);
+            *hi_acc = _mm512_ternarylogic_epi64(*hi_acc, mid, p1_shl1, 0x96);
+        }
+    }
+
     /// 4-wide unreduced `E128 * E128` (`(lo_128, hi_128)` BEFORE GF(2^64) reduction — linear under XOR!).
     #[inline(always)]
     pub unsafe fn e128x4_mul_unreduced(a: __m512i, b: __m512i) -> (__m512i, __m512i) {
@@ -758,6 +785,22 @@ mod e256x4_avx512 {
     }
 
     #[inline(always)]
+    pub unsafe fn e256x4_xor3(a: E256x4, b: E256x4, c: E256x4) -> E256x4 {
+        let mut out = E256x4::ZERO;
+        unsafe {
+            store4(
+                &mut out.c0,
+                _mm512_ternarylogic_epi64(load4(&a.c0), load4(&b.c0), load4(&c.c0), 0x96),
+            );
+            store4(
+                &mut out.c1,
+                _mm512_ternarylogic_epi64(load4(&a.c1), load4(&b.c1), load4(&c.c1), 0x96),
+            );
+        }
+        out
+    }
+
+    #[inline(always)]
     pub unsafe fn e256x4_times_x(a: E256x4) -> E256x4 {
         let mut out = E256x4::ZERO;
         unsafe {
@@ -847,18 +890,16 @@ impl E256x4Acc {
             let a1 = e256x4_avx512::load4(&a.c1);
             let b0 = e256x4_avx512::load4(&b.c0);
             let b1 = e256x4_avx512::load4(&b.c1);
-            let (l0, h0) = e256x4_avx512::e128x4_mul_unreduced(a0, b0);
-            let (l1, h1) = e256x4_avx512::e128x4_mul_unreduced(a1, b1);
-            let (lm, hm) = e256x4_avx512::e128x4_mul_unreduced(
+            let [mut p0, mut p1, mut p2, mut p3, mut p4, mut p5] = self.p;
+            e256x4_avx512::e128x4_mul_acc_unreduced(&mut p0, &mut p1, a0, b0);
+            e256x4_avx512::e128x4_mul_acc_unreduced(&mut p2, &mut p3, a1, b1);
+            e256x4_avx512::e128x4_mul_acc_unreduced(
+                &mut p4,
+                &mut p5,
                 _mm512_xor_si512(a0, a1),
                 _mm512_xor_si512(b0, b1),
             );
-            self.p[0] = _mm512_xor_si512(self.p[0], l0);
-            self.p[1] = _mm512_xor_si512(self.p[1], h0);
-            self.p[2] = _mm512_xor_si512(self.p[2], l1);
-            self.p[3] = _mm512_xor_si512(self.p[3], h1);
-            self.p[4] = _mm512_xor_si512(self.p[4], lm);
-            self.p[5] = _mm512_xor_si512(self.p[5], hm);
+            self.p = [p0, p1, p2, p3, p4, p5];
         }
         #[cfg(not(all(
             target_arch = "x86_64",
@@ -1108,6 +1149,29 @@ impl E256x4 {
                     self.c1[3] + rhs.c1[3],
                 ],
             }
+        }
+    }
+
+    /// 3-way XOR `a ^ b ^ c` in a single `vpternlogq(0x96)` instruction per half!
+    #[inline(always)]
+    pub fn xor3(a: Self, b: Self, c: Self) -> Self {
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq",
+            target_feature = "avx512vl"
+        ))]
+        unsafe {
+            e256x4_avx512::e256x4_xor3(a, b, c)
+        }
+        #[cfg(not(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "vpclmulqdq",
+            target_feature = "avx512vl"
+        )))]
+        {
+            a.add(b).add(c)
         }
     }
 

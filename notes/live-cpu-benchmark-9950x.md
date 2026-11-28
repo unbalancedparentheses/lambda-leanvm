@@ -18,8 +18,8 @@
 | **EF `leanVM`** (warm paired, rate 1/2) | 62-bit (`E128`, K256) | Baseline | `587.5 ms` (`560.0` iso) | `2,383.1 /s` | `~10 ms` | `282.3 KiB` (`289,096 B`) | `4.10 GiB` |
 | **`TurboLeanVmProver` M5** (rate 1/4, warm paired / isolated) | 62-bit (`E128`, K256) | **YES (`0` diffs)** | **`622.6 ms`** (`636.1` iso; `618.2` VM) | **`2,248.8 /s`** | `~8 ms` | **`203.6 KiB`** (`208,436 B`) | `3.43 GiB` |
 | **`TurboLeanVmProver` M5** (rate 1/2, warm paired / isolated) | 62-bit (`E128`, K256) | **YES (`0` diffs)** | **`512.5 ms`** (`517.9` iso; **`499.8 ms` VM!**) | **`2,731.5 /s`** | `~10 ms` | **`282.3 KiB`** (`289,096 B`) | **`3.59 GiB`** (`-512 MiB`!) |
-| **`Keccak-WARP-v1` M14 — Direct Rate-`1/2` (`BEEP m=2`, CPU)** | **128-bit** (`E256`, K384) | Next-Gen Protocol | **`529.6 ms`** (fresh proc) | **`2,643.4 /s`** | **`10.34 ms`** | `766.8 KiB` | **`0.94 GiB` (`3.5×`↓!)** |
-| **`Keccak-WARP-gpu` M3 — `HybridCoExec` (RX 9060 XT + 9950X)** | **128-bit** (`E256`, K384) | Next-Gen GPU+CPU | **`516.5–523.8 ms`** | **`2,673–2,711 /s`** | **`9.74 ms`** | `764.3 KiB` | VRAM + host |
+| **`Keccak-WARP-v1` M15 — Direct Rate-`1/2` (`BEEP m=2`, CPU)** | **128-bit** (`E256`, K384) | Next-Gen Protocol | **`479.8 ms`** (fresh proc) | **`2,917.9 /s`** | **`9.86 ms`** | `766.8 KiB` | **`0.92 GiB` (`3.6×`↓!)** |
+| **`Keccak-WARP-gpu` M3 — `HybridCoExec` (RX 9060 XT + 9950X)** | **128-bit** (`E256`, K384) | Next-Gen GPU+CPU | `516.5–523.8 ms` *(pre-M15)* | `2,673–2,711 /s` | `9.74 ms` | `764.3 KiB` | VRAM + host |
 | **`Keccak-WARP-v1` M13 — Direct Rate-`1/2` (`BEEP m=2`, CPU)** | **100-bit** (`E256`, K384) | Next-Gen Protocol | `591.8 ms` (fresh proc) | `2,365.8 /s` | **`8.55 ms`** | `606.8 KiB` | **`0.94 GiB` (`3.5×`↓!)** |
 | **`Keccak-WARP-v1` M13 — Direct Rate-`1/4` + PQ Wrap (`+1` Q)** | **100-bit / 128-bit** | Next-Gen Protocol | `1,003.3 / 1,008.3 ms` | `1,395 / 1,389 /s` | `9.75 / 10.87 ms` | `538.5 / 671.1 KiB` | **`1.50 GiB`** |
 
@@ -32,14 +32,14 @@
 | **EF `leanVM` Warm Tree** (`8 × 0.588 s + 0.589 s`, rate 1/2) | **62-bit** (`E128`, K256) | Baseline | `5.289 s` | `2,117.5 /s` | `~15 ms` | `312.7 KiB` (`320,184 B`) | `4.10 GiB` |
 | **`TurboLeanVmProver` M5 Full Tree** (rate 1/4, `8→1` rec `461.5 ms`) | **62-bit** (`E128`, K256) | **YES (`0` diffs)** | **`5.445 s`** (`1.17×` vs `leanvm-bench`) | **`2,056.8 /s`** | `~15 ms` | **`199.2 KiB`** (`203,980 B`) | `3.43 GiB` |
 | **`TurboLeanVmProver` M5 Full Tree** (rate 1/2, `8→1` rec `541.4 ms`) | **62-bit** (`E128`, K256) | **YES (`0` diffs)** | **`4.692 s`** (`1.36×` vs `leanvm-bench`) | **`2,387.3 /s`** | `~15 ms` | **`312.7 KiB`** (`320,184 B`) | **`3.59 GiB`** |
-| **`Keccak-WARP-gpu` M3 — `HybridCoExec` (RX 9060 XT + 9950X)** | **128-bit** (`E256`, K384) | Next-Gen GPU+CPU | **`2.922–2.959 s`** (**`2.18×` EF!**) | **`3,785–3,833 /s`** | `31.8–32.1 ms` | **`1,001.7 KiB`** | VRAM + host |
-| **`Keccak-WARP-v1` M14 — Direct Rate-`1/2` (`STORE_CW`, CPU)** | **128-bit** (`E256`, K384) | Next-Gen Protocol | **`3.637 s`** (**`1.75×` EF!**) | **`3,079.2 /s`** | `31.86 ms` | **`1,000.1 KiB`** (`< 1 MiB`!) | `6.21 GiB` |
-| **`Keccak-WARP-v1` M14 — Direct Rate-`1/2` (`STORE_CW`, CPU)** | **100-bit** (`E256`, K384) | Next-Gen Protocol | **`3.682 s`** | **`3,042.2 /s`** | `30.27 ms` | **`788.0 KiB`** (`70.4 B/sig`) | `6.21 GiB` |
-| **`Keccak-WARP-gpu` M3 — `PureGpu` (100% RX 9060 XT)** | **128-bit** (`E256`, K384) | Next-Gen GPU | **`3.742–3.754 s`** | **`2,984–2,993 /s`** | `31.6–31.8 ms` | **`1,001.7 KiB`** | VRAM + host |
-| **`Keccak-WARP-v1` M14 — Direct Rate-`1/2` (Default `NOSTORE`)** | **128-bit** (`E256`, K384) | Next-Gen Protocol | **`3.812 s`** | **`2,937.9 /s`** | `31.73 ms` | **`1,000.1 KiB`** | **`4.21 GiB`** |
-| **`Keccak-WARP-v1` M14 — Direct Rate-`1/2` (`KWARP_CKPT_K=12`)** | **128-bit** (`E256`, K384) | Next-Gen Protocol | **`3.877 s`** | **`2,888.5 /s`** | `31.61 ms` | **`1,000.1 KiB`** | **`3.43 GiB`!** |
-| **`Keccak-WARP-v1` M14 — Direct Rate-`1/2` + PQ Wrap (`+1` Q)** | **128-bit** (`E256`, K384) | Next-Gen Protocol | **`4.303 s`** | **`2,603.1 /s`** | `33.97 ms` | **`974.6 KiB`** | **`4.22 GiB`** |
-| **`Keccak-WARP-v1` M14 — Direct Rate-`1/4` + PQ Wrap (`+1` Q)** | **128-bit** (`E256`, K384) | Next-Gen Protocol | **`4.968 s`** | **`2,254.6 /s`** | `32.35 ms` | **`738.6 KiB`** | **`4.58 GiB`** |
+| **`Keccak-WARP-gpu` M3 — `HybridCoExec` (RX 9060 XT + 9950X)** | **128-bit** (`E256`, K384) | Next-Gen GPU+CPU | **`2.922–2.959 s`** *(pre-M15)* | **`3,785–3,833 /s`** | `31.8–32.1 ms` | **`1,001.7 KiB`** | VRAM + host |
+| **`Keccak-WARP-v1` M15 — Direct Rate-`1/2` (`STORE_CW`, CPU)** | **128-bit** (`E256`, K384) | Next-Gen Protocol | **`3.182 s`** (**`2.00×` EF!**) | **`3,519.6 /s`** | `31.88 ms` | **`1,001.4 KiB`** | `6.19 GiB` |
+| **`Keccak-WARP-v1` M15 — Direct Rate-`1/2` (`STORE_CW`, CPU)** | **100-bit** (`E256`, K384) | Next-Gen Protocol | **`3.218 s`** | **`3,480.1 /s`** | `30.43 ms` | **`787.2 KiB`** (`70.3 B/sig`) | `6.19 GiB` |
+| **`Keccak-WARP-v1` M15 — Direct Rate-`1/2` (Default `NOSTORE`)** | **128-bit** (`E256`, K384) | Next-Gen Protocol | **`3.327 s`** (**`1.91×` EF!**) | **`3,366.4 /s`** | `32.23 ms` | **`999.8 KiB`** (`< 1 MiB`!) | **`4.18 GiB`** |
+| **`Keccak-WARP-v1` M15 — Direct Rate-`1/2` (`KWARP_CKPT_K=12`)** | **128-bit** (`E256`, K384) | Next-Gen Protocol | **`3.405 s`** (**`1.87×` EF!**) | **`3,289.1 /s`** | `31.68 ms` | **`999.7 KiB`** (`< 1 MiB`!) | **`3.40 GiB`!** |
+| **`Keccak-WARP-v1` M15 — Direct Rate-`1/2` + PQ Wrap (`+1` Q)** | **128-bit** (`E256`, K384) | Next-Gen Protocol | **`3.669 s`** (**`1.73×` EF!**) | **`3,052.5 /s`** | `33.39 ms` | **`974.6 KiB`** (`< 1 MiB`!) | **`4.18 GiB`** |
+| **`Keccak-WARP-gpu` M3 — `PureGpu` (100% RX 9060 XT)** | **128-bit** (`E256`, K384) | Next-Gen GPU | `3.742–3.754 s` *(pre-M15)* | `2,984–2,993 /s` | `31.6–31.8 ms` | `1,001.7 KiB` | VRAM + host |
+| **`Keccak-WARP-v1` M15 — Direct Rate-`1/4` + PQ Wrap (`+1` Q)** | **128-bit** (`E256`, K384) | Next-Gen Protocol | **`4.294 s`** (**`1.48×` EF!**) | **`2,608.0 /s`** | `31.47 ms` | **`737.9 KiB`** | **`4.56 GiB`** |
 | **`Keccak-WARP-v1` M13 — Direct Rate-`1/4` + PQ Wrap (`+1` Q)** | **100-bit** (`E256`, K384) | Next-Gen Protocol | `5.154 s` | `2,173.1 /s` | `31.88 ms` | **`592.5 KiB`** | **`4.58 GiB`** |
 | **`Keccak-WARP-v1` M13 — Direct Compact + PQ Wrap (`+1` Q)** | **100-bit** (`E256`, K384) | Next-Gen Protocol | `6.845 s` | `1,636.3 /s` | **`30.21 ms`** | **`548.0 KiB` (`48.9 B/sig`!)** | `5.62 GiB` |
 | **`Keccak-WARP-v1` M11 — Distributed `WARP-8` Rate-`1/2` (`BEEP`)** | **128-bit** (`E256`, K384) | Distributed Multi-Node | **`4.521 s`** | **`2,477.3 /s`** | `51.05 ms` | `5,225.5 KiB` | `7.69 GiB` |

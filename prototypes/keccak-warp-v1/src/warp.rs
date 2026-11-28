@@ -333,11 +333,9 @@ pub fn commit_witness_only_with_scratch(
 
     let mut codeword_cols: Vec<K> =
         unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(block_len * lanes) };
-    let mut leaf_digests: Vec<Digest384> =
-        unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(block_len) };
 
-    // When `lanes < 32` (`k0 = 4`, `16` lanes in `DualRateCompact`), stream ONE full coset at a time
-    // with `2 * lanes = 32` parallel half-coset tasks so ALL 32 cores stay saturated!
+    // When `lanes < 32` (`k0 = 4`, `16` lanes in `DualRateCompact`) or `lanes * msg_len <= 1 << 27`,
+    // stream ONE full coset at a time and write leaf digests directly into `MerkleTree::nodes[num_leaves..]`!
     if params.log_inv_rate >= 1
         && msg_len >= 16
         && encoded_scratch.len() >= lanes * msg_len
@@ -347,66 +345,57 @@ pub fn commit_witness_only_with_scratch(
         let mut dt_ntt_ns = 0u128;
         let mut dt_hash_ns = 0u128;
         let mut total_perms = 0u64;
-        for c in 0..num_cosets {
-            let t0 = std::time::Instant::now();
-            ntt.encode_rs_k_coset_par(&witness, lanes, msg_len, params.log_inv_rate, c, enc_coset);
-            dt_ntt_ns += t0.elapsed().as_nanos();
+        let mut t_tree_start = std::time::Instant::now();
+        let tree = MerkleTree::build_with_leaf_writer(block_len, |leaf_digests| {
+            for c in 0..num_cosets {
+                let t0 = std::time::Instant::now();
+                ntt.encode_rs_k_coset_par(&witness, lanes, msg_len, params.log_inv_rate, c, enc_coset);
+                dt_ntt_ns += t0.elapsed().as_nanos();
 
-            let t1 = std::time::Instant::now();
-            let col_offset = c * msg_len;
-            let cw_sub = &mut codeword_cols[col_offset * lanes..(col_offset + msg_len) * lanes];
-            let dig_sub = &mut leaf_digests[col_offset..col_offset + msg_len];
-            let enc: &[K] = enc_coset;
-            let p_c: u64 = cw_sub
-                .par_chunks_mut(8 * lanes)
-                .zip(dig_sub.par_chunks_mut(8))
-                .enumerate()
-                .map_init(
-                    || vec![K::ZERO; 8 * lanes],
-                    |tmp, (bid, (cw_grp, dig_grp))| {
-                        let col_base = bid * 8;
-                        let (digs, perms) =
-                            hash_leaf_384_x8_from_lanes_k(enc, lanes, msg_len, col_base);
-                        dig_grp.copy_from_slice(&digs);
-                        for lane in 0..lanes {
-                            let off = lane * msg_len + col_base;
-                            let src = &enc[off..off + 8];
-                            tmp[lane] = src[0];
-                            tmp[lanes + lane] = src[1];
-                            tmp[2 * lanes + lane] = src[2];
-                            tmp[3 * lanes + lane] = src[3];
-                            tmp[4 * lanes + lane] = src[4];
-                            tmp[5 * lanes + lane] = src[5];
-                            tmp[6 * lanes + lane] = src[6];
-                            tmp[7 * lanes + lane] = src[7];
-                        }
-                        unsafe {
-                            crate::keccak_gkr_hc2::stream_copy_u64(
-                                cw_grp.as_mut_ptr().cast::<u64>(),
-                                tmp.as_ptr().cast::<u64>(),
-                                8 * lanes,
+                let t1 = std::time::Instant::now();
+                let col_offset = c * msg_len;
+                let cw_sub = &mut codeword_cols[col_offset * lanes..(col_offset + msg_len) * lanes];
+                let dig_sub = &mut leaf_digests[col_offset..col_offset + msg_len];
+                let enc: &[K] = enc_coset;
+                let p_c: u64 = cw_sub
+                    .par_chunks_mut(8 * lanes)
+                    .zip(dig_sub.par_chunks_mut(8))
+                    .enumerate()
+                    .map_init(
+                        || vec![K::ZERO; 8 * lanes],
+                        |tmp, (bid, (cw_grp, dig_grp))| {
+                            let col_base = bid * 8;
+                            let (digs, perms) = crate::keccak384::hash_and_transpose_leaf_384_x8_from_lanes_k(
+                                enc, lanes, msg_len, col_base, tmp,
                             );
-                        }
-                        perms
-                    },
-                )
-                .sum();
-            #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
-            unsafe {
-                core::arch::x86_64::_mm_sfence();
+                            dig_grp.copy_from_slice(&digs);
+                            unsafe {
+                                crate::keccak_gkr_hc2::stream_copy_u64(
+                                    cw_grp.as_mut_ptr().cast::<u64>(),
+                                    tmp.as_ptr().cast::<u64>(),
+                                    8 * lanes,
+                                );
+                            }
+                            perms
+                        },
+                    )
+                    .sum();
+                #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+                unsafe {
+                    core::arch::x86_64::_mm_sfence();
+                }
+                total_perms += p_c;
+                dt_hash_ns += t1.elapsed().as_nanos();
             }
-            total_perms += p_c;
-            dt_hash_ns += t1.elapsed().as_nanos();
-        }
-        add_keccak_count(total_perms);
-        let t_tree = std::time::Instant::now();
-        let tree = MerkleTree::build_from_leaf_digests(&leaf_digests);
+            add_keccak_count(total_perms);
+            t_tree_start = std::time::Instant::now();
+        });
         if std::env::var_os("KWARP_PROF").is_some() && block_len >= 65536 {
             eprintln!(
                 "      [PROF COMMIT-C] ntt={:.1}ms hash={:.1}ms tree={:.1}ms",
                 dt_ntt_ns as f64 * 1e-6,
                 dt_hash_ns as f64 * 1e-6,
-                t_tree.elapsed().as_secs_f64() * 1e3
+                t_tree_start.elapsed().as_secs_f64() * 1e3
             );
         }
         return CommittedInput {
@@ -421,6 +410,9 @@ pub fn commit_witness_only_with_scratch(
             tree,
         };
     }
+
+    let mut leaf_digests: Vec<Digest384> =
+        unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(block_len) };
 
     // Stream half-cosets (`num_hc = 2 << log_inv_rate = 8`, each `64 MiB` L3-resident at `mu = 24`!)
     if params.log_inv_rate >= 1 && msg_len >= 16 && encoded_scratch.len() >= lanes * (msg_len >> 1) {
@@ -610,8 +602,8 @@ pub fn commit_witness_only(
 
 /// Zero-Store Streaming RS Commit for Single-Commit Direct mode:
 /// Encodes half-cosets / cosets into a reusable L3/DRAM scratch buffer and hashes 8 columns at a time
-/// in a tiny `8 * lanes * 8 B` L1d stack buffer straight into `leaf_digests` — NEVER allocating
-/// `2.00–4.00 GiB` `codeword_cols`! Queried L0 leaves are recomputed on demand in `open_rs_k_leaves_streaming`.
+/// in a tiny `8 * lanes * 8 B` L1d stack buffer straight into `MerkleTree::nodes[num_leaves..]` — NEVER allocating
+/// `2.00–4.00 GiB` `codeword_cols` OR a separate `192 MiB` `leaf_digests`! Queried L0 leaves are recomputed on demand in `open_rs_k_leaves_streaming`.
 pub fn commit_witness_rs_no_store(
     params: &WarpParams,
     ntt: &AdditiveNtt,
@@ -626,85 +618,81 @@ pub fn commit_witness_rs_no_store(
         return commit_witness_only(params, ntt, witness);
     }
 
-    let mut leaf_digests: Vec<Digest384> =
-        unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(block_len) };
     let mut dt_ntt_ns = 0u128;
     let mut dt_hash_ns = 0u128;
     let mut total_perms = 0u64;
+    let mut t_tree_start = std::time::Instant::now();
 
-    // Use full-coset pair-fused NTT (`1×` witness read per full coset + shared `butterfly_k_copy`)
-    // whenever `enc_coset` fits comfortably (`<= 1.0 GiB`, i.e., `lanes * msg_len <= 1 << 27` -> up to `mu = 27`!)
-    // so BOTH `k0 = 4` (`16` lanes) AND `k0 = 6` (`64` lanes) halve witness DRAM reads & top-level muls!
-    if lanes < 32 || lanes * msg_len <= (1usize << 27) {
-        let num_cosets = 1usize << params.log_inv_rate;
-        let mut enc_coset: Vec<K> =
-            unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(lanes * msg_len) };
-        for c in 0..num_cosets {
-            let t0 = std::time::Instant::now();
-            ntt.encode_rs_k_coset_par(&witness, lanes, msg_len, params.log_inv_rate, c, &mut enc_coset);
-            dt_ntt_ns += t0.elapsed().as_nanos();
+    let tree = MerkleTree::build_with_leaf_writer(block_len, |leaf_digests| {
+        if lanes < 32 || lanes * msg_len <= (1usize << 27) {
+            let num_cosets = 1usize << params.log_inv_rate;
+            let mut enc_coset: Vec<K> =
+                unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(lanes * msg_len) };
+            for c in 0..num_cosets {
+                let t0 = std::time::Instant::now();
+                ntt.encode_rs_k_coset_par(&witness, lanes, msg_len, params.log_inv_rate, c, &mut enc_coset);
+                dt_ntt_ns += t0.elapsed().as_nanos();
 
-            let t1 = std::time::Instant::now();
-            let col_offset = c * msg_len;
-            let dig_sub = &mut leaf_digests[col_offset..col_offset + msg_len];
-            let enc: &[K] = &enc_coset;
-            let p_c: u64 = dig_sub
-                .par_chunks_mut(8)
-                .enumerate()
-                .map(|(bid, dig_grp)| {
-                    let (digs, perms) =
-                        hash_leaf_384_x8_from_lanes_k(enc, lanes, msg_len, bid * 8);
-                    dig_grp.copy_from_slice(&digs);
-                    perms
-                })
-                .sum();
-            total_perms += p_c;
-            dt_hash_ns += t1.elapsed().as_nanos();
+                let t1 = std::time::Instant::now();
+                let col_offset = c * msg_len;
+                let dig_sub = &mut leaf_digests[col_offset..col_offset + msg_len];
+                let enc: &[K] = &enc_coset;
+                let p_c: u64 = dig_sub
+                    .par_chunks_mut(8)
+                    .enumerate()
+                    .map(|(bid, dig_grp)| {
+                        let (digs, perms) =
+                            hash_leaf_384_x8_from_lanes_k(enc, lanes, msg_len, bid * 8);
+                        dig_grp.copy_from_slice(&digs);
+                        perms
+                    })
+                    .sum();
+                total_perms += p_c;
+                dt_hash_ns += t1.elapsed().as_nanos();
+            }
+        } else {
+            let sub_len = msg_len >> 1;
+            let num_hc = 2usize << params.log_inv_rate;
+            let mut enc_half: Vec<K> =
+                unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(lanes * sub_len) };
+            for hc in 0..num_hc {
+                let t0 = std::time::Instant::now();
+                enc_half
+                    .par_chunks_mut(sub_len)
+                    .enumerate()
+                    .for_each(|(lane, dst_row)| {
+                        let row = &witness[lane * msg_len..(lane + 1) * msg_len];
+                        ntt.encode_rs_k_half_coset(row, params.log_inv_rate, hc, dst_row);
+                    });
+                dt_ntt_ns += t0.elapsed().as_nanos();
+
+                let t1 = std::time::Instant::now();
+                let col_offset = hc * sub_len;
+                let dig_sub = &mut leaf_digests[col_offset..col_offset + sub_len];
+                let enc: &[K] = &enc_half;
+                let p_hc: u64 = dig_sub
+                    .par_chunks_mut(8)
+                    .enumerate()
+                    .map(|(bid, dig_grp)| {
+                        let (digs, perms) =
+                            hash_leaf_384_x8_from_lanes_k(enc, lanes, sub_len, bid * 8);
+                        dig_grp.copy_from_slice(&digs);
+                        perms
+                    })
+                    .sum();
+                total_perms += p_hc;
+                dt_hash_ns += t1.elapsed().as_nanos();
+            }
         }
-    } else {
-        let sub_len = msg_len >> 1;
-        let num_hc = 2usize << params.log_inv_rate;
-        let mut enc_half: Vec<K> =
-            unsafe { crate::keccak_gkr_hc2::alloc_huge_uninit(lanes * sub_len) };
-        for hc in 0..num_hc {
-            let t0 = std::time::Instant::now();
-            enc_half
-                .par_chunks_mut(sub_len)
-                .enumerate()
-                .for_each(|(lane, dst_row)| {
-                    let row = &witness[lane * msg_len..(lane + 1) * msg_len];
-                    ntt.encode_rs_k_half_coset(row, params.log_inv_rate, hc, dst_row);
-                });
-            dt_ntt_ns += t0.elapsed().as_nanos();
-
-            let t1 = std::time::Instant::now();
-            let col_offset = hc * sub_len;
-            let dig_sub = &mut leaf_digests[col_offset..col_offset + sub_len];
-            let enc: &[K] = &enc_half;
-            let p_hc: u64 = dig_sub
-                .par_chunks_mut(8)
-                .enumerate()
-                .map(|(bid, dig_grp)| {
-                    let (digs, perms) =
-                        hash_leaf_384_x8_from_lanes_k(enc, lanes, sub_len, bid * 8);
-                    dig_grp.copy_from_slice(&digs);
-                    perms
-                })
-                .sum();
-            total_perms += p_hc;
-            dt_hash_ns += t1.elapsed().as_nanos();
-        }
-    }
-
-    add_keccak_count(total_perms);
-    let t_tree = std::time::Instant::now();
-    let tree = MerkleTree::build_from_leaf_digests(&leaf_digests);
+        add_keccak_count(total_perms);
+        t_tree_start = std::time::Instant::now();
+    });
     if std::env::var_os("KWARP_PROF").is_some() && block_len >= 65536 {
         eprintln!(
             "      [PROF COMMIT-NOSTORE] ntt={:.1}ms hash={:.1}ms tree={:.1}ms",
             dt_ntt_ns as f64 * 1e-6,
             dt_hash_ns as f64 * 1e-6,
-            t_tree.elapsed().as_secs_f64() * 1e3
+            t_tree_start.elapsed().as_secs_f64() * 1e3
         );
     }
     CommittedInput {

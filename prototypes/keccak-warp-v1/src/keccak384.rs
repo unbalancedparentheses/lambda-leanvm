@@ -463,6 +463,115 @@ pub fn hash_leaf_384_x8_from_lanes_k(
     }
 }
 
+/// Fused single-read lane-major `Keccak-384` x8 leaf hasher + AVX-512 8×8 `u64` transpose into `tmp`
+/// (`8 * lanes` `K`s): reads the 64 strided `16 MiB` streams of `enc` ONCE instead of twice!
+#[inline]
+pub fn hash_and_transpose_leaf_384_x8_from_lanes_k(
+    enc: &[crate::field::K],
+    lanes: usize,
+    lane_stride: usize,
+    col_base: usize,
+    tmp: &mut [crate::field::K],
+) -> ([Digest384; 8], u64) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    if lanes % 8 == 0 && lanes <= 64 {
+        unsafe {
+            use core::arch::x86_64::*;
+            let base_ptr = enc.as_ptr().add(col_base) as *const u64;
+            let tp = tmp.as_mut_ptr() as *mut u64;
+            let mut zbuf = [_mm512_setzero_si512(); 64];
+            for l in 0..lanes {
+                zbuf[l] = _mm512_loadu_si512(base_ptr.add(l * lane_stride).cast());
+            }
+
+            // 1. Absorb into 8-way Keccak-384 directly from L1d-hot `zbuf`!
+            let mut s = [_mm512_setzero_si512(); 25];
+            let full_blocks = lanes / 13;
+            let rem_words = lanes % 13;
+            let mut perms = 0u64;
+            let mut lane_idx = 0usize;
+            for _ in 0..full_blocks {
+                for w in 0..13 {
+                    s[w] = _mm512_xor_si512(s[w], zbuf[lane_idx + w]);
+                }
+                keccak_f1600_x8_transposed(&mut s);
+                lane_idx += 13;
+                perms += 8;
+            }
+            for w in 0..rem_words {
+                s[w] = _mm512_xor_si512(s[w], zbuf[lane_idx + w]);
+            }
+            s[rem_words] =
+                _mm512_xor_si512(s[rem_words], _mm512_set1_epi64(0x0000_0000_0000_0100u64 as i64));
+            s[12] = _mm512_xor_si512(s[12], _mm512_set1_epi64(0x8000_0000_0000_0000u64 as i64));
+            keccak_f1600_x8_transposed(&mut s);
+            perms += 8;
+
+            let mut out_words = [[0u64; 8]; 6];
+            for w in 0..6 {
+                _mm512_storeu_si512(out_words[w].as_mut_ptr() as *mut __m512i, s[w]);
+            }
+            let mut out = [[0u8; DIGEST_BYTES]; 8];
+            for k in 0..8 {
+                for w in 0..6 {
+                    out[k][w * 8..(w + 1) * 8].copy_from_slice(&out_words[w][k].to_le_bytes());
+                }
+            }
+
+            // 2. AVX-512 8×8 `u64` transpose from the EXACT SAME L1d-hot `zbuf` into `tmp`!
+            let mut lb = 0usize;
+            while lb < lanes {
+                let (r0, r1, r2, r3, r4, r5, r6, r7) = (
+                    zbuf[lb],
+                    zbuf[lb + 1],
+                    zbuf[lb + 2],
+                    zbuf[lb + 3],
+                    zbuf[lb + 4],
+                    zbuf[lb + 5],
+                    zbuf[lb + 6],
+                    zbuf[lb + 7],
+                );
+                let t0 = _mm512_unpacklo_epi64(r0, r1);
+                let t1 = _mm512_unpackhi_epi64(r0, r1);
+                let t2 = _mm512_unpacklo_epi64(r2, r3);
+                let t3 = _mm512_unpackhi_epi64(r2, r3);
+                let t4 = _mm512_unpacklo_epi64(r4, r5);
+                let t5 = _mm512_unpackhi_epi64(r4, r5);
+                let t6 = _mm512_unpacklo_epi64(r6, r7);
+                let t7 = _mm512_unpackhi_epi64(r6, r7);
+
+                let u0 = _mm512_shuffle_i64x2::<0b10_00_10_00>(t0, t2);
+                let u1 = _mm512_shuffle_i64x2::<0b10_00_10_00>(t1, t3);
+                let u2 = _mm512_shuffle_i64x2::<0b11_01_11_01>(t0, t2);
+                let u3 = _mm512_shuffle_i64x2::<0b11_01_11_01>(t1, t3);
+                let u4 = _mm512_shuffle_i64x2::<0b10_00_10_00>(t4, t6);
+                let u5 = _mm512_shuffle_i64x2::<0b10_00_10_00>(t5, t7);
+                let u6 = _mm512_shuffle_i64x2::<0b11_01_11_01>(t4, t6);
+                let u7 = _mm512_shuffle_i64x2::<0b11_01_11_01>(t5, t7);
+
+                _mm512_storeu_si512(tp.add(lb).cast(), _mm512_shuffle_i64x2::<0b10_00_10_00>(u0, u4));
+                _mm512_storeu_si512(tp.add(lanes + lb).cast(), _mm512_shuffle_i64x2::<0b10_00_10_00>(u1, u5));
+                _mm512_storeu_si512(tp.add(2 * lanes + lb).cast(), _mm512_shuffle_i64x2::<0b10_00_10_00>(u2, u6));
+                _mm512_storeu_si512(tp.add(3 * lanes + lb).cast(), _mm512_shuffle_i64x2::<0b10_00_10_00>(u3, u7));
+                _mm512_storeu_si512(tp.add(4 * lanes + lb).cast(), _mm512_shuffle_i64x2::<0b11_01_11_01>(u0, u4));
+                _mm512_storeu_si512(tp.add(5 * lanes + lb).cast(), _mm512_shuffle_i64x2::<0b11_01_11_01>(u1, u5));
+                _mm512_storeu_si512(tp.add(6 * lanes + lb).cast(), _mm512_shuffle_i64x2::<0b11_01_11_01>(u2, u6));
+                _mm512_storeu_si512(tp.add(7 * lanes + lb).cast(), _mm512_shuffle_i64x2::<0b11_01_11_01>(u3, u7));
+                lb += 8;
+            }
+            return (out, perms);
+        }
+    }
+    for lane in 0..lanes {
+        let off = lane * lane_stride + col_base;
+        let src = &enc[off..off + 8];
+        for k in 0..8 {
+            tmp[k * lanes + lane] = src[k];
+        }
+    }
+    hash_leaf_384_x8_from_lanes_k(enc, lanes, lane_stride, col_base)
+}
+
 /// Core sponge for Keccak-384 (`domain_byte = 0x01`) or FIPS-202 SHA3-384 (`domain_byte = 0x06`).
 fn sponge_384(data: &[u8], domain_byte: u8) -> Digest384 {
     let mut state = [0u64; 25];
