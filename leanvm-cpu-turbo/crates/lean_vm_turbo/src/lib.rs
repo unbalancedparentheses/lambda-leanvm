@@ -17,9 +17,9 @@ pub mod keccak;
 pub mod leaf;
 pub mod pcs;
 mod prover;
-#[path = "../../../../../repos/leanVM/crates/experimental_prover/lean_vm_core/src/tables.rs"]
+#[path = "../../../../repos/leanVM/crates/experimental_prover/lean_vm_core/src/tables.rs"]
 pub mod tables;
-#[path = "../../../../../repos/leanVM/crates/experimental_prover/lean_vm_core/src/transcript.rs"]
+#[path = "../../../../repos/leanVM/crates/experimental_prover/lean_vm_core/src/transcript.rs"]
 pub mod transcript;
 pub mod witness;
 pub mod workspace;

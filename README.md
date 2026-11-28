@@ -8,7 +8,7 @@ High-performance drop-in prover optimizations for Ethereum Foundation's **`leanV
 
 ---
 
-## Primary Focus: Drop-In CPU Prover (`prototypes/leanvm-cpu-turbo/`, Milestone 8)
+## Primary Focus: Drop-In CPU Prover ([`leanvm-cpu-turbo/`](leanvm-cpu-turbo/), Milestone 8)
 
 All numbers below are **directly measured live on an AMD Ryzen 9 9950X (16C/32T Zen 5, CPU-only)** — zero extrapolations, `0` compiler warnings, `8/8` unit/regression tests PASS (including full remediation of independent `gpt-6.2-astra` audit findings), and **`0` byte differences** across all 8 workloads:
 
@@ -29,7 +29,7 @@ All numbers below are **directly measured live on an AMD Ryzen 9 9950X (16C/32T 
 - Upstream PR roadmap for `leanEthereum/leanVM`: [`notes/track1-cpu-turbo-upstream-prs.md`](notes/track1-cpu-turbo-upstream-prs.md)
 
 ```bash
-cd prototypes/leanvm-cpu-turbo
+cd leanvm-cpu-turbo
 cargo test --release --offline --workspace
 
 # Standalone Keccak GKR + WHIR (0 byte diffs, cold & warm)
@@ -43,8 +43,8 @@ XMSS=1400 RATE=1 REPEAT=3 RECURSION=1 ./target/release/leanvm_xmss_turbo
 
 ## Byte-Identical GPU & CUDA Backends (Unmodified `leanVM` Verifier)
 
-- **[`prototypes/leanvm-gpu-e2e/`](prototypes/leanvm-gpu-e2e/)** ([M7 report](notes/track1-milestone7-sub700ms-gpu.md)): Portable core `wgpu` GPU prover hitting **`755.6 ms` (`1,387,747 perms/s`)** at `KECCAK_N_LOG=20` on a `$350` AMD RX 9060 XT (`0` byte diffs).
-- **[`prototypes/leanvm-cuda-bmma/`](prototypes/leanvm-cuda-bmma/)** ([CUDA M2 report](notes/track1-cuda-full-pipeline.md)): Full 5-kernel native NVIDIA CUDA (`BMMA` 1-bit Tensor Cores + `lop3` + `__shfl_xor_sync`) backend (`8/8` bit-exact warp-32 emulator PASS).
+- **[`gpu/leanvm-gpu-e2e/`](gpu/leanvm-gpu-e2e/)** ([M7 report](notes/gpu/track1-milestone7-sub700ms-gpu.md)): Portable core `wgpu` GPU prover hitting **`755.6 ms` (`1,387,747 perms/s`)** at `KECCAK_N_LOG=20` on a `$350` AMD RX 9060 XT (`0` byte diffs).
+- **[`gpu/leanvm-cuda-bmma/`](gpu/leanvm-cuda-bmma/)** ([CUDA M2 report](notes/gpu/track1-cuda-full-pipeline.md)): Full 5-kernel native NVIDIA CUDA (`BMMA` 1-bit Tensor Cores + `lop3` + `__shfl_xor_sync`) backend (`8/8` bit-exact warp-32 emulator PASS).
 
 ---
 
@@ -54,13 +54,13 @@ XMSS=1400 RATE=1 REPEAT=3 RECURSION=1 ./target/release/leanvm_xmss_turbo
 lambda-leanvm/
 ├── README.md
 ├── CHANGELOG.md
-├── notes/                            # Track 1 CPU/GPU/CUDA verified milestone reports & baselines
-├── prototypes/
-│   ├── leanvm-cpu-turbo/             # Primary focus: Drop-in byte-identical leanVM CPU prover (M8)
-│   ├── leanvm-gpu-e2e/               # Byte-identical portable wgpu GPU prover (755.6 ms N_LOG=20)
-│   ├── leanvm-gpu/                   # Resident-VRAM wgpu leanVM compute kernels
-│   ├── leanvm-cuda-bmma/             # Native NVIDIA CUDA 1-bit BMMA / lop3 5-kernel suite
-│   └── gpu-probe/                    # GPU microbenchmarks
+├── leanvm-cpu-turbo/                 # Primary focus: Drop-in byte-identical leanVM CPU prover (M8)
+├── gpu/                              # Byte-identical leanVM GPU & CUDA backends (wgpu + CUDA BMMA)
+│   ├── leanvm-gpu-e2e/
+│   ├── leanvm-gpu/
+│   ├── leanvm-cuda-bmma/
+│   └── gpu-probe/
+├── notes/                            # Track 1 CPU verified milestone reports & baselines (+ notes/gpu/)
 ├── other-tracks/                     # Archived non-Track-1 research (Track 2 Keccak-WARP, Track 3 FPGA, Track 4 Lean 4, docs, design)
 └── repos/                            # Read-only upstream reference repos (gitignored; repos/leanVM untouched)
 ```

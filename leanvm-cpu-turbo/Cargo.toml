@@ -1,0 +1,25 @@
+[package]
+name = "leanvm-cpu-turbo"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+members = [".", "crates/lean_vm_turbo"]
+
+[dependencies]
+allocator = { path = "../repos/leanVM/crates/allocator" }
+isa = { path = "../repos/leanVM/crates/isa" }
+verifier = { path = "../repos/leanVM/crates/verifier" }
+fiat_shamir = { package = "fiat_shamir_prover", path = "../repos/leanVM/crates/fiat_shamir_prover" }
+primitives = { package = "experimental_primitives", path = "../repos/leanVM/crates/experimental_prover/primitives", features = ["test-util"] }
+parallel = { package = "experimental_parallel", path = "../repos/leanVM/crates/experimental_prover/parallel" }
+pcs = { package = "experimental_pcs", path = "../repos/leanVM/crates/experimental_prover/pcs" }
+keccak_gkr = { package = "experimental_keccak_gkr", path = "../repos/leanVM/crates/experimental_prover/keccak_gkr" }
+libc = "0.2"
+
+[dev-dependencies]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = 3
