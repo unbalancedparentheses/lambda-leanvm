@@ -14,7 +14,6 @@ use leanvm_cpu_turbo::gkr_turbo::GkrBreakdown;
 use primitives::field::{F64, F128, g_pow};
 use verifier::layout::{BYTECODE_FINAL_COUNTERS, MEMORY_0, MEMORY_1, MEMORY_FINAL_COUNTERS, NUM_GLOBAL_COLUMNS};
 
-#[path = "../../../../../repos/leanVM/crates/experimental_prover/lean_vm_core/src/cpu/execute.rs"]
 mod execute;
 #[path = "../../../../../repos/leanVM/crates/experimental_prover/lean_vm_core/src/cpu/hints.rs"]
 pub mod hints;

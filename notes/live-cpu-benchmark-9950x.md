@@ -1,8 +1,10 @@
 # Live Isolated 9950X CPU Head-to-Head Benchmark Report (Zero Extrapolations)
 
-**Date:** 2026-11-27  
-**Machine:** AMD Ryzen 9 9950X (16-core / 32-thread Zen 5, AVX-512 + `GFNI` + `VPCLMULQDQ` + `VBMI`, 64 MiB L3, 123 GiB DDR5), **CPU-only**.  
+**Date:** 2026-11-28 (M8 clean idle baseline + M9 `CLOCK_THREAD_CPUTIME_ID` kernel wins & verified Peak RSS; see [`notes/track1-cpu-turbo-m9.md`](track1-cpu-turbo-m9.md))  
+**Machine:** AMD Ryzen 9 9950X (16-core / 32-thread Zen 5, AVX-512 + `GFNI` + `VPCLMULQDQ` + `VBMI`, dual 32 MiB CCD L3, 123 GiB DDR5), **CPU-only**.  
 **Rule:** Every single number below is **directly measured live on this exact 9950X** — **zero extrapolations, zero M4 Max scaling, zero projections**. All systems use **strictly standard 24-round Ethereum Keccak-$f[1600]$**.
+
+> **Milestone 9 Update (`leanvm-cpu-turbo`):** Landed `1.53×` faster `SkipScratch` (`33,461 → 21,880 ns/blk`), `1.15×` faster `RowMapsF128::rows_scaled_quad` (`7,088 → 6,163 ns/blk`), `~1.12×` zero-`s.acc` `ProductSumsTurbo`, zero-UB `MaybeUninit` `Bus leaves` padding-skip, `AIR BaseLeft`, local turbo `cpu/execute.rs`, and paired `pcs_turbo` (`0` byte diffs across all 8 workloads, verified Peak RSS: `3.17 GiB` Rate `1/2`, `2.70 GiB` Rate `1/4`, `3.97 GiB` `N_LOG=20`). Wall-clock rows below keep the clean-idle M8 measurements until external host processes finish for a clean-idle M9 wall-clock pass.
 
 ---
 

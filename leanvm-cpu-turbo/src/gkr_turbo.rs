@@ -49,8 +49,10 @@ use primitives::stream::Stream;
 use primitives::transcript::ProverState;
 use verifier::keccak::{BITS, EMBED_BITS, LANE_BITS, LOCAL_BITS, PACK, PRODUCT_BITS, along, linear_transpose};
 
-use crate::gkr_products::{ProductAcc, ProductSumsTurbo, coefficients as product_coefficients};
-use crate::gkr_skip::{SkipAccF128, SkipBlockTurbo, SkipEvalGfni128};
+use crate::gkr_products::{
+    ProductAcc, ProductSumsTurbo, coefficients as product_coefficients, with_product_scratch,
+};
+use crate::gkr_skip::{SkipAccF128, SkipEvalGfni128, SkipWeights, with_skip_scratch};
 use crate::gkr_tables::{ROW, RoundF128, RowMapsF128, fold_row_f128, fold_row_f128_ky};
 use crate::huge::uninit_huge_vec;
 use crate::witness_turbo::{TurboWitness, transpose64_avx512, with_advance_scratch};
@@ -368,19 +370,24 @@ fn pass_tables_tiled(
 
             with_quad_rows(group * ROW, |rows| {
                 with_advance_scratch(|adv| {
-                    for (g, chunk) in rows[..n * ROW]
-                        .as_chunks_mut::<{ 2 * ROW }>()
-                        .0
-                        .iter_mut()
-                        .enumerate()
-                    {
-                        let blk = witness.layer_into(round_idx, r_start / 2 + g, adv);
-                        row_maps.rows_scaled(blk, chunk, 2, round_f128);
-                    }
-                    if n % 2 == 1 {
-                        let off = (n - 1) * ROW;
-                        let blk = witness.layer_into(round_idx, r_start / 2 + n / 2, adv);
-                        row_maps.rows_scaled(blk, &mut rows[off..off + ROW], 1, round_f128);
+                    if n == 4 {
+                        let (blk0, blk1) = witness.layer_into_pair(round_idx, r_start / 2, r_start / 2 + 1, adv);
+                        row_maps.rows_scaled_quad(blk0, blk1, rows, round_f128);
+                    } else {
+                        for (g, chunk) in rows[..n * ROW]
+                            .as_chunks_mut::<{ 2 * ROW }>()
+                            .0
+                            .iter_mut()
+                            .enumerate()
+                        {
+                            let blk = witness.layer_into(round_idx, r_start / 2 + g, adv);
+                            row_maps.rows_scaled(blk, chunk, 2, round_f128);
+                        }
+                        if n % 2 == 1 {
+                            let off = (n - 1) * ROW;
+                            let blk = witness.layer_into(round_idx, r_start / 2 + n / 2, adv);
+                            row_maps.rows_scaled(blk, &mut rows[off..off + ROW], 1, round_f128);
+                        }
                     }
                 });
                 let row_ref = |k: usize| {
@@ -478,20 +485,30 @@ fn pass_fold_f128(
                         let rc1 = q.c1.each_ref().map(|a| a.as_ptr());
                         unsafe { round_f128.quad_sums_ky_scaled(ky, rc0, rc1, &mut acc_lo, &mut acc_hi) };
                         let off_ky = 320 * ky;
-                        for r in 0..4 {
-                            let row_off = (row_base + r) * ROW;
-                            unsafe {
-                                let d0 = ptr.slice(row_off + off_ky, 320);
-                                let d1 = ptr.slice(row_off + BITS + off_ky, 320);
-                                if let Some(ref st) = stream {
-                                    st.copy(d0, &q.c0[r]);
-                                    st.copy(d1, &q.c1[r]);
-                                } else {
-                                    d0.write_copy_of_slice(&q.c0[r]);
-                                    d1.write_copy_of_slice(&q.c1[r]);
+                        if !use_stream {
+                            for r in 0..4 {
+                                let row_off = (row_base + r) * ROW;
+                                unsafe {
+                                    ptr.slice(row_off + off_ky, 320).write_copy_of_slice(&q.c0[r]);
+                                    ptr.slice(row_off + BITS + off_ky, 320).write_copy_of_slice(&q.c1[r]);
                                 }
                             }
+                        } else {
+                            // Stage into contiguous `4 * ROW` L2-hot scratch so NT stores emit ONE
+                            // contiguous `102.4 KiB` stream (zero 8-way non-contiguous WC-buffer thrashing!).
+                            with_quad_rows(4 * ROW, |rows| {
+                                for r in 0..4 {
+                                    rows[r * ROW + off_ky..][..320].copy_from_slice(&q.c0[r]);
+                                    rows[r * ROW + BITS + off_ky..][..320].copy_from_slice(&q.c1[r]);
+                                }
+                            });
                         }
+                    }
+                    if let Some(ref st) = stream {
+                        with_quad_rows(4 * ROW, |rows| {
+                            let out = unsafe { ptr.slice(row_base * ROW, 4 * ROW) };
+                            st.copy(out, rows);
+                        });
                     }
                     let terms = unsafe { round_f128.finish_quad_sums_scaled(acc_lo, acc_hi) };
                     sums.add_weighted(terms, eq[groups * segment + t]);
@@ -579,13 +596,15 @@ fn prove_layer(
     let prod_kernel = ProductSumsTurbo::new(&claim.weights);
     let prod_sums_f128 = parallel::map_reduce_with_state(
         n_tasks,
-        || prod_kernel.scratch(),
+        || (),
         ProductAcc::zero,
-        |pscratch, sums, task| {
+        |(), sums, task| {
             let (seg, g) = (task / held, task % held);
-            with_advance_scratch(|adv| {
-                let blk = witness.layer_into(rounds[seg], g, adv);
-                prod_kernel.block_sums_acc(pscratch, blk, task_weights[task], sums);
+            with_product_scratch(|pscratch| {
+                with_advance_scratch(|adv| {
+                    let blk = witness.layer_into(rounds[seg], g, adv);
+                    prod_kernel.block_sums_acc(pscratch, blk, task_weights[task], sums);
+                });
             });
         },
         ProductAcc::merge,
@@ -613,17 +632,20 @@ fn prove_layer(
     let polys: Vec<[u64; 2]> = claim.weights.iter().map(|&w| basis.to_poly(w)).collect();
     let eq_halves_table = eq_table(&claim.point[SKIP..]);
     let skip_eval = SkipEvalGfni128::new(s);
+    let skip_weights = SkipWeights::new(&polys);
     let mixed = parallel::map_reduce_with_state(
         rounds.len() * written,
-        || SkipBlockTurbo::new(&polys),
+        || (),
         SkipAccF128::zero,
-        |skip, total, task| {
+        |(), total, task| {
             let (seg, g) = (task / written, task % written);
             let row = g + nb * seg;
             let eq_h = [eq_halves_table[2 * row], eq_halves_table[2 * row + 1]];
-            with_advance_scratch(|adv| {
-                let block = witness.layer_into(rounds[seg], g, adv);
-                skip.run_eval_acc(&skip_eval, block, eq_h, total);
+            with_skip_scratch(|skip| {
+                with_advance_scratch(|adv| {
+                    let block = witness.layer_into(rounds[seg], g, adv);
+                    skip.run_eval_acc(&skip_weights, &skip_eval, block, eq_h, total);
+                });
             });
         },
         SkipAccF128::merge,

@@ -291,9 +291,14 @@ fn dispatch(
                 }
                 cell < LOW
             });
+            let own = pred.own(a, b);
+            assert!(
+                (own[0].end as usize) <= pages.len() * PAGE && (own[1].end as usize) <= pages.len() * PAGE,
+                "segment own ranges must lie inside reserved pages"
+            );
             let mut seg = Segment {
                 pages: &pages,
-                own: pred.own(a, b),
+                own,
                 next: end.fp.max(LOW)..end.fp + pred.stride,
                 par_lo: par_lo.unwrap_or(u32::MAX),
                 seeds,
@@ -301,7 +306,8 @@ fn dispatch(
                 links: HashMap::default(),
                 events: Vec::new(),
                 fixups: Vec::new(),
-                pending: Vec::new(),
+                pending: [(0, 0); 32],
+                n_pending: 0,
                 nbump: 0,
                 used: 0,
                 counts: 0,
@@ -534,8 +540,9 @@ struct Segment<'a> {
     links: HashMap<u32, Vec<u32>>,
     events: Vec<Event>,
     fixups: Vec<Fixup>,
-    /// The overlay counts the current row read, by their place in it.
-    pending: Vec<(u8, u32)>,
+    /// The overlay counts the current row read, by their place in it (inline stack array: max 26 per KECCAK row!).
+    pending: [(u8, u32); 32],
+    n_pending: u8,
     nbump: u8,
     used: usize,
     /// One past the highest count on an own cell.
@@ -552,16 +559,24 @@ impl Segment<'_> {
         self.own[0].contains(&c) || self.own[1].contains(&c)
     }
 
+    /// Direct unchecked access to an `own` cell (`assert!`ed within `self.pages` at `Segment` construction).
+    #[inline(always)]
+    unsafe fn own_cell_mut(&mut self, c: u32) -> &mut Cell {
+        let idx = c as usize;
+        let page = unsafe { *self.pages.get_unchecked(idx >> PAGE_LOG) };
+        unsafe { &mut *page.0.add(idx & (PAGE - 1)) }
+    }
+
     #[inline(always)]
     fn slot(&mut self, c: u32) -> &mut Cell {
         if self.own(c) {
-            // SAFETY: an own cell, in a reserved page, which no other segment reads or writes.
-            unsafe { &mut *cell_ptr(self.pages, c).expect("a reserved page") }
+            unsafe { self.own_cell_mut(c) }
         } else {
             self.over(c)
         }
     }
 
+    #[cold]
     fn over(&mut self, c: u32) -> &mut Cell {
         let next = self.next.contains(&c);
         // Another segment's cell, or past every segment's.
@@ -590,34 +605,48 @@ impl Segment<'_> {
     /// A hint or an instruction decides on cell `c`'s state.
     #[inline(always)]
     fn observe(&mut self, c: u32) -> Cell {
-        let own = self.own(c);
-        let cell = *self.slot(c);
-        match (cell.state, own) {
-            (State::Written, _) | (State::Unwritten, true) => {}
-            // Whether the serial run would find a value here depends on other iterations.
-            (State::Linked, true) => self.abandoned = true,
-            (_, false) => self.events.push(Event::Unwritten(c)),
+        if self.own(c) {
+            let cell = *unsafe { self.own_cell_mut(c) };
+            if cell.state == State::Linked {
+                self.abandoned = true;
+            }
+            cell
+        } else {
+            let cell = *self.over(c);
+            if cell.state != State::Written {
+                self.events.push(Event::Unwritten(c));
+            }
+            cell
         }
-        cell
     }
 
     /// `put` on one cell; whether it was linked.
     #[inline(always)]
     fn store(&mut self, cell: u32, v: F128) -> bool {
-        let own = self.own(cell);
-        let c = self.slot(cell);
-        let s = c.state;
-        if s == State::Written && c.word != v {
-            // A conflict, which the serial rerun reports.
-            self.abandoned = true;
-            return false;
+        if self.own(cell) {
+            let c = unsafe { self.own_cell_mut(cell) };
+            let s = c.state;
+            if s == State::Written && c.word != v {
+                self.abandoned = true;
+                return false;
+            }
+            c.word = v;
+            c.state = State::Written;
+            s == State::Linked
+        } else {
+            let c = self.over(cell);
+            let s = c.state;
+            if s == State::Written && c.word != v {
+                self.abandoned = true;
+                return false;
+            }
+            c.word = v;
+            c.state = State::Written;
+            if s != State::Written {
+                self.events.push(Event::Put(cell, v));
+            }
+            s == State::Linked
         }
-        c.word = v;
-        c.state = State::Written;
-        if !own && s != State::Written {
-            self.events.push(Event::Put(cell, v));
-        }
-        s == State::Linked
     }
 
     #[cold]
@@ -657,13 +686,29 @@ impl Machine for Segment<'_> {
     fn get(&mut self, cell: u32) -> F128 {
         self.observe(cell).word
     }
+    /// Single-lookup fused `read + bump` (eliminates duplicate `own()` + `pages` / `HashMap` probe!).
     #[inline(always)]
     fn read(&mut self, cell: u32) -> (F128, u32) {
         self.ensure(cell as usize);
-        let c = *self.slot(cell);
-        // An unconstrained read, which every proof refuses: the serial rerun reports it.
-        self.abandoned |= c.state != State::Written;
-        (c.word, self.bump(cell))
+        let nb = self.nbump;
+        self.nbump = nb + 1;
+        if self.own(cell) {
+            let c = unsafe { self.own_cell_mut(cell) };
+            let (word, count, state) = (c.word, c.count, c.state);
+            c.count = count + 1;
+            self.counts = self.counts.max(count + 1);
+            self.abandoned |= state != State::Written;
+            (word, count)
+        } else {
+            let c = self.over(cell);
+            let (word, count, state) = (c.word, c.count, c.state);
+            c.count = count + 1;
+            self.abandoned |= state != State::Written;
+            let idx = self.n_pending as usize;
+            self.pending[idx] = (nb, cell);
+            self.n_pending = (idx + 1) as u8;
+            (word, count)
+        }
     }
     #[inline(always)]
     fn put(&mut self, cell: u32, v: F128) -> Result<(), ExecError> {
@@ -673,30 +718,90 @@ impl Machine for Segment<'_> {
         }
         Ok(())
     }
+    /// Single-lookup fused `put + bump` (eliminates duplicate `own()` + `pages` / `HashMap` probe!).
+    #[inline(always)]
+    fn put_counted(&mut self, cell: u32, v: F128) -> Result<u32, ExecError> {
+        self.ensure(cell as usize);
+        let nb = self.nbump;
+        self.nbump = nb + 1;
+        if self.own(cell) {
+            let c = unsafe { self.own_cell_mut(cell) };
+            let (s, count) = (c.state, c.count);
+            if s == State::Written && c.word != v {
+                self.abandoned = true;
+                return Ok(count);
+            }
+            c.word = v;
+            c.state = State::Written;
+            c.count = count + 1;
+            self.counts = self.counts.max(count + 1);
+            if s == State::Linked {
+                self.spread(cell, v);
+            }
+            Ok(count)
+        } else {
+            let c = self.over(cell);
+            let (s, count) = (c.state, c.count);
+            if s == State::Written && c.word != v {
+                self.abandoned = true;
+                return Ok(count);
+            }
+            c.word = v;
+            c.state = State::Written;
+            c.count = count + 1;
+            if s != State::Written {
+                self.events.push(Event::Put(cell, v));
+            }
+            let idx = self.n_pending as usize;
+            self.pending[idx] = (nb, cell);
+            self.n_pending = (idx + 1) as u8;
+            if s == State::Linked {
+                self.spread(cell, v);
+            }
+            Ok(count)
+        }
+    }
     #[inline(always)]
     fn bump(&mut self, cell: u32) -> u32 {
         self.ensure(cell as usize);
-        let own = self.own(cell);
-        let c = self.slot(cell);
-        let count = c.count;
-        c.count = count + 1;
-        if own {
+        let nb = self.nbump;
+        self.nbump = nb + 1;
+        if self.own(cell) {
+            let c = unsafe { self.own_cell_mut(cell) };
+            let count = c.count;
+            c.count = count + 1;
             self.counts = self.counts.max(count + 1);
+            count
         } else {
-            self.pending.push((self.nbump, cell));
+            let c = self.over(cell);
+            let count = c.count;
+            c.count = count + 1;
+            let idx = self.n_pending as usize;
+            self.pending[idx] = (nb, cell);
+            self.n_pending = (idx + 1) as u8;
+            count
         }
-        self.nbump += 1;
-        count
     }
     #[inline(always)]
     fn deref_cell(&mut self, a2: u32, a3: u32) -> Result<(), ExecError> {
-        if !self.own(a2) || !self.own(a3) {
+        let (own2, own3) = (self.own(a2), self.own(a3));
+        if !own2 || !own3 {
             self.events.push(Event::Link(a2, a3));
         }
-        let (c2, c3) = (*self.slot(a2), *self.slot(a3));
+        let c2 = if own2 {
+            *unsafe { self.own_cell_mut(a2) }
+        } else {
+            *self.over(a2)
+        };
         if c2.state == State::Written {
-            self.put(a3, c2.word)
-        } else if c3.state == State::Written {
+            return self.put(a3, c2.word);
+        }
+        let c3 = if own3 {
+            *unsafe { self.own_cell_mut(a3) }
+        } else {
+            *self.over(a3)
+        };
+        if c3.state == State::Written {
             self.put(a2, c3.word)
         } else {
             self.link(a2, a3);
@@ -705,13 +810,18 @@ impl Machine for Segment<'_> {
     }
     #[inline(always)]
     fn row(&mut self, table: Table, row: usize) {
-        for (field, cell) in self.pending.drain(..) {
-            self.fixups.push(Fixup {
-                table,
-                row: row as u32,
-                field,
-                cell,
-            });
+        let np = self.n_pending as usize;
+        if np != 0 {
+            for i in 0..np {
+                let (field, cell) = self.pending[i];
+                self.fixups.push(Fixup {
+                    table,
+                    row: row as u32,
+                    field,
+                    cell,
+                });
+            }
+            self.n_pending = 0;
         }
         self.nbump = 0;
     }

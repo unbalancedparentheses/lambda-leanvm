@@ -61,12 +61,11 @@ pub use vertical::{BaseGroup, Group};
     target_feature = "avx512bw",
     target_feature = "vpclmulqdq"
 ))]
-pub(crate) use vertical::{ones_base_group, ones_group, pack_and_products_f64_into, pack_and_products_into};
+pub(crate) use vertical::{pack_and_products_f64_into, pack_and_products_into};
 
 /// A product-tree level: extension-field `F128` for push/pull trees, pure base-field `F64` for
-/// the count tree, or pre-transposed AVX-512 `Group`/`BaseGroup` layout for `layer=2` (eliminating
-/// `2×` `V128::load_runs` / `transpose8` across 568 MiB in `msg0` + `fold Round 0`!).
-#[derive(Clone)]
+/// the count tree, or pre-transposed AVX-512 `MaybeUninit<Group>`/`MaybeUninit<BaseGroup>` layout
+/// where identity padding groups covered by `ones` are never written or read (zero UB, zero wasted DRAM!).
 pub enum LevelData {
     Ext(Vec<F128>),
     Base(Vec<F64>),
@@ -76,14 +75,14 @@ pub enum LevelData {
         target_feature = "avx512bw",
         target_feature = "vpclmulqdq"
     ))]
-    ExtGroups(Vec<Group>, usize),
+    ExtGroups(Vec<MaybeUninit<Group>>, usize),
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
         target_feature = "avx512bw",
         target_feature = "vpclmulqdq"
     ))]
-    BaseGroups(Vec<BaseGroup>, usize),
+    BaseGroups(Vec<MaybeUninit<BaseGroup>>, usize),
 }
 
 impl Default for LevelData {
@@ -121,14 +120,9 @@ impl LevelData {
                 target_feature = "avx512bw",
                 target_feature = "vpclmulqdq"
             ))]
-            Self::ExtGroups(g, _) => g[0][0].lane0(),
-            #[cfg(all(
-                target_arch = "x86_64",
-                target_feature = "avx512f",
-                target_feature = "avx512bw",
-                target_feature = "vpclmulqdq"
-            ))]
-            Self::BaseGroups(g, _) => F128::from(g[0][0].lane0()),
+            Self::ExtGroups(..) | Self::BaseGroups(..) => {
+                unreachable!("root layer is never stored in pre-packed Group layout")
+            }
         }
     }
 
@@ -295,7 +289,6 @@ fn next_level(current: &LevelData) -> LevelData {
 }
 
 /// A tree's leaves, with the two levels above them, and its runs of identity leaves.
-#[derive(Clone)]
 pub struct Leaves {
     pub values: LevelData,
     pub(crate) fours: LevelData,
@@ -521,14 +514,14 @@ struct QuaternaryLayerState {
         target_feature = "avx512bw",
         target_feature = "vpclmulqdq"
     ))]
-    init_groups: Option<Vec<vertical::Group>>,
+    init_groups: Option<Vec<MaybeUninit<vertical::Group>>>,
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
         target_feature = "avx512bw",
         target_feature = "vpclmulqdq"
     ))]
-    init_base_groups: Option<Vec<vertical::BaseGroup>>,
+    init_base_groups: Option<Vec<MaybeUninit<vertical::BaseGroup>>>,
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
@@ -550,6 +543,7 @@ impl QuaternaryLayerState {
     fn new(
         data: LevelData,
         width: usize,
+        ones: Vec<Range<usize>>,
         #[cfg(all(
             target_arch = "x86_64",
             target_feature = "avx512f",
@@ -623,7 +617,7 @@ impl QuaternaryLayerState {
                     init_groups = Some(g);
                     (Vec::new(), None)
                 } else {
-                    let mut v = vertical::unpack_ext_groups(&g, n);
+                    let mut v = vertical::unpack_ext_groups(&g, &ones, n);
                     v.resize(4 * v.len().max(1).div_ceil(4), F128::ONE);
                     (v, None)
                 }
@@ -639,7 +633,7 @@ impl QuaternaryLayerState {
                     init_base_groups = Some(g);
                     (Vec::new(), None)
                 } else {
-                    let mut v = vertical::unpack_base_groups(&g, n);
+                    let mut v = vertical::unpack_base_groups(&g, &ones, n);
                     v.resize(4 * v.len().max(1).div_ceil(4), F128::ONE);
                     (v, None)
                 }
@@ -677,7 +671,7 @@ impl QuaternaryLayerState {
                 target_feature = "vpclmulqdq"
             ))]
             spare,
-            ones: Vec::new(),
+            ones,
         }
     }
 
@@ -692,11 +686,11 @@ impl QuaternaryLayerState {
             self.leave_groups();
             if let Some(g) = self.init_groups.take() {
                 let n = (64 * g.len()).min(4 * self.logical_rows);
-                self.values = vertical::unpack_ext_groups(&g, n);
+                self.values = vertical::unpack_ext_groups(&g, &self.ones, n);
             }
             if let Some(g) = self.init_base_groups.take() {
                 let n = (64 * g.len()).min(4 * self.logical_rows);
-                self.values = vertical::unpack_base_groups(&g, n);
+                self.values = vertical::unpack_base_groups(&g, &self.ones, n);
             }
         }
         if let Some(base) = self.base_values.take() {
@@ -1116,11 +1110,6 @@ mod vertical {
 
     impl V64 {
         #[inline(always)]
-        pub(super) fn lane0(self) -> F64 {
-            unsafe { F64(_mm_cvtsi128_si64(_mm512_castsi512_si128(self.0)) as u64) }
-        }
-
-        #[inline(always)]
         fn to_array(self) -> [F64; 8] {
             let mut out = [F64::ZERO; 8];
             unsafe { _mm512_storeu_si512(out.as_mut_ptr().cast(), self.0) };
@@ -1300,16 +1289,6 @@ mod vertical {
         }
 
         #[inline(always)]
-        pub(super) fn lane0(self) -> F128 {
-            unsafe {
-                F128::new(
-                    _mm_cvtsi128_si64(_mm512_castsi512_si128(self.0[0])) as u64,
-                    _mm_cvtsi128_si64(_mm512_castsi512_si128(self.0[1])) as u64,
-                )
-            }
-        }
-
-        #[inline(always)]
         pub(super) fn xor_sum(self) -> F128 {
             F128::new(xor_lanes_u64(self.0[0]), xor_lanes_u64(self.0[1]))
         }
@@ -1470,16 +1449,6 @@ mod vertical {
 
     pub type Group = [V128; 8];
     pub type BaseGroup = [V64; 8];
-
-    #[inline(always)]
-    pub(crate) fn ones_group() -> Group {
-        [V128::splat(F128::ONE); 8]
-    }
-
-    #[inline(always)]
-    pub(crate) fn ones_base_group() -> BaseGroup {
-        [V64::splat(F64::ONE); 8]
-    }
 
     const TASK: usize = 32;
 
@@ -1717,8 +1686,8 @@ mod vertical {
     pub(super) enum Data<'a> {
         Rows(&'a [F128]),
         BaseRows(&'a [F64]),
-        InitGroups(&'a [Group]),
-        InitBaseGroups(&'a [BaseGroup]),
+        InitGroups(&'a [MaybeUninit<Group>]),
+        InitBaseGroups(&'a [MaybeUninit<BaseGroup>]),
         Groups(&'a [MaybeUninit<Group>]),
     }
 
@@ -1773,7 +1742,7 @@ mod vertical {
                     let mut message = Message4::new(eq, first);
                     for g in first..end {
                         if !advance_covered(ones, &mut cursor, 16 * g, 16 * g + 16) {
-                            message.add(g, unsafe { groups.get_unchecked(g) });
+                            message.add(g, unsafe { groups.get_unchecked(g).assume_init_ref() });
                         }
                     }
                     message.finish()
@@ -1782,7 +1751,7 @@ mod vertical {
                     let mut message = MessageBase4::new(eq, first);
                     for g in first..end {
                         if !advance_covered(ones, &mut cursor, 16 * g, 16 * g + 16) {
-                            message.add_base(g, unsafe { groups.get_unchecked(g) });
+                            message.add_base(g, unsafe { groups.get_unchecked(g).assume_init_ref() });
                         }
                     }
                     message.finish()
@@ -1880,14 +1849,14 @@ mod vertical {
                         {
                             &ones_group
                         } else {
-                            unsafe { groups.get_unchecked(2 * g) }
+                            unsafe { groups.get_unchecked(2 * g).assume_init_ref() }
                         };
                         let b: &Group = if 2 * g + 1 >= glen
                             || advance_covered(ones_in, &mut cur_in, 32 * g + 16, 32 * g + 32)
                         {
                             &ones_group
                         } else {
-                            unsafe { groups.get_unchecked(2 * g + 1) }
+                            unsafe { groups.get_unchecked(2 * g + 1).assume_init_ref() }
                         };
                         let pairs = fold_pairs(a, b, r, r01);
                         unsafe {
@@ -1911,14 +1880,14 @@ mod vertical {
                         {
                             &ones_base
                         } else {
-                            unsafe { groups.get_unchecked(2 * g) }
+                            unsafe { groups.get_unchecked(2 * g).assume_init_ref() }
                         };
                         let b: &BaseGroup = if 2 * g + 1 >= glen
                             || advance_covered(ones_in, &mut cur_in, 32 * g + 16, 32 * g + 32)
                         {
                             &ones_base
                         } else {
-                            unsafe { groups.get_unchecked(2 * g + 1) }
+                            unsafe { groups.get_unchecked(2 * g + 1).assume_init_ref() }
                         };
                         let pairs = fold_pairs_base(a, b, r);
                         unsafe {
@@ -2035,9 +2004,14 @@ mod vertical {
         (msgs, q0s)
     }
 
-    pub(super) fn unpack_ext_groups(groups: &[Group], n: usize) -> Vec<F128> {
+    pub(super) fn unpack_ext_groups(groups: &[MaybeUninit<Group>], ones: &[Range<usize>], n: usize) -> Vec<F128> {
         let mut values = vec![F128::ZERO; 64 * groups.len()];
         for (g, group) in groups.iter().enumerate() {
+            if covered(ones, 16 * g..16 * g + 16) {
+                values[64 * g..64 * g + 64].fill(F128::ONE);
+                continue;
+            }
+            let group = unsafe { group.assume_init_ref() };
             for (j, lanes) in group.iter().enumerate() {
                 for (p, e) in lanes.to_array().into_iter().enumerate() {
                     values[64 * g + 8 * p + j] = e;
@@ -2048,9 +2022,14 @@ mod vertical {
         values
     }
 
-    pub(super) fn unpack_base_groups(groups: &[BaseGroup], n: usize) -> Vec<F128> {
+    pub(super) fn unpack_base_groups(groups: &[MaybeUninit<BaseGroup>], ones: &[Range<usize>], n: usize) -> Vec<F128> {
         let mut values = vec![F128::ZERO; 64 * groups.len()];
         for (g, group) in groups.iter().enumerate() {
+            if covered(ones, 16 * g..16 * g + 16) {
+                values[64 * g..64 * g + 64].fill(F128::ONE);
+                continue;
+            }
+            let group = unsafe { group.assume_init_ref() };
             for (j, lanes) in group.iter().enumerate() {
                 for (p, e) in lanes.to_array().into_iter().enumerate() {
                     values[64 * g + 8 * p + j] = F128::from(e);
@@ -2249,6 +2228,11 @@ pub(crate) fn prove_products(leaves: [Leaves; N_BUS_TREES], ps: &mut ProverState
         let width = 1usize << round_count;
         let mut trees: [QuaternaryLayerState; N_BUS_TREES] = std::array::from_fn(|tree| {
             let data = std::mem::take(&mut layers[tree][layer - 2]);
+            let tree_ones = if SKIP_IDENTITY {
+                coarsen(&identities[tree], layer)
+            } else {
+                Vec::new()
+            };
             #[cfg(all(
                 target_arch = "x86_64",
                 target_feature = "avx512f",
@@ -2259,6 +2243,7 @@ pub(crate) fn prove_products(leaves: [Leaves; N_BUS_TREES], ps: &mut ProverState
                 QuaternaryLayerState::new(
                     data,
                     width,
+                    tree_ones,
                     std::mem::take(&mut pool_groups[tree]),
                     std::mem::take(&mut pool_spare[tree]),
                 )
@@ -2270,14 +2255,9 @@ pub(crate) fn prove_products(leaves: [Leaves; N_BUS_TREES], ps: &mut ProverState
                 target_feature = "vpclmulqdq"
             )))]
             {
-                QuaternaryLayerState::new(data, width)
+                QuaternaryLayerState::new(data, width, tree_ones)
             }
         });
-        if SKIP_IDENTITY {
-            for (tree, ones) in trees.iter_mut().zip(&identities) {
-                tree.ones = coarsen(ones, layer);
-            }
-        }
         let mut round_point = Vec::with_capacity(round_count);
         let mut round_claims = values;
         let t_msg0 = std::time::Instant::now();
@@ -2393,37 +2373,61 @@ mod tests {
         let prod_base = |v: &[F64]| -> Vec<F128> {
             v.chunks_exact(4).map(|c| F128::from(c[0] * c[1] * c[2] * c[3])).collect()
         };
-        let p0 = prod_ext(&ext0);
-        let p1 = prod_ext(&ext1);
-        let p2 = prod_base(&base2);
-
         // Point with `point[0] == 0` (triggers r == 0 fallback!) and `point[1] == 1`, `point[2] == non-zero`
         let mut pt = vec![F128::ZERO, F128::ONE];
         for k in 2..11 {
             pt.push(F128::new(k as u64 + 7, k as u64 * 13 + 3));
         }
+
+        // Pack into `ExtGroups` and `BaseGroups` with an uninitialized `ones` tail (groups 96..128)
+        // to exercise both zero-UB `MaybeUninit` `ones`-skipping AND `r == 0` / `r == 1` scalar fallback!
+        let live_elems = 96 * 64;
+        let ones_rows = vec![(live_elems / 4)..(n_elems / 4)];
+        let mut ext0 = ext0;
+        let mut ext1 = ext1;
+        let mut base2 = base2;
+        ext0[live_elems..].fill(F128::ONE);
+        ext1[live_elems..].fill(F128::ONE);
+        base2[live_elems..].fill(F64::ONE);
+        let p0 = prod_ext(&ext0);
+        let p1 = prod_ext(&ext1);
+        let p2 = prod_base(&base2);
         let claims = [mle_eval_f128(&p0, &pt), mle_eval_f128(&p1, &pt), mle_eval_f128(&p2, &pt)];
 
-        // Pack into `ExtGroups` and `BaseGroups` to exercise unpack + scalar fallback on `r == 0`!
         let mut g0 = vec![MaybeUninit::<Group>::uninit(); n_elems / 64];
-        let mut f0 = level(n_elems / 4);
-        pack_and_products_into(&ext0, &mut g0, &mut f0, None);
-        let g0 = unsafe { primitives::assume_init_vec(g0) };
+        let mut f0 = level(live_elems / 4);
+        pack_and_products_into(&ext0[..live_elems], &mut g0[..live_elems / 64], &mut f0, None);
 
         let mut g1 = vec![MaybeUninit::<Group>::uninit(); n_elems / 64];
-        let mut f1 = level(n_elems / 4);
-        pack_and_products_into(&ext1, &mut g1, &mut f1, None);
-        let g1 = unsafe { primitives::assume_init_vec(g1) };
+        let mut f1 = level(live_elems / 4);
+        pack_and_products_into(&ext1[..live_elems], &mut g1[..live_elems / 64], &mut f1, None);
 
         let mut g2 = vec![MaybeUninit::<BaseGroup>::uninit(); n_elems / 64];
-        let mut f2 = level_f64(n_elems / 4);
-        pack_and_products_f64_into(&base2, &mut g2, &mut f2, None);
-        let g2 = unsafe { primitives::assume_init_vec(g2) };
+        let mut f2 = level_f64(live_elems / 4);
+        pack_and_products_f64_into(&base2[..live_elems], &mut g2[..live_elems / 64], &mut f2, None);
 
         let mut trees = [
-            QuaternaryLayerState::new(LevelData::ExtGroups(g0, n_elems), width, Vec::new(), Vec::new()),
-            QuaternaryLayerState::new(LevelData::ExtGroups(g1, n_elems), width, Vec::new(), Vec::new()),
-            QuaternaryLayerState::new(LevelData::BaseGroups(g2, n_elems), width, Vec::new(), Vec::new()),
+            QuaternaryLayerState::new(
+                LevelData::ExtGroups(g0, n_elems),
+                width,
+                ones_rows.clone(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            QuaternaryLayerState::new(
+                LevelData::ExtGroups(g1, n_elems),
+                width,
+                ones_rows.clone(),
+                Vec::new(),
+                Vec::new(),
+            ),
+            QuaternaryLayerState::new(
+                LevelData::BaseGroups(g2, n_elems),
+                width,
+                ones_rows,
+                Vec::new(),
+                Vec::new(),
+            ),
         ];
 
         // Round 0 with `r_active = point[0] = 0`: `Q(0)` MUST equal `claims[t]`!

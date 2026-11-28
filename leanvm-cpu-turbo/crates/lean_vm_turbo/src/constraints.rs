@@ -117,7 +117,34 @@ fn splat(terms: &Lin) -> Vec<(usize, F128x8)> {
     terms.iter().map(|&(c, w)| (c, F128x8::splat(w))).collect()
 }
 
-type State = Vec<F128x8>;
+enum State {
+    /// Round-0 output from `expand` (`half >= 16`): `vals` holds `1 + n_groups` `F128x8`s (`lin` + `right`s),
+    /// while `lefts` holds `n_groups` PURE BASE-FIELD `F64x8`s (`-20–23%` memory written in `expand`,
+    /// `-20–23%` memory read in Round-0 `fold`, and `4` CLMULs via `mul_base_unreduced` instead of `6`!).
+    BaseLeft {
+        vals: Vec<F128x8>,
+        lefts: Vec<F64x8>,
+        n_groups: usize,
+    },
+    /// Standard interleaved `F128x8` state (`width = 1 + 2 * n_groups`) for rounds `1..tau` or `half < 16`.
+    Full(Vec<F128x8>),
+}
+
+impl State {
+    fn as_full(&self) -> &[F128x8] {
+        match self {
+            Self::Full(v) => v,
+            Self::BaseLeft { .. } => unreachable!("BaseLeft is converted to Full on round 0"),
+        }
+    }
+
+    fn as_full_mut(&mut self) -> &mut Vec<F128x8> {
+        match self {
+            Self::Full(v) => v,
+            Self::BaseLeft { .. } => unreachable!("BaseLeft is converted to Full on round 0"),
+        }
+    }
+}
 
 fn task_blocks(t: usize, n: usize, per: usize) -> std::ops::Range<usize> {
     t * per..((t + 1) * per).min(n)
@@ -168,10 +195,78 @@ fn expand(form: &Form, cols: &[&[F64]], eqr: &[F128], half: usize) -> (State, [F
         let state = unsafe { primitives::filled_vec(width, |state| entries(&vals, state)) };
         let [p0, quadratic] = message_small(form, &state, eqr, half, false);
         let p1 = message_small(form, &state, eqr, half, true)[0];
-        return (state, [p0, p1, quadratic]);
+        return (State::Full(state), [p0, p1, quadratic]);
     }
     let (blocks, n) = (half / 8, cols.len());
     let zero = F64x8::from_array(&[F64::ZERO; 8]);
+    let n_groups = form.groups.len();
+    if half >= 16 && n_groups > 0 {
+        // Hot path: store `lefts` in compact `F64x8` (half the bytes + `mul_base_unreduced` in Round-0 fold!).
+        let v_width = 1 + n_groups;
+        let mut state_v = leanvm_cpu_turbo::huge::uninit_huge_vec::<F128x8>(2 * blocks * v_width);
+        let mut state_l = leanvm_cpu_turbo::huge::uninit_huge_vec::<F64x8>(2 * blocks * n_groups);
+        let acc = {
+            let (v_lo, v_hi) = state_v.split_at_mut(blocks * v_width);
+            let (l_lo, l_hi) = state_l.split_at_mut(blocks * n_groups);
+            parallel::map_reduce_chunks_mut(
+                [v_lo, v_hi],
+                [TASK_BLOCKS * v_width; 2],
+                || vec![zero; 2 * n * TASK_BLOCKS],
+                || [Prod8::ZERO; 3],
+                |vals, acc, t, [lows_v, highs_v]| {
+                    let b_range = task_blocks(t, blocks, TASK_BLOCKS);
+                    let l_lo_ptr = parallel::SendPtr(l_lo.as_ptr() as *mut MaybeUninit<F64x8>);
+                    let l_hi_ptr = parallel::SendPtr(l_hi.as_ptr() as *mut MaybeUninit<F64x8>);
+                    let rows = b_range.clone().map(|b| 8 * b);
+                    for &c in &form.used {
+                        for (v, i) in vals.chunks_exact_mut(2 * n).zip(rows.clone()) {
+                            (v[c], v[n + c]) = (load_k(cols[c], i), load_k(cols[c], i + half));
+                        }
+                    }
+                    let outs_v = lows_v.chunks_exact_mut(v_width).zip(highs_v.chunks_exact_mut(v_width));
+                    for (((b, (lo_v, hi_v)), v), i) in b_range
+                        .zip(outs_v)
+                        .zip(vals.chunks_exact(2 * n))
+                        .zip(rows)
+                    {
+                        let (lo_k, hi_k) = v.split_at(n);
+                        let lo0 = dot(&lin, lo_k);
+                        let hi0 = dot(&lin, hi_k);
+                        lo_v[0].write(lo0);
+                        hi_v[0].write(hi0);
+                        let lo_l = unsafe { l_lo_ptr.slice(b * n_groups, n_groups) };
+                        let hi_l = unsafe { l_hi_ptr.slice(b * n_groups, n_groups) };
+                        let (mut p0, mut p1, mut slope) = (Prod8::ZERO, Prod8::ZERO, Prod8::ZERO);
+                        for (g, ((left, _), right)) in form.groups.iter().zip(&rights).enumerate() {
+                            let lk = lo_k[*left];
+                            let hk = hi_k[*left];
+                            let lr = dot(right, lo_k);
+                            let hr = dot(right, hi_k);
+                            lo_l[g].write(lk);
+                            hi_l[g].write(hk);
+                            lo_v[1 + g].write(lr);
+                            hi_v[1 + g].write(hr);
+                            p0 ^= lr.mul_base_unreduced(lk);
+                            p1 ^= hr.mul_base_unreduced(hk);
+                            slope ^= (lr + hr).mul_base_unreduced(lk + hk);
+                        }
+                        let eq = load_e(eqr, i);
+                        acc[0] ^= (p0.reduce_lanes() + lo0).mul_unreduced(eq);
+                        acc[1] ^= (p1.reduce_lanes() + hi0).mul_unreduced(eq);
+                        acc[2] ^= slope.reduce_lanes().mul_unreduced(eq);
+                    }
+                },
+                xor,
+            )
+        };
+        let state = State::BaseLeft {
+            vals: unsafe { primitives::assume_init_vec(state_v) },
+            lefts: unsafe { primitives::assume_init_vec(state_l) },
+            n_groups,
+        };
+        let [p0, p1, quadratic] = acc.map(Prod8::reduce);
+        return (state, [p0 + form.constant, p1 + form.constant, quadratic]);
+    }
     let mut state = leanvm_cpu_turbo::huge::uninit_huge_vec::<F128x8>(2 * blocks * width);
     let acc = {
         let (lows, highs) = state.split_at_mut(blocks * width);
@@ -217,18 +312,18 @@ fn expand(form: &Form, cols: &[&[F64]], eqr: &[F128], half: usize) -> (State, [F
             xor,
         )
     };
-    let state = unsafe { primitives::assume_init_vec(state) };
+    let state = State::Full(unsafe { primitives::assume_init_vec(state) });
     let [p0, p1, quadratic] = acc.map(Prod8::reduce);
     (state, [p0 + form.constant, p1 + form.constant, quadratic])
 }
 
-fn message_small(form: &Form, state: &State, eqr: &[F128], half: usize, at_one: bool) -> [F128; 2] {
+fn message_small(form: &Form, state: &[F128x8], eqr: &[F128], half: usize, at_one: bool) -> [F128; 2] {
     let pad = |row: &dyn Fn(usize) -> F128| {
         F128x8::from_array(&std::array::from_fn(|i| if i < half { row(i) } else { F128::ZERO }))
     };
     let rows: Vec<[F128; 8]> = state.iter().map(|v| v.to_array()).collect();
-    let lo: State = rows.iter().map(|v| pad(&|i| v[i])).collect();
-    let hi: State = rows.iter().map(|v| pad(&|i| v[half + i])).collect();
+    let lo: Vec<F128x8> = rows.iter().map(|v| pad(&|i| v[i])).collect();
+    let hi: Vec<F128x8> = rows.iter().map(|v| pad(&|i| v[half + i])).collect();
     let mut acc = [Prod8::ZERO; 2];
     block_message(&lo, &hi, pad(&|i| eqr[i]), at_one, &mut acc);
     finish(acc, form.constant)
@@ -285,9 +380,128 @@ fn fused_fold_and_block_msg<const AT_ONE: bool>(
     acc[1] ^= slope.reduce_lanes().mul_unreduced(eq);
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn fused_fold_base_left_and_block_msg<const AT_ONE: bool>(
+    out_lo: &mut [MaybeUninit<F128x8>],
+    out_hi: &mut [MaybeUninit<F128x8>],
+    lo_v: &[F128x8],
+    hi_v: &[F128x8],
+    upper_lo_v: &[F128x8],
+    upper_hi_v: &[F128x8],
+    lo_l: &[F64x8],
+    hi_l: &[F64x8],
+    upper_lo_l: &[F64x8],
+    upper_hi_l: &[F64x8],
+    r8: F128x8,
+    eq: F128x8,
+    acc: &mut [Prod8; 2],
+) {
+    let n_groups = lo_l.len();
+    let l0 = lo_v[0] + (lo_v[0] + upper_lo_v[0]) * r8;
+    out_lo[0].write(l0);
+    let h0 = hi_v[0] + (hi_v[0] + upper_hi_v[0]) * r8;
+    out_hi[0].write(h0);
+    let (mut endpoint, mut slope) = (Prod8::ZERO, Prod8::ZERO);
+    for g in 0..n_groups {
+        let la = F128x8::from(lo_l[g]) + r8.mul_base_unreduced(lo_l[g] + upper_lo_l[g]).reduce_lanes();
+        let lb = lo_v[1 + g] + (lo_v[1 + g] + upper_lo_v[1 + g]) * r8;
+        out_lo[1 + 2 * g].write(la);
+        out_lo[2 + 2 * g].write(lb);
+        let ha = F128x8::from(hi_l[g]) + r8.mul_base_unreduced(hi_l[g] + upper_hi_l[g]).reduce_lanes();
+        let hb = hi_v[1 + g] + (hi_v[1 + g] + upper_hi_v[1 + g]) * r8;
+        out_hi[1 + 2 * g].write(ha);
+        out_hi[2 + 2 * g].write(hb);
+        if AT_ONE {
+            endpoint ^= ha.mul_unreduced(hb);
+        } else {
+            endpoint ^= la.mul_unreduced(lb);
+        }
+        slope ^= (la + ha).mul_unreduced(lb + hb);
+    }
+    let end0 = if AT_ONE { h0 } else { l0 };
+    acc[0] ^= (endpoint.reduce_lanes() + end0).mul_unreduced(eq);
+    acc[1] ^= slope.reduce_lanes().mul_unreduced(eq);
+}
+
+fn fold_base_left_and_message_inner<const AT_ONE: bool>(
+    form: &Form,
+    vals: &[F128x8],
+    lefts: &[F64x8],
+    n_groups: usize,
+    r: F128,
+    half: usize,
+    eqr: &[F128],
+) -> (Vec<F128x8>, [F128; 2]) {
+    let blocks = half / 16;
+    let width = form.width();
+    let v_width = 1 + n_groups;
+    let r8 = F128x8::splat(r);
+    let (v_left, v_right) = vals.split_at(2 * blocks * v_width);
+    let (vq0, vq1) = v_left.split_at(blocks * v_width);
+    let (vq2, vq3) = v_right.split_at(blocks * v_width);
+    let (l_left, l_right) = lefts.split_at(2 * blocks * n_groups);
+    let (lq0, lq1) = l_left.split_at(blocks * n_groups);
+    let (lq2, lq3) = l_right.split_at(blocks * n_groups);
+    let mut out = leanvm_cpu_turbo::huge::uninit_huge_vec::<F128x8>(2 * blocks * width);
+    let acc = {
+        let (o_lo, o_hi) = out.split_at_mut(blocks * width);
+        if blocks < 32 {
+            let mut acc = [Prod8::ZERO; 2];
+            for k in 0..blocks {
+                fused_fold_base_left_and_block_msg::<AT_ONE>(
+                    &mut o_lo[k * width..(k + 1) * width],
+                    &mut o_hi[k * width..(k + 1) * width],
+                    &vq0[k * v_width..(k + 1) * v_width],
+                    &vq1[k * v_width..(k + 1) * v_width],
+                    &vq2[k * v_width..(k + 1) * v_width],
+                    &vq3[k * v_width..(k + 1) * v_width],
+                    &lq0[k * n_groups..(k + 1) * n_groups],
+                    &lq1[k * n_groups..(k + 1) * n_groups],
+                    &lq2[k * n_groups..(k + 1) * n_groups],
+                    &lq3[k * n_groups..(k + 1) * n_groups],
+                    r8,
+                    load_e(eqr, 8 * k),
+                    &mut acc,
+                );
+            }
+            acc
+        } else {
+            parallel::map_reduce_chunks_mut(
+                [o_lo, o_hi],
+                [FOLD_BLOCKS * width; 2],
+                || (),
+                || [Prod8::ZERO; 2],
+                |(), acc, t, [o_lo_c, o_hi_c]| {
+                    for (idx, k) in task_blocks(t, blocks, FOLD_BLOCKS).enumerate() {
+                        fused_fold_base_left_and_block_msg::<AT_ONE>(
+                            &mut o_lo_c[idx * width..(idx + 1) * width],
+                            &mut o_hi_c[idx * width..(idx + 1) * width],
+                            &vq0[k * v_width..(k + 1) * v_width],
+                            &vq1[k * v_width..(k + 1) * v_width],
+                            &vq2[k * v_width..(k + 1) * v_width],
+                            &vq3[k * v_width..(k + 1) * v_width],
+                            &lq0[k * n_groups..(k + 1) * n_groups],
+                            &lq1[k * n_groups..(k + 1) * n_groups],
+                            &lq2[k * n_groups..(k + 1) * n_groups],
+                            &lq3[k * n_groups..(k + 1) * n_groups],
+                            r8,
+                            load_e(eqr, 8 * k),
+                            acc,
+                        );
+                    }
+                },
+                xor,
+            )
+        }
+    };
+    let out = unsafe { primitives::assume_init_vec(out) };
+    (out, finish(acc, form.constant))
+}
+
 fn fold_and_message_inner<const AT_ONE: bool>(
     form: &Form,
-    state: &mut State,
+    state: &mut Vec<F128x8>,
     r: F128,
     half: usize,
     eqr: &[F128],
@@ -327,18 +541,28 @@ fn fold_and_message_inner<const AT_ONE: bool>(
 }
 
 fn fold_and_message(form: &Form, state: &mut State, r: F128, half: usize, eqr: &[F128], at_one: bool) -> [F128; 2] {
+    if let State::BaseLeft { vals, lefts, n_groups } = state {
+        debug_assert!(half >= 16);
+        let (full, msg) = if at_one {
+            fold_base_left_and_message_inner::<true>(form, vals, lefts, *n_groups, r, half, eqr)
+        } else {
+            fold_base_left_and_message_inner::<false>(form, vals, lefts, *n_groups, r, half, eqr)
+        };
+        *state = State::Full(full);
+        return msg;
+    }
     if half < 16 {
-        fold_small(state, r, half);
-        return message_small(form, state, eqr, half / 2, at_one);
+        fold_small(state.as_full_mut(), r, half);
+        return message_small(form, state.as_full(), eqr, half / 2, at_one);
     }
     if at_one {
-        fold_and_message_inner::<true>(form, state, r, half, eqr)
+        fold_and_message_inner::<true>(form, state.as_full_mut(), r, half, eqr)
     } else {
-        fold_and_message_inner::<false>(form, state, r, half, eqr)
+        fold_and_message_inner::<false>(form, state.as_full_mut(), r, half, eqr)
     }
 }
 
-fn fold_small(state: &mut State, r: F128, half: usize) {
+fn fold_small(state: &mut Vec<F128x8>, r: F128, half: usize) {
     if half == 8 {
         let width = state.len() / 2;
         let (r8, (lo, hi)) = (F128x8::splat(r), state.split_at_mut(width));

@@ -55,6 +55,136 @@ impl RowMapsF128 {
         unsafe { self.rows_avx512(block, rows, halves, scale) };
     }
 
+    /// Build ALL 4 rows of a quad (`blk0` halves 0,1 + `blk1` halves 0,1) together:
+    /// shares 100% of GFNI matrix broadcasts (`512 -> 256` per block!) AND 100% of `alpha` loads
+    /// across all 4 rows in registers (`16` ZMM accs, zero spills)!
+    pub fn rows_scaled_quad(&self, blk0: &[u64], blk1: &[u64], rows: &mut [u64], round: &RoundF128) {
+        assert!(
+            blk0.len() >= BITS * BLOCK_WORDS && blk1.len() >= BITS * BLOCK_WORDS && rows.len() >= 4 * ROW,
+            "rows_scaled_quad slice too short"
+        );
+        let scale = round.scaled.then_some(round);
+        unsafe { self.rows_quad_avx512(blk0, blk1, rows, scale) };
+    }
+
+    unsafe fn rows_quad_avx512(&self, blk0: &[u64], blk1: &[u64], rows: &mut [u64], scale: Option<&RoundF128>) {
+        for g in 0..BITS / LANE_POS {
+            let y0 = unsafe { transpose_position_bytes(blk0.as_ptr().add(LANE_POS * g * BLOCK_WORDS)) };
+            let y1 = unsafe { transpose_position_bytes(blk1.as_ptr().add(LANE_POS * g * BLOCK_WORDS)) };
+            let (a0, a1, a2, a3) =
+                self.accumulate_quad_4(&y0[..GROUP_BYTES], &y0[GROUP_BYTES..], &y1[..GROUP_BYTES], &y1[GROUP_BYTES..], 0);
+            let (b0, b1, b2, b3) =
+                self.accumulate_quad_4(&y0[..GROUP_BYTES], &y0[GROUP_BYTES..], &y1[..GROUP_BYTES], &y1[GROUP_BYTES..], 4);
+            let w0 = [
+                byte_planes_to_words(&[a0[0], a0[1], a0[2], a0[3], b0[0], b0[1], b0[2], b0[3]]),
+                byte_planes_to_words(&[a1[0], a1[1], a1[2], a1[3], b1[0], b1[1], b1[2], b1[3]]),
+                byte_planes_to_words(&[a2[0], a2[1], a2[2], a2[3], b2[0], b2[1], b2[2], b2[3]]),
+                byte_planes_to_words(&[a3[0], a3[1], a3[2], a3[3], b3[0], b3[1], b3[2], b3[3]]),
+            ];
+            let (c0, c1, c2, c3) =
+                self.accumulate_quad_4(&y0[..GROUP_BYTES], &y0[GROUP_BYTES..], &y1[..GROUP_BYTES], &y1[GROUP_BYTES..], 8);
+            let (d0, d1, d2, d3) = self.accumulate_quad_4(
+                &y0[..GROUP_BYTES],
+                &y0[GROUP_BYTES..],
+                &y1[..GROUP_BYTES],
+                &y1[GROUP_BYTES..],
+                12,
+            );
+            let w1 = [
+                byte_planes_to_words(&[c0[0], c0[1], c0[2], c0[3], d0[0], d0[1], d0[2], d0[3]]),
+                byte_planes_to_words(&[c1[0], c1[1], c1[2], c1[3], d1[0], d1[1], d1[2], d1[3]]),
+                byte_planes_to_words(&[c2[0], c2[1], c2[2], c2[3], d2[0], d2[1], d2[2], d2[3]]),
+                byte_planes_to_words(&[c3[0], c3[1], c3[2], c3[3], d3[0], d3[1], d3[2], d3[3]]),
+            ];
+
+            let base = LANE_POS * g;
+            let dst0: [*mut u64; 4] = std::array::from_fn(|q| unsafe { rows.as_mut_ptr().add(q * ROW + base) });
+            let dst1: [*mut u64; 4] =
+                std::array::from_fn(|q| unsafe { rows.as_mut_ptr().add(q * ROW + BITS + base) });
+            if let Some(rnd) = scale {
+                let a0p = rnd.alpha0.as_ptr();
+                let a1p = rnd.alpha1.as_ptr();
+                let asp = rnd.alphas.as_ptr();
+                for r in 0..8 {
+                    let off = base + 8 * r;
+                    let u = unsafe {
+                        [
+                            _mm512_loadu_si512(a0p.add(off).cast()),
+                            _mm512_loadu_si512(a1p.add(off).cast()),
+                        ]
+                    };
+                    let us = unsafe { _mm512_loadu_si512(asp.add(off).cast()) };
+                    for q in 0..4 {
+                        let v = [w0[q][r], w1[q][r]];
+                        let vs = unsafe { _mm512_xor_si512(v[0], v[1]) };
+                        let p = mul1_reduce(u, us, v, vs);
+                        unsafe {
+                            _mm512_storeu_si512(dst0[q].add(8 * r).cast(), p[0]);
+                            _mm512_storeu_si512(dst1[q].add(8 * r).cast(), p[1]);
+                        }
+                    }
+                }
+            } else {
+                for r in 0..8 {
+                    for q in 0..4 {
+                        unsafe {
+                            _mm512_storeu_si512(dst0[q].add(8 * r).cast(), w0[q][r]);
+                            _mm512_storeu_si512(dst1[q].add(8 * r).cast(), w1[q][r]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn accumulate_quad_4(
+        &self,
+        y0: &[__m512i],
+        y1: &[__m512i],
+        y2: &[__m512i],
+        y3: &[__m512i],
+        o_base: usize,
+    ) -> ([__m512i; 4], [__m512i; 4], [__m512i; 4], [__m512i; 4]) {
+        unsafe {
+            let z = _mm512_setzero_si512();
+            let (mut acc0, mut acc1, mut acc2, mut acc3) = ([z; 4], [z; 4], [z; 4], [z; 4]);
+            for t in (0..GROUP_BYTES).step_by(2) {
+                let (x00, x01) = (y0[t], y0[t + 1]);
+                let (x10, x11) = (y1[t], y1[t + 1]);
+                let (x20, x21) = (y2[t], y2[t + 1]);
+                let (x30, x31) = (y3[t], y3[t + 1]);
+                let (m0, m1) = (&self.matrices[t], &self.matrices[t + 1]);
+                for k in 0..4 {
+                    let o = o_base + k;
+                    let mv0 = _mm512_set1_epi64(m0[o] as i64);
+                    let mv1 = _mm512_set1_epi64(m1[o] as i64);
+                    acc0[k] = _mm512_ternarylogic_epi64::<0x96>(
+                        acc0[k],
+                        _mm512_gf2p8affine_epi64_epi8::<0>(x00, mv0),
+                        _mm512_gf2p8affine_epi64_epi8::<0>(x01, mv1),
+                    );
+                    acc1[k] = _mm512_ternarylogic_epi64::<0x96>(
+                        acc1[k],
+                        _mm512_gf2p8affine_epi64_epi8::<0>(x10, mv0),
+                        _mm512_gf2p8affine_epi64_epi8::<0>(x11, mv1),
+                    );
+                    acc2[k] = _mm512_ternarylogic_epi64::<0x96>(
+                        acc2[k],
+                        _mm512_gf2p8affine_epi64_epi8::<0>(x20, mv0),
+                        _mm512_gf2p8affine_epi64_epi8::<0>(x21, mv1),
+                    );
+                    acc3[k] = _mm512_ternarylogic_epi64::<0x96>(
+                        acc3[k],
+                        _mm512_gf2p8affine_epi64_epi8::<0>(x30, mv0),
+                        _mm512_gf2p8affine_epi64_epi8::<0>(x31, mv1),
+                    );
+                }
+            }
+            (acc0, acc1, acc2, acc3)
+        }
+    }
+
     unsafe fn rows_avx512(&self, block: &[u64], rows: &mut [u64], halves: usize, scale: Option<&RoundF128>) {
         for g in 0..BITS / LANE_POS {
             let y = unsafe { transpose_position_bytes(block.as_ptr().add(LANE_POS * g * BLOCK_WORDS)) };

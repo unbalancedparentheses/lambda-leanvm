@@ -82,6 +82,8 @@ impl TurboExtent {
 pub struct AdvanceScratch {
     state: Vec<__m512i>,
     u_buf: Vec<__m512i>,
+    /// Lazy second output buffer (`102.4 KiB`, allocated only on paired quad-row non-checkpoint rounds).
+    u_buf2: Vec<__m512i>,
     c: Vec<__m512i>,
     d: Vec<__m512i>,
 }
@@ -92,6 +94,7 @@ impl AdvanceScratch {
         Self {
             state: vec![zero; BITS],
             u_buf: vec![zero; BITS],
+            u_buf2: Vec::new(),
             c: vec![zero; 5 * 64],
             d: vec![zero; 5 * 64],
         }
@@ -163,6 +166,38 @@ impl TurboWitness {
         unsafe {
             advance_u_avx512(base, ckpt_round, round, scratch);
             std::slice::from_raw_parts(scratch.u_buf.as_ptr().cast::<u64>(), BLOCK_LEN)
+        }
+    }
+
+    /// Materialize a pair of pre-`chi` states `(g0, g1)` of `round` (`1..=24`) using a single
+    /// `AdvanceScratch` (`state`/`c`/`d` stay L2-hot and `u_buf2` is allocated lazily only on
+    /// non-checkpoint rounds).
+    #[inline]
+    pub fn layer_into_pair<'a>(
+        &'a self,
+        round: usize,
+        g0: usize,
+        g1: usize,
+        scratch: &'a mut AdvanceScratch,
+    ) -> (&'a [u64], &'a [u64]) {
+        assert!((1..=ROUNDS).contains(&round), "round {round} out of 1..={ROUNDS}");
+        assert!(g0 < self.shape.n_blocks() && g1 < self.shape.n_blocks(), "block out of bounds");
+        let (ckpt_idx, ckpt_round) = self.round_to_ckpt(round);
+        let base0 = self.ckpt_slice(ckpt_idx, g0);
+        let base1 = self.ckpt_slice(ckpt_idx, g1);
+        if round == ckpt_round {
+            return (base0, base1);
+        }
+        unsafe {
+            advance_u_avx512(base0, ckpt_round, round, scratch);
+            if scratch.u_buf2.len() < BITS {
+                scratch.u_buf2.resize(BITS, _mm512_setzero_si512());
+            }
+            std::mem::swap(&mut scratch.u_buf, &mut scratch.u_buf2);
+            advance_u_avx512(base1, ckpt_round, round, scratch);
+            let b0 = std::slice::from_raw_parts(scratch.u_buf2.as_ptr().cast::<u64>(), BLOCK_LEN);
+            let b1 = std::slice::from_raw_parts(scratch.u_buf.as_ptr().cast::<u64>(), BLOCK_LEN);
+            (b0, b1)
         }
     }
 

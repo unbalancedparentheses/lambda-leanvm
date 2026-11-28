@@ -24,7 +24,7 @@ use pcs::ntt::AdditiveNttF64;
 use pcs::stack_open::{RingSwitchOpen, StackClaim};
 use pcs::whir::{ProverConfig, eval_sk_at_vks};
 use primitives::bit_fold::{BLOCK as BF_ROWS, BitFold};
-use primitives::bits::bit_transpose_64bytes;
+use primitives::bits::bit_transpose_64bytes_m512;
 use primitives::field::{
     Acc8, F64, F128, F128Unreduced, F128x8, Weights8, dot_base, fold_pairs8_ext, msg_lone8_ext,
     msg_terms8_ext, mul4, powers, xor_into8,
@@ -404,6 +404,88 @@ fn dot_base_f128(w: &[TurboWeights8], vals: &[F128]) -> F128 {
     }
 }
 
+/// Paired 2-pattern 3-mul Karatsuba dot product on `&[F128]`: loads & deinterleaves `vals` ONCE
+/// per pair of active patterns (`-50%` loads & `-50%` `vpermi2q` shuffles!).
+#[inline]
+fn dot_base_f128_pair(wa: &[TurboWeights8], wb: &[TurboWeights8], vals: &[F128]) -> (F128, F128) {
+    assert_eq!(vals.len(), 8 * wa.len());
+    assert_eq!(wa.len(), wb.len());
+    unsafe {
+        let idx_lo = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+        let idx_hi = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+        let z = _mm512_setzero_si512();
+        let (mut a0, mut a1, mut am) = (z, z, z);
+        let (mut b0, mut b1, mut bm) = (z, z, z);
+        let src = vals.as_ptr().cast::<u64>();
+        for (idx, (wa_b, wb_b)) in wa.iter().zip(wb).enumerate() {
+            let v0 = _mm512_loadu_si512(src.add(16 * idx).cast());
+            let v1 = _mm512_loadu_si512(src.add(16 * idx + 8).cast());
+            let klo = _mm512_permutex2var_epi64(v0, idx_lo, v1);
+            let khi = _mm512_permutex2var_epi64(v0, idx_hi, v1);
+            let ks = _mm512_xor_si512(klo, khi);
+
+            let wa0 = _mm512_load_si512(wa_b.c0.as_ptr().cast());
+            let wa1 = _mm512_load_si512(wa_b.c1.as_ptr().cast());
+            let was = _mm512_load_si512(wa_b.cs.as_ptr().cast());
+            a0 = _mm512_ternarylogic_epi64::<0x96>(
+                a0,
+                _mm512_clmulepi64_epi128::<0x00>(wa0, klo),
+                _mm512_clmulepi64_epi128::<0x11>(wa0, klo),
+            );
+            a1 = _mm512_ternarylogic_epi64::<0x96>(
+                a1,
+                _mm512_clmulepi64_epi128::<0x00>(wa1, khi),
+                _mm512_clmulepi64_epi128::<0x11>(wa1, khi),
+            );
+            am = _mm512_ternarylogic_epi64::<0x96>(
+                am,
+                _mm512_clmulepi64_epi128::<0x00>(was, ks),
+                _mm512_clmulepi64_epi128::<0x11>(was, ks),
+            );
+
+            let wb0 = _mm512_load_si512(wb_b.c0.as_ptr().cast());
+            let wb1 = _mm512_load_si512(wb_b.c1.as_ptr().cast());
+            let wbs = _mm512_load_si512(wb_b.cs.as_ptr().cast());
+            b0 = _mm512_ternarylogic_epi64::<0x96>(
+                b0,
+                _mm512_clmulepi64_epi128::<0x00>(wb0, klo),
+                _mm512_clmulepi64_epi128::<0x11>(wb0, klo),
+            );
+            b1 = _mm512_ternarylogic_epi64::<0x96>(
+                b1,
+                _mm512_clmulepi64_epi128::<0x00>(wb1, khi),
+                _mm512_clmulepi64_epi128::<0x11>(wb1, khi),
+            );
+            bm = _mm512_ternarylogic_epi64::<0x96>(
+                bm,
+                _mm512_clmulepi64_epi128::<0x00>(wbs, ks),
+                _mm512_clmulepi64_epi128::<0x11>(wbs, ks),
+            );
+        }
+        let fin = |x0: __m512i, x1: __m512i, xm: __m512i| {
+            let p0 = sum_lanes_u128(x0);
+            let p1 = sum_lanes_u128(x1);
+            let pm = sum_lanes_u128(xm);
+            let d0 = p0 ^ p1;
+            let d1 = pm ^ d0 ^ (p1 << 1);
+            F128::new(
+                primitives::field::gf2_64::reduce(d0),
+                primitives::field::gf2_64::reduce(d1),
+            )
+        };
+        (fin(a0, a1, am), fin(b0, b1, bm))
+    }
+}
+
+#[inline(always)]
+fn bit_transpose_64bytes_avx512(group: &[F64; 8], col: &mut [u8; BF_ROWS]) {
+    unsafe {
+        let v = _mm512_loadu_si512(group.as_ptr().cast());
+        let t = bit_transpose_64bytes_m512(v);
+        _mm512_storeu_si512(col.as_mut_ptr().cast(), t);
+    }
+}
+
 struct Low {
     table: Vec<F128x8>,
     packed: Vec<Weights8>,
@@ -544,7 +626,7 @@ impl Projection {
                     fold.get_or_insert_with(|| {
                         if !transposed {
                             for (col, group) in cols.iter_mut().zip(block(h).as_chunks::<8>().0) {
-                                bit_transpose_64bytes(&primitives::cast_slice::<F64, [u8; 64]>(group)[0], col);
+                                bit_transpose_64bytes_avx512(group, col);
                             }
                             transposed = true;
                         }
@@ -652,13 +734,30 @@ impl ProjectionF128 {
     ) {
         let range = self.blocks.len();
         let rel = b - self.blocks.start;
-        for (p, (pattern, dot)) in live.patterns.iter().zip(&mut self.dots).enumerate() {
+        let mut pending: Option<usize> = None;
+        for p in 0..live.patterns.len() {
             if !is_repeat {
-                *dot = None;
+                self.dots[p] = None;
             }
-            if pattern.active[b] {
-                self.q[p * range + rel] = *dot.get_or_insert_with(|| pattern.low.dot_f128(vals));
+            if live.patterns[p].active[b] {
+                if let Some(val) = self.dots[p] {
+                    self.q[p * range + rel] = val;
+                } else if let Some(prev) = pending.take() {
+                    let (va, vb) =
+                        dot_base_f128_pair(&live.patterns[prev].low.turbo, &live.patterns[p].low.turbo, vals);
+                    self.dots[prev] = Some(va);
+                    self.q[prev * range + rel] = va;
+                    self.dots[p] = Some(vb);
+                    self.q[p * range + rel] = vb;
+                } else {
+                    pending = Some(p);
+                }
             }
+        }
+        if let Some(p) = pending {
+            let v = live.patterns[p].low.dot_f128(vals);
+            self.dots[p] = Some(v);
+            self.q[p * range + rel] = v;
         }
         if !live.rings.is_empty() {
             match terms.low_vars {
@@ -706,10 +805,10 @@ impl ProjectionF128 {
                     }
                     unpack_f128_limbs_avx512(vals, &mut lo_tmp[..vals.len()], &mut hi_tmp[..vals.len()]);
                     for (col, group) in cols_lo.iter_mut().zip(lo_tmp[..vals.len()].as_chunks::<8>().0) {
-                        bit_transpose_64bytes(&primitives::cast_slice::<F64, [u8; 64]>(group)[0], col);
+                        bit_transpose_64bytes_avx512(group, col);
                     }
                     for (col, group) in cols_hi.iter_mut().zip(hi_tmp[..vals.len()].as_chunks::<8>().0) {
-                        bit_transpose_64bytes(&primitives::cast_slice::<F64, [u8; 64]>(group)[0], col);
+                        bit_transpose_64bytes_avx512(group, col);
                     }
                     unpacked = true;
                 }

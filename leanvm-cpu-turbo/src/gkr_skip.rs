@@ -179,6 +179,54 @@ const CRT_COLS: [[u64; WORDS]; 8 * ACTIVE_POINTS] = {
     cols
 };
 
+/// 512-bit AVX-512 dual-half byte transpose: loads all 8 × 64-byte cache lines ONCE and
+/// transposes BOTH `half = 0` (low 256b) and `half = 1` (high 256b) in a single 24-op pass!
+#[inline(always)]
+unsafe fn transpose_bytes_512_pair(ptr: *const u64) -> ([u64; 32], [u64; 32]) {
+    unsafe {
+        let rows: [__m512i; 8] = std::array::from_fn(|i| _mm512_loadu_si512(ptr.add(BLOCK_WORDS * i).cast()));
+        let a: [__m512i; 8] = std::array::from_fn(|i| {
+            if i % 2 == 0 {
+                _mm512_unpacklo_epi8(rows[i], rows[i + 1])
+            } else {
+                _mm512_unpackhi_epi8(rows[i - 1], rows[i])
+            }
+        });
+        let b: [__m512i; 8] = std::array::from_fn(|i| {
+            let (r, c) = (i / 4, i % 4);
+            let (x, y) = (a[4 * r + c / 2], a[4 * r + 2 + c / 2]);
+            if c % 2 == 0 {
+                _mm512_unpacklo_epi16(x, y)
+            } else {
+                _mm512_unpackhi_epi16(x, y)
+            }
+        });
+        let mut out0 = [0u64; 32];
+        let mut out1 = [0u64; 32];
+        for d in 0..8 {
+            let (x, y) = (b[d / 2], b[4 + d / 2]);
+            let v = if d % 2 == 0 {
+                _mm512_unpacklo_epi32(x, y)
+            } else {
+                _mm512_unpackhi_epi32(x, y)
+            };
+            let lo256 = _mm512_castsi512_si256(v);
+            let hi256 = _mm512_extracti64x4_epi64::<1>(v);
+            _mm256_storeu2_m128i(
+                out0.as_mut_ptr().add(16 + 2 * d).cast(),
+                out0.as_mut_ptr().add(2 * d).cast(),
+                lo256,
+            );
+            _mm256_storeu2_m128i(
+                out1.as_mut_ptr().add(16 + 2 * d).cast(),
+                out1.as_mut_ptr().add(2 * d).cast(),
+                hi256,
+            );
+        }
+        (out0, out1)
+    }
+}
+
 #[inline(always)]
 unsafe fn transpose_bytes_256(rows: [[u64; 4]; 8]) -> [u64; 32] {
     unsafe {
@@ -217,89 +265,158 @@ unsafe fn transpose_bytes_256(rows: [[u64; 4]; 8]) -> [u64; 32] {
     }
 }
 
-/// Emit one slot with `vpternlogq(0x96)` 3-way XOR + accumulate.
+/// Zero-spill 9-slot emission for `k = 4..9`: keeps all 9 slot results in ZMM registers (`9 + 8 + 4 = 21` ZMMs!),
+/// reading each factor pair `(0,1), (2,3), (4,5)` once and updating `acc` ONCE per slot!
 #[inline(always)]
-unsafe fn emit_slot(acc: &mut [__m512i; HALF_SLOTS], i: usize, v: [__m512i; FACTORS]) {
+unsafe fn emit_high_and_low(
+    acc: &mut [__m512i; HALF_SLOTS],
+    k: usize,
+    high_base: usize,
+    mut load_pair: impl FnMut(usize) -> ([__m512i; 4], [__m512i; 4]),
+) {
     unsafe {
-        let p0 = _mm512_gf2p8mul_epi8(v[0], v[1]);
-        let p1 = _mm512_gf2p8mul_epi8(v[2], v[3]);
-        let p2 = _mm512_gf2p8mul_epi8(v[4], v[5]);
-        let t = _mm512_ternarylogic_epi64::<0x96>(acc[i], p0, p1);
-        acc[i] = _mm512_xor_si512(t, p2);
+        let mut sh = [acc[high_base], acc[high_base + 1], acc[high_base + 2], acc[high_base + 3]];
+        let mut sl = [
+            acc[20 + 4 * k],
+            acc[20 + 4 * k + 1],
+            acc[20 + 4 * k + 2],
+            acc[20 + 4 * k + 3],
+            acc[56 + k],
+        ];
+        for pair in 0..3 {
+            let (va, vb) = load_pair(2 * pair);
+            for l in 0..4 {
+                sh[l] = _mm512_xor_si512(sh[l], _mm512_gf2p8mul_epi8(va[l], vb[l]));
+            }
+            let a01 = _mm512_xor_si512(va[0], va[1]);
+            let b01 = _mm512_xor_si512(vb[0], vb[1]);
+            sl[0] = _mm512_xor_si512(sl[0], _mm512_gf2p8mul_epi8(a01, b01));
+
+            let a23 = _mm512_xor_si512(va[2], va[3]);
+            let b23 = _mm512_xor_si512(vb[2], vb[3]);
+            sl[1] = _mm512_xor_si512(sl[1], _mm512_gf2p8mul_epi8(a23, b23));
+
+            let a02 = _mm512_xor_si512(va[0], va[2]);
+            let b02 = _mm512_xor_si512(vb[0], vb[2]);
+            sl[2] = _mm512_xor_si512(sl[2], _mm512_gf2p8mul_epi8(a02, b02));
+
+            let a13 = _mm512_xor_si512(va[1], va[3]);
+            let b13 = _mm512_xor_si512(vb[1], vb[3]);
+            sl[3] = _mm512_xor_si512(sl[3], _mm512_gf2p8mul_epi8(a13, b13));
+
+            let asum = _mm512_xor_si512(a01, a23);
+            let bsum = _mm512_xor_si512(b01, b23);
+            sl[4] = _mm512_xor_si512(sl[4], _mm512_gf2p8mul_epi8(asum, bsum));
+        }
+        acc[high_base] = sh[0];
+        acc[high_base + 1] = sh[1];
+        acc[high_base + 2] = sh[2];
+        acc[high_base + 3] = sh[3];
+        acc[20 + 4 * k] = sl[0];
+        acc[20 + 4 * k + 1] = sl[1];
+        acc[20 + 4 * k + 2] = sl[2];
+        acc[20 + 4 * k + 3] = sl[3];
+        acc[56 + k] = sl[4];
     }
 }
 
-/// Branchless low-4 + sum emission for one `w` group of 4 vectors across 6 factors.
+/// Zero-spill 5-slot emission for `k = 0..4`: keeps all 5 slot accumulators in ZMM registers (`5 + 8 + 4 = 17` ZMMs!).
 #[inline(always)]
-unsafe fn emit_low(acc: &mut [__m512i; HALF_SLOTS], k: usize, w: [[__m512i; 4]; FACTORS]) {
+unsafe fn emit_low_only(
+    acc: &mut [__m512i; HALF_SLOTS],
+    k: usize,
+    values: &[[__m512i; GROUP]; FACTORS],
+) {
     unsafe {
-        let l0 = w.map(|w| _mm512_xor_si512(w[0], w[1]));
-        let l1 = w.map(|w| _mm512_xor_si512(w[2], w[3]));
-        let l2 = w.map(|w| _mm512_xor_si512(w[0], w[2]));
-        let l3 = w.map(|w| _mm512_xor_si512(w[1], w[3]));
-        emit_slot(acc, 20 + 4 * k, l0);
-        emit_slot(acc, 20 + 4 * k + 1, l1);
-        emit_slot(acc, 20 + 4 * k + 2, l2);
-        emit_slot(acc, 20 + 4 * k + 3, l3);
-        let sum = std::array::from_fn(|f| _mm512_xor_si512(l0[f], l1[f]));
-        emit_slot(acc, 56 + k, sum);
+        let mut sl = [
+            acc[20 + 4 * k],
+            acc[20 + 4 * k + 1],
+            acc[20 + 4 * k + 2],
+            acc[20 + 4 * k + 3],
+            acc[56 + k],
+        ];
+        let base = 4 * k;
+        for pair in 0..3 {
+            let f = 2 * pair;
+            let va = [values[f][base], values[f][base + 1], values[f][base + 2], values[f][base + 3]];
+            let vb = [
+                values[f + 1][base],
+                values[f + 1][base + 1],
+                values[f + 1][base + 2],
+                values[f + 1][base + 3],
+            ];
+            let a01 = _mm512_xor_si512(va[0], va[1]);
+            let b01 = _mm512_xor_si512(vb[0], vb[1]);
+            sl[0] = _mm512_xor_si512(sl[0], _mm512_gf2p8mul_epi8(a01, b01));
+
+            let a23 = _mm512_xor_si512(va[2], va[3]);
+            let b23 = _mm512_xor_si512(vb[2], vb[3]);
+            sl[1] = _mm512_xor_si512(sl[1], _mm512_gf2p8mul_epi8(a23, b23));
+
+            let a02 = _mm512_xor_si512(va[0], va[2]);
+            let b02 = _mm512_xor_si512(vb[0], vb[2]);
+            sl[2] = _mm512_xor_si512(sl[2], _mm512_gf2p8mul_epi8(a02, b02));
+
+            let a13 = _mm512_xor_si512(va[1], va[3]);
+            let b13 = _mm512_xor_si512(vb[1], vb[3]);
+            sl[3] = _mm512_xor_si512(sl[3], _mm512_gf2p8mul_epi8(a13, b13));
+
+            let asum = _mm512_xor_si512(a01, a23);
+            let bsum = _mm512_xor_si512(b01, b23);
+            sl[4] = _mm512_xor_si512(sl[4], _mm512_gf2p8mul_epi8(asum, bsum));
+        }
+        acc[20 + 4 * k] = sl[0];
+        acc[20 + 4 * k + 1] = sl[1];
+        acc[20 + 4 * k + 2] = sl[2];
+        acc[20 + 4 * k + 3] = sl[3];
+        acc[56 + k] = sl[4];
     }
 }
 
-/// Fully unrolled, 100% branchless `extend8` with `vpternlogq(0x96)` and cached `w4, w5`!
+/// Zero-spill pair-by-pair branchless `extend8`: peak 21 ZMM registers (ZERO stack spills!).
 #[inline(always)]
 unsafe fn extend8_unrolled(values: &[[__m512i; GROUP]; FACTORS], acc: &mut [__m512i; HALF_SLOTS]) {
     unsafe {
-        // k = 0..4 (no high-mixed emission)
         for k in 0..4 {
-            let w: [[__m512i; 4]; FACTORS] =
-                std::array::from_fn(|f| std::array::from_fn(|l| values[f][4 * k + l]));
-            emit_low(acc, k, w);
+            emit_low_only(acc, k, values);
         }
         // k = 4: q0 ^ q1
-        let w4: [[__m512i; 4]; FACTORS] = std::array::from_fn(|f| {
-            std::array::from_fn(|l| _mm512_xor_si512(values[f][l], values[f][4 + l]))
+        emit_high_and_low(acc, 4, 0, |f| {
+            let va = std::array::from_fn(|l| _mm512_xor_si512(values[f][l], values[f][4 + l]));
+            let vb = std::array::from_fn(|l| _mm512_xor_si512(values[f + 1][l], values[f + 1][4 + l]));
+            (va, vb)
         });
-        for l in 0..4 {
-            emit_slot(acc, l, w4.map(|w| w[l]));
-        }
-        emit_low(acc, 4, w4);
-
         // k = 5: q2 ^ q3
-        let w5: [[__m512i; 4]; FACTORS] = std::array::from_fn(|f| {
-            std::array::from_fn(|l| _mm512_xor_si512(values[f][8 + l], values[f][12 + l]))
+        emit_high_and_low(acc, 5, 4, |f| {
+            let va = std::array::from_fn(|l| _mm512_xor_si512(values[f][8 + l], values[f][12 + l]));
+            let vb = std::array::from_fn(|l| _mm512_xor_si512(values[f + 1][8 + l], values[f + 1][12 + l]));
+            (va, vb)
         });
-        for l in 0..4 {
-            emit_slot(acc, 4 + l, w5.map(|w| w[l]));
-        }
-        emit_low(acc, 5, w5);
-
         // k = 6: q0 ^ q2
-        let w6: [[__m512i; 4]; FACTORS] = std::array::from_fn(|f| {
-            std::array::from_fn(|l| _mm512_xor_si512(values[f][l], values[f][8 + l]))
+        emit_high_and_low(acc, 6, 8, |f| {
+            let va = std::array::from_fn(|l| _mm512_xor_si512(values[f][l], values[f][8 + l]));
+            let vb = std::array::from_fn(|l| _mm512_xor_si512(values[f + 1][l], values[f + 1][8 + l]));
+            (va, vb)
         });
-        for l in 0..4 {
-            emit_slot(acc, 8 + l, w6.map(|w| w[l]));
-        }
-        emit_low(acc, 6, w6);
-
         // k = 7: q1 ^ q3
-        let w7: [[__m512i; 4]; FACTORS] = std::array::from_fn(|f| {
-            std::array::from_fn(|l| _mm512_xor_si512(values[f][4 + l], values[f][12 + l]))
+        emit_high_and_low(acc, 7, 12, |f| {
+            let va = std::array::from_fn(|l| _mm512_xor_si512(values[f][4 + l], values[f][12 + l]));
+            let vb = std::array::from_fn(|l| _mm512_xor_si512(values[f + 1][4 + l], values[f + 1][12 + l]));
+            (va, vb)
         });
-        for l in 0..4 {
-            emit_slot(acc, 12 + l, w7.map(|w| w[l]));
-        }
-        emit_low(acc, 7, w7);
-
-        // k = 8: w4 ^ w5 (zero redundant q0^q1 or q2^q3 recomputation!)
-        let w8: [[__m512i; 4]; FACTORS] = std::array::from_fn(|f| {
-            std::array::from_fn(|l| _mm512_xor_si512(w4[f][l], w5[f][l]))
+        // k = 8: q0 ^ q1 ^ q2 ^ q3 (3-way vpternlogq + xor, zero spill!)
+        emit_high_and_low(acc, 8, 16, |f| {
+            let va = std::array::from_fn(|l| {
+                let t = _mm512_ternarylogic_epi64::<0x96>(values[f][l], values[f][4 + l], values[f][8 + l]);
+                _mm512_xor_si512(t, values[f][12 + l])
+            });
+            let vb = std::array::from_fn(|l| {
+                let t =
+                    _mm512_ternarylogic_epi64::<0x96>(values[f + 1][l], values[f + 1][4 + l], values[f + 1][8 + l]);
+                _mm512_xor_si512(t, values[f + 1][12 + l])
+            });
+            (va, vb)
         });
-        for l in 0..4 {
-            emit_slot(acc, 16 + l, w8.map(|w| w[l]));
-        }
-        emit_low(acc, 8, w8);
     }
 }
 
@@ -541,15 +658,14 @@ impl SkipAccF128 {
     }
 }
 
-pub struct SkipBlockTurbo {
-    /// Compact single-half L1d accumulators: `3 × 65 × 64 B = 12.48 KiB` (26% of 48 KiB L1d!).
-    acc: [[__m512i; HALF_SLOTS]; RESIDUES],
-    values: [[__m512i; GROUP]; FACTORS],
+/// Shared per-layer precomputed `Skip` weight residues (computed ONCE per layer instead of 32×!).
+pub struct SkipWeights {
     weights: Vec<[__m512i; RESIDUES]>,
 }
 
-impl SkipBlockTurbo {
-    pub fn new(weights: &[[u64; 2]]) -> Box<Self> {
+impl SkipWeights {
+    pub fn new(weights: &[[u64; 2]]) -> Self {
+        assert!(weights.len() >= BITS, "SkipWeights requires >= {BITS} weights");
         unsafe {
             let zero = _mm512_setzero_si512();
             let mut residues = vec![[zero; RESIDUES]; BITS / 8];
@@ -563,43 +679,65 @@ impl SkipBlockTurbo {
                     }
                 }
             }
-            Box::new(Self {
-                acc: [[zero; HALF_SLOTS]; RESIDUES],
-                values: [[zero; GROUP]; FACTORS],
-                weights: residues,
-            })
+            Self { weights: residues }
         }
     }
+}
 
-    /// Fused `run` + direct `Eval_s ∘ CRT` + paired 2-halves unreduced AVX-512 Karatsuba accumulation!
+pub struct SkipScratch {
+    /// Dual-half L1d accumulators: `2 × 3 × 65 × 64 B = 24.96 KiB` (52% of 48 KiB L1d!).
+    acc: [[[__m512i; HALF_SLOTS]; RESIDUES]; 2],
+    values: [[__m512i; GROUP]; FACTORS],
+}
+
+thread_local! {
+    static TLS_SKIP_SCRATCH: std::cell::RefCell<Option<Box<SkipScratch>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Borrow a thread-local L1d-hot `SkipScratch` (zero `Box` allocation per layer!).
+#[inline]
+pub fn with_skip_scratch<R>(f: impl FnOnce(&mut SkipScratch) -> R) -> R {
+    TLS_SKIP_SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let scratch = guard.get_or_insert_with(|| {
+            let zero = unsafe { _mm512_setzero_si512() };
+            Box::new(SkipScratch {
+                acc: [[[zero; HALF_SLOTS]; RESIDUES]; 2],
+                values: [[zero; GROUP]; FACTORS],
+            })
+        });
+        f(scratch)
+    })
+}
+
+impl SkipScratch {
+    /// Fused dual-half 512-bit `run` + direct `Eval_s ∘ CRT` + unreduced AVX-512 Karatsuba accumulation!
     pub fn run_eval_acc(
         &mut self,
+        weights: &SkipWeights,
         ev: &SkipEvalGfni128,
         block: &[u64],
         eq_halves: [F128; 2],
         out_acc: &mut SkipAccF128,
     ) {
+        assert!(block.len() >= BITS * BLOCK_WORDS, "block slice too short for skip_sums");
         unsafe {
             let zero = _mm512_setzero_si512();
             let eval_v: [[__m512i; RESIDUES]; 2] = std::array::from_fn(|h| {
                 std::array::from_fn(|m| _mm512_loadu_si512(EVAL[h][m].as_ptr().cast()))
             });
 
-            let mut planes0 = [zero; ACTIVE_POINTS];
-            let mut last0 = [0u8; ACTIVE_POINTS];
-            for half in 0..2 {
-                self.acc = [[zero; HALF_SLOTS]; RESIDUES];
-                for r in 0..5 {
-                    for z in (0..64).step_by(8) {
-                        let js = row_positions(r, z);
-                        let bytes = js.map(|j| {
-                            let groups = block[BLOCK_WORDS * j..][..8 * BLOCK_WORDS].as_chunks::<4>().0;
-                            transpose_bytes_256(std::array::from_fn(|i| groups[2 * i + half]))
-                        });
-                        for m in 0..RESIDUES {
-                            let w = js.map(|j| self.weights[j / 8][m]);
-                            let maps = [eval_v[0][m], eval_v[1][m]];
-                            let values = &mut self.values;
+            self.acc = [[[zero; HALF_SLOTS]; RESIDUES]; 2];
+            for r in 0..5 {
+                for z in (0..64).step_by(8) {
+                    let js = row_positions(r, z);
+                    let pairs = js.map(|j| transpose_bytes_512_pair(block.as_ptr().add(BLOCK_WORDS * j)));
+                    let bytes_halves = [pairs.map(|p| p.0), pairs.map(|p| p.1)];
+                    for m in 0..RESIDUES {
+                        let w = js.map(|j| weights.weights[j / 8][m]);
+                        let maps = [eval_v[0][m], eval_v[1][m]];
+                        let values = &mut self.values;
+                        for (half, bytes) in bytes_halves.iter().enumerate() {
                             for q in 0..GROUP {
                                 let e: [__m512i; 5] = std::array::from_fn(|x| {
                                     let lo = _mm512_gf2p8affine_epi64_epi8::<0>(
@@ -625,17 +763,14 @@ impl SkipBlockTurbo {
                                 values[4][q] = e[0];
                                 values[5][q] = _mm512_gf2p8mul_epi8(e[1], w[4]);
                             }
-                            extend8_unrolled(values, &mut self.acc[m]);
+                            extend8_unrolled(values, &mut self.acc[half][m]);
                         }
                     }
                 }
-                if half == 0 {
-                    (planes0, last0) = Self::extract_half_residues(&self.acc);
-                } else {
-                    let (planes1, last1) = Self::extract_half_residues(&self.acc);
-                    ev.eval_both_halves_65_acc(&planes0, &last0, &planes1, &last1, eq_halves, out_acc);
-                }
             }
+            let (planes0, last0) = Self::extract_half_residues(&self.acc[0]);
+            let (planes1, last1) = Self::extract_half_residues(&self.acc[1]);
+            ev.eval_both_halves_65_acc(&planes0, &last0, &planes1, &last1, eq_halves, out_acc);
         }
     }
 

@@ -6,6 +6,20 @@ Chronological log of all verified research, engineering, hardware, and formal ve
 
 ## [Committed & Verified] — 2026-11-28
 
+### Track 1 CPU Turbo M9: Zero-Spill `1.53×` `SkipScratch` (`-34.6%`), `1.15×` Quad-Row `RowMapsF128`, Zero-`s.acc` `ProductSumsTurbo`, Zero-UB `MaybeUninit` `Bus leaves` Padding-Skip, `AIR BaseLeft` & Local Turbo `cpu/execute.rs` (`0` Byte Diffs Cold & Warm!)
+- Upgraded [`leanvm-cpu-turbo/`](leanvm-cpu-turbo/) (`src/{gkr_skip,gkr_tables,gkr_products,gkr_turbo,witness_turbo,pcs_turbo}.rs`, `crates/lean_vm_turbo/src/{leaf,gkr,constraints,cpu/mod,cpu/execute,cpu/segments}.rs`) + [`notes/track1-cpu-turbo-m9.md`](notes/track1-cpu-turbo-m9.md) (`0` compiler warnings, `repos/leanVM` 100% untouched, **`8/8` tests PASS**, **0 byte differences & `verify == Ok` verified on BOTH cold AND warm workspace-reused proofs across ALL 8 workloads**, all 7 M8 audit invariants preserved and hardened).
+- **Hardware-isolated per-kernel CPU speedups (`CLOCK_THREAD_CPUTIME_ID`, 100% immune to host load):**
+  - **Zero-spill pair-by-pair `extend8_unrolled` + 512-bit dual-half `SkipScratch` + hoisted `SkipWeights`** (`src/gkr_skip.rs`, `src/gkr_turbo.rs`): **`33,461 ns/blk` → `21,880 ns/blk` (`1.53×` faster / `-34.6%`)** — eliminated `48`-ZMM stack spills (peak `17–21` ZMMs), added `transpose_bytes_512_pair`, moved `SkipScratch` to `thread_local!`, dropping `skip` from the slowest GKR stage to faster than both `product` and `tables` across `N_LOG=14/16/18` & `leanXMSS`.
+  - **Quad-row `RowMapsF128::rows_scaled_quad` + single-scratch `layer_into_pair` + contiguous `102.4 KiB` NT store** (`src/gkr_tables.rs`, `src/gkr_turbo.rs`, `src/witness_turbo.rs`): **`7,088 ns/blk` → `6,163 ns/blk` (`1.15×` faster)** (`-50%` GFNI broadcasts & Cyclic-5 `alpha` loads; eliminated duplicate `7.9 MiB` TLS scratch).
+  - **Zero-`s.acc` single-pass `ProductSumsTurbo` + TLS `with_product_scratch`** (`src/gkr_products.rs`, `src/gkr_turbo.rs`): deleted `24.5 KiB` `s.acc` (`-980 KiB/blk` L1d churn, `12,795 ns/blk` = `~1.12×`, zero per-layer alloc).
+- **Full-VM & PCS upgrades:**
+  - **Zero-UB `MaybeUninit<Group>`/`BaseGroup` + padding-skip in `Bus leaves`** (`crates/lean_vm_turbo/src/{leaf.rs, gkr.rs}`): skips `blk.fill`/`p0`/`p1` on identity padding (`live == 0`) and fills only `&mut leaves[..live]`, keeping zero `assume_init_vec` UB.
+  - **`AIR` `State::BaseLeft` (`F64x8`) specialization** (`constraints.rs`), **local turbo `cpu/execute.rs` + single-lookup `Segment` fast paths** (`cpu/{mod,execute,segments}.rs`), and **paired 2-pattern `dot_base_f128_pair` + AVX-512 `bit_transpose_64bytes_m512`** (`pcs_turbo.rs`).
+- **Deterministic Peak RSS verified across all workloads:** Rate `1/2` **`3.17 GiB`** vs EF `4.12 GiB` (`1.30×`↓), Rate `1/4` **`2.70 GiB`** vs EF `3.29 GiB` (`1.22×`↓), `N_LOG=20` **`3.97 GiB`** vs EF `7.25 GiB` (`1.83×`↓), `N_LOG=18` **`1.16 GiB`** vs EF `1.87 GiB` (`1.61×`↓). *(Note: host load average was `25–39` from external processes during M9 final verification; clean idle wall-clock re-timing pending quiet host.)*
+
+### Repo Reorganization: Promoted `leanvm-cpu-turbo/` to Root & Archived Non-Track-1 Work Under `other-tracks/`
+- Promoted [`leanvm-cpu-turbo/`](leanvm-cpu-turbo/) to the repo root, moved byte-identical GPU/CUDA backends to [`gpu/`](gpu/) and [`notes/gpu/`](notes/gpu/), and archived non-Track-1 research under [`other-tracks/`](other-tracks/).
+
 ### Track 1 CPU Turbo M8: All 7 `gpt-6.2-astra` Audit Findings Fixed + Regression Tested (`8/8` PASS) + Sub-500 ms Isolated Leaf (`496.7–506.9 ms` / `487.7 ms` VM, `3.16 GiB` RAM, `0` Byte Diffs Cold & Warm!)
 - Upgraded [`prototypes/leanvm-cpu-turbo/`](prototypes/leanvm-cpu-turbo/) + [`notes/track1-cpu-turbo-m8.md`](notes/track1-cpu-turbo-m8.md) (`0` compiler warnings, `repos/leanVM` 100% untouched, **`8/8` unit/regression tests PASS**, **0 byte differences & `verify == Ok` verified on BOTH cold AND warm workspace-reused proofs across ALL 8 workloads**).
 - **All 7 `gpt-6.2-astra` independent audit findings resolved with zero speed regression:**

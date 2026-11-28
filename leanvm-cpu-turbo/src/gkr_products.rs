@@ -266,8 +266,10 @@ pub struct ProductSumsTurbo {
     matrices: Vec<[u64; WEIGHT_BYTES]>,
 }
 
-/// Tile size in active lane bytes for L1d-resident staging (10 * 24 * 64 B + 24.5 KiB acc < 48 KiB L1d!).
-const TILE_BYTES: usize = 10;
+/// Maximum active lane bytes per Keccak block (`1600 / 8 = 200`; `200 * 24 * 64 B = 307.2 KiB` L2-hot).
+/// Single-pass Phase 2 eliminates the `24.5 KiB` `s.acc` buffer completely (`0` zero-fill,
+/// `0` 20× L1d load/store round-trips, direct ZMM register accumulation into `out_acc`!).
+const MAX_BYTES: usize = BITS / 8;
 
 /// Unreduced 6-ZMM Karatsuba accumulator for all `PAYLOAD_BITS = 1536` (`192 × 8`) outputs.
 ///
@@ -321,7 +323,25 @@ impl ProductAcc {
 
 pub struct ProductScratch {
     staged: Vec<__m512i>,
-    acc: Box<[[__m512i; WEIGHT_BYTES]; STAGED_ZMM]>,
+}
+
+thread_local! {
+    static TLS_PROD_SCRATCH: std::cell::RefCell<Option<ProductScratch>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Borrow a thread-local L2-hot `ProductScratch` (`307.2 KiB`, zero allocation/zeroing per layer!).
+#[inline]
+pub fn with_product_scratch<R>(f: impl FnOnce(&mut ProductScratch) -> R) -> R {
+    TLS_PROD_SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let scratch = guard.get_or_insert_with(|| {
+            let zero = unsafe { _mm512_setzero_si512() };
+            ProductScratch {
+                staged: vec![zero; STAGED_ZMM * MAX_BYTES],
+            }
+        });
+        f(scratch)
+    })
 }
 
 impl ProductSumsTurbo {
@@ -348,15 +368,6 @@ impl ProductSumsTurbo {
         Self { row_bytes, matrices }
     }
 
-    pub fn scratch(&self) -> ProductScratch {
-        // SAFETY: AVX-512F enabled via target-cpu=native on Zen 5.
-        let zero = unsafe { _mm512_setzero_si512() };
-        ProductScratch {
-            staged: vec![zero; STAGED_ZMM * TILE_BYTES],
-            acc: Box::new([[zero; WEIGHT_BYTES]; STAGED_ZMM]),
-        }
-    }
-
     pub fn block_sums_acc(&self, s: &mut ProductScratch, block: &[u64], weight: F128, out_acc: &mut ProductAcc) {
         assert!(block.len() >= BITS * BLOCK_WORDS, "block slice too short for product_sums");
         // SAFETY: AVX-512F/BW/GFNI/VPCLMULQDQ enabled via target-cpu=native on Zen 5.
@@ -371,11 +382,12 @@ impl ProductSumsTurbo {
         weight: F128,
         out_acc: &mut ProductAcc,
     ) {
-        let zero = _mm512_setzero_si512();
-        for pair_acc in s.acc.iter_mut() {
-            *pair_acc = [zero; WEIGHT_BYTES];
+        let n_active = self.matrices.len();
+        if n_active == 0 {
+            return;
         }
-
+        assert!(n_active <= MAX_BYTES && s.staged.len() >= STAGED_ZMM * n_active);
+        let zero = _mm512_setzero_si512();
         let split = unsafe { _mm256_loadu_si256(SPLIT_256.as_ptr().cast()) };
         let eval0: [__m512i; POINT_PAIRS] =
             std::array::from_fn(|p| unsafe { _mm512_loadu_si512(EVAL_PAIR[0][p].as_ptr().cast()) });
@@ -385,26 +397,12 @@ impl ProductSumsTurbo {
             std::array::from_fn(|p| unsafe { _mm512_loadu_si512(ONES_PAIR[p].as_ptr().cast()) });
         let bit_transpose = _mm512_set1_epi64(BIT_TRANSPOSE);
 
-        let stride = TILE_BYTES;
+        // Phase 1: stage all active lane bytes into compact `STAGED_ZMM × n_active` L2-hot buffer.
+        let stride = n_active;
         let mut values = [[[zero; POINT_PAIRS]; 8]; 5];
-        let mut tile_len = 0usize;
-        let mut tile_mat_start = 0usize;
+        let mut col_idx = 0usize;
 
         for &(y, zb, mask) in &self.row_bytes {
-            let need = mask.count_ones() as usize;
-            if tile_len + need > TILE_BYTES {
-                unsafe {
-                    self.accumulate_tile(
-                        &s.staged,
-                        stride,
-                        tile_len,
-                        &self.matrices[tile_mat_start..tile_mat_start + tile_len],
-                        &mut s.acc,
-                    );
-                }
-                tile_mat_start += tile_len;
-                tile_len = 0;
-            }
             let (y, zb) = (y as usize, zb as usize);
             for (x, lane) in values.iter_mut().enumerate() {
                 let base_pos = 64 * (x + 5 * y) + 8 * zb;
@@ -436,104 +434,95 @@ impl ProductSumsTurbo {
                     let w = interleave_planes_512(prod);
                     for j in 0..8 {
                         let col = _mm512_gf2p8affine_epi64_epi8::<0>(bit_transpose, w[j]);
-                        *unsafe { s.staged.get_unchecked_mut((8 * p + j) * stride + tile_len) } = col;
+                        *unsafe { s.staged.get_unchecked_mut((8 * p + j) * stride + col_idx) } = col;
                     }
                 }
-                tile_len += 1;
+                col_idx += 1;
             }
         }
-        if tile_len > 0 {
-            unsafe {
-                self.accumulate_tile(
-                    &s.staged,
-                    stride,
-                    tile_len,
-                    &self.matrices[tile_mat_start..tile_mat_start + tile_len],
-                    &mut s.acc,
-                );
-            }
-        }
+        debug_assert_eq!(col_idx, n_active);
 
-        // Fused 512-bit byte-plane transpose + unreduced Karatsuba weighted accumulation!
+        // Fused Phase 2 + Phase 3: accumulate across ALL `n_active` columns straight in ZMM registers
+        // (ZERO `s.acc` buffer, ZERO 20× load/store round-trips!) and Karatsuba-accumulate into `out_acc`.
         let [wl0, wl1] = weight.to_limbs();
         let w0 = _mm512_set1_epi64(wl0 as i64);
         let w1 = _mm512_set1_epi64(wl1 as i64);
         let ws = _mm512_set1_epi64((wl0 ^ wl1) as i64);
-        for (pair, pair_acc) in s.acc.iter().enumerate() {
-            let words0 = byte_planes_to_words_512(pair_acc[0..8].try_into().unwrap());
-            let words1 = byte_planes_to_words_512(pair_acc[8..16].try_into().unwrap());
-            let dst = &mut out_acc.lanes[8 * pair..8 * pair + 8];
-            for r in 0..8 {
-                let v0 = words0[r];
-                let v1 = words1[r];
-                let vs = _mm512_xor_si512(v0, v1);
-                let lane = &mut dst[r];
-                lane[0] = _mm512_xor_si512(lane[0], _mm512_clmulepi64_epi128::<0x00>(w0, v0));
-                lane[1] = _mm512_xor_si512(lane[1], _mm512_clmulepi64_epi128::<0x11>(w0, v0));
-                lane[2] = _mm512_xor_si512(lane[2], _mm512_clmulepi64_epi128::<0x00>(w1, v1));
-                lane[3] = _mm512_xor_si512(lane[3], _mm512_clmulepi64_epi128::<0x11>(w1, v1));
-                lane[4] = _mm512_xor_si512(lane[4], _mm512_clmulepi64_epi128::<0x00>(ws, vs));
-                lane[5] = _mm512_xor_si512(lane[5], _mm512_clmulepi64_epi128::<0x11>(ws, vs));
+        let matrices = &self.matrices;
+
+        for pair in (0..STAGED_ZMM).step_by(2) {
+            let row0 = unsafe { s.staged.as_ptr().add(pair * stride) };
+            let row1 = unsafe { s.staged.as_ptr().add((pair + 1) * stride) };
+            let (sums0_lo, sums1_lo) = unsafe { Self::accumulate_pair_half8(row0, row1, n_active, matrices, 0) };
+            let words0_p0 = byte_planes_to_words_512(&sums0_lo);
+            let words0_p1 = byte_planes_to_words_512(&sums1_lo);
+            let (sums0_hi, sums1_hi) = unsafe { Self::accumulate_pair_half8(row0, row1, n_active, matrices, 8) };
+            let words1_p0 = byte_planes_to_words_512(&sums0_hi);
+            let words1_p1 = byte_planes_to_words_512(&sums1_hi);
+
+            for (off, (words0, words1)) in [(0usize, (words0_p0, words1_p0)), (8usize, (words0_p1, words1_p1))] {
+                let dst = &mut out_acc.lanes[8 * pair + off..8 * pair + off + 8];
+                for r in 0..8 {
+                    let v0 = words0[r];
+                    let v1 = words1[r];
+                    let vs = _mm512_xor_si512(v0, v1);
+                    let lane = &mut dst[r];
+                    lane[0] = _mm512_xor_si512(lane[0], _mm512_clmulepi64_epi128::<0x00>(w0, v0));
+                    lane[1] = _mm512_xor_si512(lane[1], _mm512_clmulepi64_epi128::<0x11>(w0, v0));
+                    lane[2] = _mm512_xor_si512(lane[2], _mm512_clmulepi64_epi128::<0x00>(w1, v1));
+                    lane[3] = _mm512_xor_si512(lane[3], _mm512_clmulepi64_epi128::<0x11>(w1, v1));
+                    lane[4] = _mm512_xor_si512(lane[4], _mm512_clmulepi64_epi128::<0x00>(ws, vs));
+                    lane[5] = _mm512_xor_si512(lane[5], _mm512_clmulepi64_epi128::<0x11>(ws, vs));
+                }
             }
         }
     }
 
     #[inline]
     #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "gfni")]
-    unsafe fn accumulate_tile(
-        &self,
-        staged: &[__m512i],
-        stride: usize,
-        tile_len: usize,
+    unsafe fn accumulate_pair_half8(
+        row0: *const __m512i,
+        row1: *const __m512i,
+        n_active: usize,
         matrices: &[[u64; WEIGHT_BYTES]],
-        acc: &mut [[__m512i; WEIGHT_BYTES]; STAGED_ZMM],
-    ) {
-        // Paired 2-pair accumulation (b=0..8 then b=8..16): 16 ZMM accs + 4 c + 2 mv = 22 ZMMs (0 spills!),
-        // halving `vpbroadcastq` broadcasts from 76,800 -> 38,400 per block!
-        for pair in (0..STAGED_ZMM).step_by(2) {
-            let row0 = unsafe { staged.as_ptr().add(pair * stride) };
-            let row1 = unsafe { staged.as_ptr().add((pair + 1) * stride) };
-            for b_base in [0usize, 8usize] {
-                let mut sums0: [__m512i; 8] = std::array::from_fn(|k| acc[pair][b_base + k]);
-                let mut sums1: [__m512i; 8] = std::array::from_fn(|k| acc[pair + 1][b_base + k]);
-                let mut a = 0usize;
-                while a + 1 < tile_len {
-                    let c00 = unsafe { *row0.add(a) };
-                    let c01 = unsafe { *row0.add(a + 1) };
-                    let c10 = unsafe { *row1.add(a) };
-                    let c11 = unsafe { *row1.add(a + 1) };
-                    let m0 = &matrices[a];
-                    let m1 = &matrices[a + 1];
-                    for k in 0..8 {
-                        let b = b_base + k;
-                        let mv0 = _mm512_set1_epi64(m0[b] as i64);
-                        let mv1 = _mm512_set1_epi64(m1[b] as i64);
-                        let g00 = _mm512_gf2p8affine_epi64_epi8::<0>(c00, mv0);
-                        let g01 = _mm512_gf2p8affine_epi64_epi8::<0>(c01, mv1);
-                        sums0[k] = _mm512_ternarylogic_epi64::<0x96>(sums0[k], g00, g01);
-                        let g10 = _mm512_gf2p8affine_epi64_epi8::<0>(c10, mv0);
-                        let g11 = _mm512_gf2p8affine_epi64_epi8::<0>(c11, mv1);
-                        sums1[k] = _mm512_ternarylogic_epi64::<0x96>(sums1[k], g10, g11);
-                    }
-                    a += 2;
-                }
-                if a < tile_len {
-                    let c00 = unsafe { *row0.add(a) };
-                    let c10 = unsafe { *row1.add(a) };
-                    let m0 = &matrices[a];
-                    for k in 0..8 {
-                        let b = b_base + k;
-                        let mv0 = _mm512_set1_epi64(m0[b] as i64);
-                        sums0[k] = _mm512_xor_si512(sums0[k], _mm512_gf2p8affine_epi64_epi8::<0>(c00, mv0));
-                        sums1[k] = _mm512_xor_si512(sums1[k], _mm512_gf2p8affine_epi64_epi8::<0>(c10, mv0));
-                    }
-                }
-                for k in 0..8 {
-                    acc[pair][b_base + k] = sums0[k];
-                    acc[pair + 1][b_base + k] = sums1[k];
-                }
+        b_base: usize,
+    ) -> ([__m512i; 8], [__m512i; 8]) {
+        let zero = _mm512_setzero_si512();
+        let mut sums0 = [zero; 8];
+        let mut sums1 = [zero; 8];
+        let mut a = 0usize;
+        while a + 1 < n_active {
+            let c00 = unsafe { *row0.add(a) };
+            let c01 = unsafe { *row0.add(a + 1) };
+            let c10 = unsafe { *row1.add(a) };
+            let c11 = unsafe { *row1.add(a + 1) };
+            let m0 = &matrices[a];
+            let m1 = &matrices[a + 1];
+            for k in 0..8 {
+                let b = b_base + k;
+                let mv0 = _mm512_set1_epi64(m0[b] as i64);
+                let mv1 = _mm512_set1_epi64(m1[b] as i64);
+                let g00 = _mm512_gf2p8affine_epi64_epi8::<0>(c00, mv0);
+                let g01 = _mm512_gf2p8affine_epi64_epi8::<0>(c01, mv1);
+                sums0[k] = _mm512_ternarylogic_epi64::<0x96>(sums0[k], g00, g01);
+                let g10 = _mm512_gf2p8affine_epi64_epi8::<0>(c10, mv0);
+                let g11 = _mm512_gf2p8affine_epi64_epi8::<0>(c11, mv1);
+                sums1[k] = _mm512_ternarylogic_epi64::<0x96>(sums1[k], g10, g11);
+            }
+            a += 2;
+        }
+        if a < n_active {
+            let c00 = unsafe { *row0.add(a) };
+            let c10 = unsafe { *row1.add(a) };
+            let m0 = &matrices[a];
+            for k in 0..8 {
+                let b = b_base + k;
+                let mv0 = _mm512_set1_epi64(m0[b] as i64);
+                sums0[k] = _mm512_xor_si512(sums0[k], _mm512_gf2p8affine_epi64_epi8::<0>(c00, mv0));
+                sums1[k] = _mm512_xor_si512(sums1[k], _mm512_gf2p8affine_epi64_epi8::<0>(c10, mv0));
             }
         }
+        (sums0, sums1)
     }
 }
 
