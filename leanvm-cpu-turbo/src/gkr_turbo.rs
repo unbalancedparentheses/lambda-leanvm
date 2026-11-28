@@ -253,7 +253,14 @@ impl Scratch {
     pub fn new(shape: Shape) -> Self {
         let y_vars = (shape.n_log() - 4) + shape.seg_log();
         let rows = 1usize << (y_vars - SKIP);
-        let table = uninit_huge_vec(rows * ROW + rows * ROW / 2);
+        // Pass 1 folds 4→1 (`rows / 4`) whenever `m = 2 * n_blocks >= 4` (i.e. `rows >= 4`),
+        // saving 52.4 MiB at N_LOG=20 and 13.1 MiB at N_LOG=18 vs the old `rows / 2` over-allocation!
+        let dst_rows = if 2 * shape.n_blocks() >= 4 {
+            (rows / 4).max(1)
+        } else {
+            (rows / 2).max(1)
+        };
+        let table = uninit_huge_vec(rows * ROW + dst_rows * ROW);
         let pads = vec![0u64; ROW << shape.seg_log()];
         Self { table, pads }
     }
@@ -1105,4 +1112,28 @@ pub fn prove_gkr_turbo_with_scratch(
     bd.openings_ms = t.elapsed().as_secs_f64() * 1e3;
 
     (Openings { outputs, inputs }, bd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scratch_sizing_covers_pass0_and_pass1_for_all_shapes() {
+        for n_log in [10usize, 12, 14, 16] {
+            let shape = Shape::new(n_log, 12);
+            let scratch = Scratch::new(shape);
+            let m = 2 * shape.n_blocks();
+            let segments = 1usize << shape.seg_log();
+            let pass0_rows = m * segments;
+            let pass1_rows = if m >= 4 { (pass0_rows / 4).max(1) } else { (pass0_rows / 2).max(1) };
+            assert!(
+                scratch.table.len() >= (pass0_rows + pass1_rows) * ROW,
+                "Scratch too small for n_log={n_log}: {} < {}",
+                scratch.table.len(),
+                (pass0_rows + pass1_rows) * ROW
+            );
+            assert_eq!(scratch.pads.len(), ROW << shape.seg_log());
+        }
+    }
 }

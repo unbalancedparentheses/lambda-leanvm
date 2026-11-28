@@ -176,6 +176,7 @@ dependencies = [
  "fiat_shamir_prover",
  "isa",
  "leanvm-cpu-turbo",
+ "libc",
  "tracing",
  "verifier",
 ]

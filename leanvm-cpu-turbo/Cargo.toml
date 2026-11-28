@@ -20,6 +20,6 @@ libc = "0.2"
 [dev-dependencies]
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 opt-level = 3

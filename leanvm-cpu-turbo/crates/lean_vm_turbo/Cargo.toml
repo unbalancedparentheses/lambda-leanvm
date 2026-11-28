@@ -15,4 +15,5 @@ parallel = { package = "experimental_parallel", path = "../../../repos/leanVM/cr
 primitives = { package = "experimental_primitives", path = "../../../repos/leanVM/crates/experimental_prover/primitives" }
 pcs = { package = "experimental_pcs", path = "../../../repos/leanVM/crates/experimental_prover/pcs" }
 keccak_gkr = { package = "experimental_keccak_gkr", path = "../../../repos/leanVM/crates/experimental_prover/keccak_gkr" }
+libc = "0.2"
 tracing = "0.1.26"

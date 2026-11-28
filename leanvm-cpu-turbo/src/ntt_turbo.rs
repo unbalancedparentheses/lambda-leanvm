@@ -1087,18 +1087,22 @@ pub fn encode_interleaved_reusing(
         let stream_lines = num_ntts.is_multiple_of(8) && total_words >= (1 << 20);
         let piece = if stream_lines { 8 } else { num_ntts };
 
-        // Batch 8 consecutive `t`s (`8 * num_ntts` contiguous writes per `(blk, i)`) when it fits in L2
-        // so streaming stores emit 2 KiB contiguous bursts instead of 256 B 1-MiB-strided scatters!
-        const BATCH_T: usize = 8;
-        if from_msg && step >= BATCH_T && BATCH_T * group_len <= (1 << 15) {
-            let batch_len = BATCH_T * group_len;
-            parallel::for_each_chunk(step / BATCH_T, |lo, hi| {
+        // Batch consecutive `t`s (`batch_t ∈ {8, 4, 2}` fitting in L2 `<= 256 KiB` stage + `256 KiB` scratch)
+        // so L1_commit (`num_ntts=32, g=8, group_len=8192`) gets `batch_t = 4` (1 KiB contiguous NT bursts
+        // and 4× fewer `run_layers` calls instead of 256 B strided scatters!).
+        let batch_t = [8usize, 4, 2]
+            .into_iter()
+            .find(|&b| step >= b && step.is_multiple_of(b) && b * group_len <= (1 << 15))
+            .unwrap_or(1);
+        if from_msg && batch_t >= 2 {
+            let batch_len = batch_t * group_len;
+            parallel::for_each_chunk(step / batch_t, |lo, hi| {
                 with_scratch(2 * batch_len, |all| {
                     let (stage, scratch) = all.split_at_mut(batch_len);
                     let stream = stream_lines.then(Stream::new);
-                    let row_stride = BATCH_T * num_ntts;
+                    let row_stride = batch_t * num_ntts;
                     for bt in lo..hi {
-                        let t0 = bt * BATCH_T;
+                        let t0 = bt * batch_t;
                         for (i, dst_r) in stage.chunks_exact_mut(row_stride).enumerate() {
                             dst_r.copy_from_slice(&msg[(t0 + i * step) * num_ntts..][..row_stride]);
                         }

@@ -1,10 +1,14 @@
 # Live Isolated 9950X CPU Head-to-Head Benchmark Report (Zero Extrapolations)
 
-**Date:** 2026-11-28 (M8 clean idle baseline + M9 `CLOCK_THREAD_CPUTIME_ID` kernel wins & verified Peak RSS; see [`notes/track1-cpu-turbo-m9.md`](track1-cpu-turbo-m9.md))  
+**Date:** 2026-11-28 (M10 clean-idle verified! See [`notes/track1-cpu-turbo-m10.md`](track1-cpu-turbo-m10.md))  
 **Machine:** AMD Ryzen 9 9950X (16-core / 32-thread Zen 5, AVX-512 + `GFNI` + `VPCLMULQDQ` + `VBMI`, dual 32 MiB CCD L3, 123 GiB DDR5), **CPU-only**.  
 **Rule:** Every single number below is **directly measured live on this exact 9950X** — **zero extrapolations, zero M4 Max scaling, zero projections**. All systems use **strictly standard 24-round Ethereum Keccak-$f[1600]$**.
 
-> **Milestone 9 Update (`leanvm-cpu-turbo`):** Landed `1.53×` faster `SkipScratch` (`33,461 → 21,880 ns/blk`), `1.15×` faster `RowMapsF128::rows_scaled_quad` (`7,088 → 6,163 ns/blk`), `~1.12×` zero-`s.acc` `ProductSumsTurbo`, zero-UB `MaybeUninit` `Bus leaves` padding-skip, `AIR BaseLeft`, local turbo `cpu/execute.rs`, and paired `pcs_turbo` (`0` byte diffs across all 8 workloads, verified Peak RSS: `3.17 GiB` Rate `1/2`, `2.70 GiB` Rate `1/4`, `3.97 GiB` `N_LOG=20`). Wall-clock rows below keep the clean-idle M8 measurements until external host processes finish for a clean-idle M9 wall-clock pass.
+> **Milestone 10 Clean-Idle Records (`leanvm-cpu-turbo`, `0` Verifier Changes, `0` Byte Diffs Cold & Warm):**
+> - **2-CCD Concurrent `11,200`-sig Rate `1/2` Tree (`CONCURRENT_LEAVES=2`):** **`4.444 s` (`2,520.1 sigs/s` — `1.19×` faster than EF `5.266 s` warm / `1.43×` vs EF `6.359 s` `leanvm-bench`!)** (`8` leaves in `3.909 s` = `2,865.4 sigs/s` + `8→1` rec `0.536 s`).
+> - **2-CCD Concurrent `11,200`-sig Rate `1/4` Tree (`CONCURRENT_LEAVES=2`):** **`5.071 s` (`2,208.6 sigs/s`) paired / `5.166 s` (`2,167.9 sigs/s`) iso** (`1.11×–1.13×` vs EF `5.712 s`).
+> - **Sequential Single-Leaf & `8→1` Rec:** Rate `1/2` leaf **`498.3 ms` (`484.5 ms` VM = `2,809 sigs/s`, `512.0 ms` cold = `2.58×` EF, `3.16 GiB` = `1.30×`↓)**, `8→1` rec **`528.3 ms` (`505.3 ms` VM)**; Rate `1/4` leaf **`610.1 ms` (`591.9 ms` VM, `2.66 GiB` NEW LOWEST RSS = `1.22×`↓)**, `8→1` rec **`462.6 ms` (`432.4 ms` VM, `-26.9 ms` vs M8!)**.
+> - **Standalone Keccak:** **`N_LOG=14` `19.5 ms` (`1.41×`, first sub-20 ms!)**, `N_LOG=16` `59.8 ms` (`1.18×`), `N_LOG=18` `223.5 ms` (`1.21×`, `1.16 GiB` = `1.61×`↓), `N_LOG=20` **`800.4 ms` paired (`1.30×`) / `804.8 ms` iso (`1.18×`, `3.97 GiB` = `1.83×`↓)**.
 
 ---
 

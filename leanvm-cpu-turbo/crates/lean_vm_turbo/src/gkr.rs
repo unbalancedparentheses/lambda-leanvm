@@ -977,7 +977,13 @@ fn fold_and_message(
                 std::mem::swap(&mut tree.groups, &mut tree.spare);
                 tree.values = Vec::new();
                 tree.base_values = None;
-                tree.init_groups = None;
+                // Recycle already-faulted THP `init_groups` (`240 MiB` × 2 on `layer=2`, `60 MiB` × 2 on `layer=4`)
+                // directly into `tree.spare` instead of dropping it and re-faulting `150 MiB` on Round 1!
+                if let Some(ig) = tree.init_groups.take()
+                    && ig.capacity() > tree.spare.capacity()
+                {
+                    tree.spare = ig;
+                }
                 tree.init_base_groups = None;
                 tree.logical_rows /= 2;
                 tree.ones = coarsen(&tree.ones, 1);
@@ -1742,6 +1748,13 @@ mod vertical {
                     let mut message = Message4::new(eq, first);
                     for g in first..end {
                         if !advance_covered(ones, &mut cursor, 16 * g, 16 * g + 16) {
+                            if g + 2 < end {
+                                unsafe {
+                                    let pf = groups.as_ptr().add(g + 2).cast::<i8>();
+                                    _mm_prefetch(pf, _MM_HINT_T0);
+                                    _mm_prefetch(pf.add(512), _MM_HINT_T0);
+                                }
+                            }
                             message.add(g, unsafe { groups.get_unchecked(g).assume_init_ref() });
                         }
                     }
@@ -1751,6 +1764,11 @@ mod vertical {
                     let mut message = MessageBase4::new(eq, first);
                     for g in first..end {
                         if !advance_covered(ones, &mut cursor, 16 * g, 16 * g + 16) {
+                            if g + 2 < end {
+                                unsafe {
+                                    _mm_prefetch(groups.as_ptr().add(g + 2).cast::<i8>(), _MM_HINT_T0);
+                                }
+                            }
                             message.add_base(g, unsafe { groups.get_unchecked(g).assume_init_ref() });
                         }
                     }
@@ -1843,6 +1861,13 @@ mod vertical {
                     for g in first..end {
                         if advance_covered(ones_out, &mut cur_out, 16 * g, 16 * g + 16) {
                             continue;
+                        }
+                        if 2 * g + 3 < glen {
+                            unsafe {
+                                let pf = groups.as_ptr().add(2 * g + 2).cast::<i8>();
+                                _mm_prefetch(pf, _MM_HINT_T0);
+                                _mm_prefetch(pf.add(1024), _MM_HINT_T0);
+                            }
                         }
                         let a: &Group = if 2 * g >= glen
                             || advance_covered(ones_in, &mut cur_in, 32 * g, 32 * g + 16)
