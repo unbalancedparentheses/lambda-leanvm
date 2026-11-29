@@ -7,7 +7,7 @@ package «leanvm-hdl» where
     ⟨`autoImplicit, false⟩
   ]
 
--- Clean-sheet formally verified Lean 4 HDL (zero Sparkle dependency)
+-- Clean-sheet formally verified Lean 4 HDL
 require «lambda-hdl» from "../repos/lambda-hdl"
 
 @[default_target]

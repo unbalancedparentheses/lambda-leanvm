@@ -22,7 +22,7 @@ All crates link directly against untouched `repos/leanVM/` (`verifier`, `isa`, `
 
 ## 2. Verified Hardware RTL (`leanvm-hdl/`, Built on `lambda-hdl`)
 
-Clean-sheet Lean 4 deeply-embedded hardware RTL (`HExpr`/`HRule`/`HModule`, **zero Sparkle dependency**) synced to our M16 prover architecture:
+Clean-sheet Lean 4 deeply-embedded hardware RTL (`HExpr`/`HRule`/`HModule`, built on `lambda-hdl`) synced to our M16 prover architecture:
 
 | Module (`leanvm-hdl/LeanVMHDL/`) | Mirrors CPU Prover Stage | Hardware Architecture & M16 Sync |
 | :--- | :--- | :--- |

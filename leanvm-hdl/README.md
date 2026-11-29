@@ -1,6 +1,6 @@
 # `leanvm-hdl` — Formally Verified `lambda-hdl` FPGA/ASIC Prover RTL for `leanVM`
 
-Clean-sheet, deeply-embedded Lean 4 hardware RTL built on **[`lambda-hdl`](https://github.com/unbalancedparentheses/lambda-hdl)** (**zero Sparkle dependency**, zero `MetaM` scraping, zero `sorry`) and **synced directly to our M16 `leanvm-cpu-turbo` architecture** for Ethereum Foundation's `leanVM` (strictly standard 24-round Ethereum Keccak-$f[1600]$).
+Clean-sheet, deeply-embedded Lean 4 hardware RTL built on **[`lambda-hdl`](https://github.com/unbalancedparentheses/lambda-hdl)** (zero `MetaM` scraping, zero `sorry`) and **synced directly to our M16 `leanvm-cpu-turbo` architecture** for Ethereum Foundation's `leanVM` (strictly standard 24-round Ethereum Keccak-$f[1600]$).
 
 ---
 

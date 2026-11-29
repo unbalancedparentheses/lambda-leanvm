@@ -1,11 +1,11 @@
 # `lambda-leanvm` — Faster `leanVM` CPU Proving & Verified `lambda-hdl` FPGA/ASIC RTL (Zero Verifier Changes)
 
-Drop-in CPU prover optimizations and clean-sheet Lean 4–verified FPGA/ASIC hardware RTL (built on **[`lambda-hdl`](https://github.com/unbalancedparentheses/lambda-hdl)**, zero Sparkle dependency) for Ethereum Foundation's **`leanVM`** (strictly standard 24-round Ethereum Keccak-$f[1600]$), with **ZERO changes to EF's verifier or protocol**:
+Drop-in CPU prover optimizations and clean-sheet Lean 4–verified FPGA/ASIC hardware RTL (built on **[`lambda-hdl`](https://github.com/unbalancedparentheses/lambda-hdl)**) for Ethereum Foundation's **`leanVM`** (strictly standard 24-round Ethereum Keccak-$f[1600]$), with **ZERO changes to EF's verifier or protocol**:
 
 - **`repos/leanVM/` is 100% untouched** (read-only reference).
 - **100% bit-for-bit identical proofs (`turbo_proof.to_bytes() == ef_proof.to_bytes()`, `0` byte differences)** verified by EF's unmodified `aggregation::verify` and `verifier::verify_keccak_batch` on both cold and warm runs.
 - **Cross-platform CPU-only:** native AVX-512 fast paths + clean portable fallbacks for Intel AVX2 (`x86-64-v3`) and macOS (Apple Silicon & Intel Mac), passing `cargo clippy --workspace --all-targets -- -D warnings` with zero warnings.
-- **M16-Synced Verified FPGA/ASIC RTL (`leanvm-hdl/`):** zero external Sparkle dependency; Lean 4 kernel-checked proofs + cycle-accurate simulation + Z3 BMC & Unbounded $k$-Induction + CIRCT `firtool` + Verilator + Yosys XC7 synthesis.
+- **M16-Synced Verified FPGA/ASIC RTL (`leanvm-hdl/`):** deeply-embedded Lean 4 hardware RTL (`0` `sorry`) + cycle-accurate simulation + Z3 BMC & Unbounded $k$-Induction + CIRCT `firtool` + Verilator + Yosys XC7 synthesis.
 
 ---
 
@@ -63,7 +63,7 @@ A single `8→1` `leanXMSS` tree moves **`~82.5 GiB`** through DRAM (~50% memory
 
 ## 3. Formally Verified FPGA/ASIC Prover RTL ([`leanvm-hdl/`](leanvm-hdl/), Built on `lambda-hdl`)
 
-Clean-sheet, deeply-embedded Lean 4 hardware RTL built on **[`lambda-hdl`](https://github.com/unbalancedparentheses/lambda-hdl)** (**zero Sparkle dependency**, zero `sorry`) and **synced directly to our M16 CPU prover architecture**:
+Clean-sheet, deeply-embedded Lean 4 hardware RTL built on **[`lambda-hdl`](https://github.com/unbalancedparentheses/lambda-hdl)** (`0` `sorry`) and **synced directly to our M16 CPU prover architecture**:
 
 | Unit | File | Mirrors M16 CPU Stage | Verification Status |
 | :--- | :--- | :--- | :--- |

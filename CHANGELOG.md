@@ -4,11 +4,11 @@ Chronological log of verified CPU prover (`leanvm-cpu-turbo`) and formally verif
 
 ---
 
-## 2026-11-29 — Repo Polish & Full Migration from Sparkle to `lambda-hdl` (`leanvm-hdl/`)
+## 2026-11-29 — Repo Polish & Verified `lambda-hdl` FPGA/ASIC RTL (`leanvm-hdl/`)
 
-- **Migrated FPGA/ASIC RTL from `Verilean/sparkle` (`leanvm-sparkle/`) to our clean-sheet [`lambda-hdl`](https://github.com/unbalancedparentheses/lambda-hdl) (`leanvm-hdl/`):**
-  - Removed all dependency on `Verilean/sparkle` (zero external Sparkle/MetaM macros).
-  - Synced the Lean 4 deeply-embedded hardware RTL (`HExpr` / `HRule` / `HModule`) directly to our **M16 CPU prover architecture**:
+- **Built M16-synced FPGA/ASIC RTL in [`leanvm-hdl/`](leanvm-hdl/) on our clean-sheet [`lambda-hdl`](https://github.com/unbalancedparentheses/lambda-hdl):**
+  - Pure Lean 4 deeply-embedded hardware RTL (`HExpr` / `HRule` / `HModule`, zero `sorry`, zero external HDL dependencies).
+  - Synced directly to our **M16 CPU prover architecture**:
     - `FieldTower`: `GF(2^64)` & `GF(2^128)` Karatsuba multipliers + **unreduced bilinear accumulator** (`-67%` reductions).
     - `AffineGFNI`: `GF2P8AFFINE`, 6-pt RMFE pack product, **exact char-2 3-product Cyclic-5 `quad_sums`** (`-20%` `E`-muls), and compact `SkipEval` unit.
     - `KeccakPipe`: 24-stage pipelined Keccak-$f[1600]$ (`1 perm/cycle`) with **`K=3` sparse witness taps** (`r = 0,3,6,9,12,15,18,21`) and **branchless `rw56_pad8` / `rw32_pad0` Merkle leaf absorber**.
