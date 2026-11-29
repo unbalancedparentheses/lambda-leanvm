@@ -24,7 +24,7 @@ fn best<R>(n: usize, mut f: impl FnMut() -> R) -> f64 {
 }
 
 /// Run `f` on `threads` threads at QoS `class` (0x21 interactive: performance cores; 0x11 utility: efficiency).
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "sha3"))]
 fn on_qos(class: u32, threads: usize, f: impl Fn() + Sync) -> f64 {
     unsafe extern "C" {
         fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
@@ -42,7 +42,7 @@ fn on_qos(class: u32, threads: usize, f: impl Fn() + Sync) -> f64 {
 }
 
 fn main() {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", target_feature = "sha3"))]
     if std::env::var("ECORE").is_ok() {
         use leanvm_cpu_turbo::keccak_neon as k;
         let per = 1usize << 16;
@@ -89,7 +89,7 @@ fn main() {
         (0..n).map(|s| core::array::from_fn(|i| (i * 7 + s) as u64)).collect();
     let t = best(5, || primitives::hash::keccak_f_many(&mut states));
     println!("EF keccak_f_many 1T: {:.1} ns/perm", t * 1e9 / n as f64);
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "sha3"))]
     {
         let t = best(5, || leanvm_cpu_turbo::keccak_neon::keccak_f_many(&mut states));
         println!("XAR keccak_f_many 1T: {:.1} ns/perm", t * 1e9 / n as f64);

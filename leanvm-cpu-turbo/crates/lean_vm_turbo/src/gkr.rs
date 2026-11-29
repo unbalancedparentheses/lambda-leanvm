@@ -1942,7 +1942,7 @@ mod vertical {
         let dst: [parallel::SendPtr<MaybeUninit<Group>>; N_BUS_TREES] = std::array::from_fn(|t| {
             let out = &mut *outs[t];
             if out.capacity() < n_out[t] {
-                *out = Vec::new();
+                drop(std::mem::take(out)); // free the old buffer before allocating the larger one
                 *out = leanvm_cpu_turbo::huge::uninit_huge_vec(n_out[t]);
             } else {
                 unsafe { out.set_len(n_out[t]) };
@@ -2754,7 +2754,7 @@ mod vertical {
         let dst: [parallel::SendPtr<MaybeUninit<Group>>; N_BUS_TREES] = std::array::from_fn(|t| {
             let out = &mut *outs[t];
             if out.capacity() < n_out[t] {
-                *out = Vec::new();
+                drop(std::mem::take(out)); // free the old buffer before allocating the larger one
                 *out = leanvm_cpu_turbo::huge::uninit_huge_vec(n_out[t]);
             } else {
                 unsafe { out.set_len(n_out[t]) };
@@ -2867,7 +2867,7 @@ mod vertical {
         let dst: [parallel::SendPtr<MaybeUninit<Group>>; N_BUS_TREES] = std::array::from_fn(|t| {
             let out = &mut *outs[t];
             if out.capacity() < n_out[t] {
-                *out = Vec::new();
+                drop(std::mem::take(out)); // free the old buffer before allocating the larger one
                 *out = leanvm_cpu_turbo::huge::uninit_huge_vec(n_out[t]);
             } else {
                 unsafe { out.set_len(n_out[t]) };
@@ -2946,7 +2946,7 @@ mod vertical {
         let dst: [parallel::SendPtr<MaybeUninit<Group>>; N_BUS_TREES] = std::array::from_fn(|t| {
             let out = &mut *outs[t];
             if out.capacity() < n_out[t] {
-                *out = Vec::new();
+                drop(std::mem::take(out)); // free the old buffer before allocating the larger one
                 *out = leanvm_cpu_turbo::huge::uninit_huge_vec(n_out[t]);
             } else {
                 unsafe { out.set_len(n_out[t]) };
