@@ -9,6 +9,7 @@ allocator = { path = "../../../repos/leanVM/crates/allocator" }
 aggregation = { path = "../../../repos/leanVM/crates/aggregation", features = ["signers-cache"] }
 experimental_lean_vm_core = { path = "../../../repos/leanVM/crates/experimental_prover/lean_vm_core" }
 isa = { path = "../../../repos/leanVM/crates/isa" }
+keccak256 = { path = "../../../repos/leanVM/crates/keccak256" }
 verifier = { path = "../../../repos/leanVM/crates/verifier" }
 fiat_shamir = { package = "fiat_shamir_prover", path = "../../../repos/leanVM/crates/fiat_shamir_prover" }
 parallel = { package = "experimental_parallel", path = "../../../repos/leanVM/crates/experimental_prover/parallel" }

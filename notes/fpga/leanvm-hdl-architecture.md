@@ -18,21 +18,21 @@ Verified hardware architecture report for [`leanvm-hdl/`](../../leanvm-hdl/), bu
 
 ---
 
-## 2. Live Measured Xilinx XC7 FPGA Synthesis Ledger (Yosys 0.71, `0` Latches, `0` Problems)
+## 2. Live Measured FPGA Synthesis (Xilinx XC7) & Post-Route P&R (Lattice ECP5-85F)
 
-| Module | XC7 LCs (LUTs) | FFs (`FDRE`) | Hard Blocks | Latches | Backend LEC (`Direct SV ≡ firtool SV`) |
-| :--- | ---: | ---: | :--- | :---: | :---: |
-| `GF2P8Affine` | `32` (`48` LUTs) | `8` | — | `0` | **PASS** (4-cyc SAT miter) |
-| `GF2P8Mul` | `39` (`45` LUTs) | `8` | — | `0` | **PASS** + 1-bit mutant **REJECTED** |
-| `BusGridEvalX` (0 CLMULs) | `256` (`384` LUTs) | `384` | — | `0` | **PASS** (4-cyc SAT miter) |
-| `SkipEvalGFNI` (8-lane) | `320` (`448` LUTs) | `64` | — | `0` | **PASS** (4-cyc SAT miter) |
-| `MulKPipe` (64×64 Karatsuba) | `1,318` (`1,715` LUTs) | `128` | — | `0` | Verified via Lean + CIRCT `firtool` |
-| `LeanVMStreamCtrl` (FSM) | `40` (`45` LUTs) | `47` | `8 CARRY4` | `0` | **PASS** + Z3 BMC & $k$-Ind `unsat` |
-| `LeanVMAxiHbmShell` | `32` (`35` LUTs) | `35` | **`2 × RAMB36E1`**, `8 CARRY4` | `0` | Z3 BMC & $k$-Ind `unsat` |
+| Module | XC7 LCs (LUTs) | XC7 FFs / BRAM | ECP5-85F Routed (`TRELLIS_COMB` / `FF` / `DP16KD`) | ECP5-85F Post-Route **Fmax** | Backend & Gate-Level LEC |
+| :--- | ---: | :--- | :--- | ---: | :--- |
+| `GF2P8Affine` | `32` (`48` LUTs) | `8` `FDRE` | `57` / `8` / `0` | 1-cyc input→FF | RTL LEC + **Gate-Level LEC PASS** |
+| `GF2P8Mul` | `39` (`45` LUTs) | `8` `FDRE` | `76` / `8` / `0` | 1-cyc input→FF | RTL LEC + **Gate-Level LEC PASS** + mutant **REJECTED** |
+| `BusGridEvalX` (0 CLMULs) | `256` (`384` LUTs) | `384` `FDRE` | `405` / `384` / `0` | 1-cyc input→FF | RTL LEC + **Gate-Level LEC PASS** |
+| `SkipEvalGFNI` (8-lane) | `320` (`448` LUTs) | `64` `FDRE` | `936` / `64` / `0` | **`363.37 MHz`** | RTL LEC + **Gate-Level LEC PASS** |
+| `MulKPipe` (64×64 Karatsuba) | `1,318` (`1,715` LUTs) | `128` `FDRE` | `1,981` / `128` / `0` (`2%` ECP5-85F) | 2-stage pipe | Lean `K_VECTORS` + CIRCT `firtool` |
+| `LeanVMStreamCtrl` (FSM) | `40` (`45` LUTs) | `47` `FDRE`, `8 CARRY4` | `108` / `47` / `0` | **`136.00 MHz`** | RTL LEC + **Gate-Level LEC PASS** + Z3 BMC & $k$-Ind `unsat` |
+| `LeanVMAxiHbmShell` | `32` (`35` LUTs) | `35` `FDRE`, **`2 × RAMB36E1`** | `238` / `301` / **`4 × DP16KD`** | **`208.94 MHz`** | Z3 BMC & $k$-Ind `unsat` |
 
 ---
 
-## 3. Complete Formal & Co-Simulation Verification Summary (`make -C leanvm-hdl all`)
+## 3. Complete Formal, Post-Route & Live-Proof Verification Summary (`make -C leanvm-hdl all live_crosscheck`)
 
 - **Pure Lean 4.32.1 Kernel Axiom Audit (`make audit`)**: **`17/17` theorems** verified with **`[propext, Quot.sound]` ONLY** (`0` `sorryAx`, `0` `bv_decide`, `0` `ofReduceBool`, `0` `trustCompiler`).
 - **Lean Cycle-Accurate Simulations (`lake exe leanvm-hdl-gen`)**: **`9/9` PASS** bit-exact against EF `repos/leanVM` vectors (including `MerkleLeafHashCore` `rw56_pad8`/`rw32_pad0` and autonomous 2-element `syncBRAM → FoldedStackL0 → syncBRAM` batch execution on `LeanVMHbmProverTop`).
@@ -42,8 +42,14 @@ Verified hardware architecture report for [`leanvm-hdl/`](../../leanvm-hdl/), bu
   - `KeccakK3WitnessCore` (BMC depth 28 + Unbounded $k$-Induction) → **`unsat`**
   - `LeanVMAxiHbmShell` (BMC depth 12 + Unbounded $k$-Induction) → **`unsat`**
   - `LeanVMStreamCtrl` (BMC depth 16 + Unbounded $k$-Induction) → **`unsat`**
-- **Non-Vacuous Yosys Backend LEC (`6/6` PASS + `1/1` Mutant Rejected)**:
-  - `Direct SV ≡ CIRCT firtool SV` proved via 4-cycle pure-I/O SAT miter on `GF2P8Affine`, `GF2P8Mul`, `BusGridEvalX`, `SkipEvalGFNI`, `MerkleLeafAbsorber`, `LeanVMStreamCtrl`; 1-bit inverted `GF2P8Mul_mutant.sv` cleanly **REJECTED**.
-- **3-Way Co-Simulation (`Lean == C++17 CppSim == Verilator 5.054 SystemVerilog RTL`)**:
-  - `LeanVMProverTile` (Modes `0..3`), `MerkleLeafHashCore` (`rw56_pad8` & `rw32_pad0`), and `LeanVMHbmProverTop` (autonomous planar `syncBRAM` batch) — **100% bit-exact PASS**.
+- **Non-Vacuous Yosys RTL & Gate-Level LEC (`6/6` RTL LEC + `5/5` Gate-Level LEC + `1/1` Mutant Rejected)**:
+  - `Direct SV ≡ CIRCT firtool SV` proved via 4-cycle pure-I/O SAT miter on 6 designs; 1-bit inverted `GF2P8Mul_mutant.sv` cleanly **REJECTED**.
+  - `RTL SV ≡ Yosys synth_ecp5 Gate Netlist` proved via 4-cycle SAT miter across 5 designs + real `nextpnr-ecp5 --85k` post-route timing (`363.37 MHz` `SkipEvalGFNI`, `208.94 MHz` `LeanVMAxiHbmShell`, `136.00 MHz` `LeanVMStreamCtrl`).
+- **Live EF `leanXMSS` Rust Proof ↔ C++17 `CppSim` ↔ Verilator 5.054 RTL Co-Verification (`make live_crosscheck`, `576/576` PASS, `0` bit diffs):**
+  - Proved a live `leanXMSS` batch (`64` sigs, `243,700 B`, `0` byte diffs vs. EF `ExperimentalProver`) and streamed **576 live EF Rust vectors** autonomously through `LeanVMHbmProverTop` & `MerkleLeafHashCore`:
+    - `Mode0 AdditiveNTTButterfly`: **`128/128`** bit-exact (`132` cycles = `1/cyc` steady-state)
+    - `Mode1 M13 FoldedStackL0`: **`128/128`** bit-exact (`135` cycles = `1/cyc` steady-state)
+    - `Mode2 M12/13 BusFold4To1`: **`128/128`** bit-exact (`133` cycles = `1/cyc` steady-state)
+    - `Mode3 M5-13 Cyclic5Quad3`: **`128/128`** bit-exact (`133` cycles = `1/cyc` steady-state)
+    - `M16 MerkleLeafHashCore`: **`64/64`** leaves bit-exact (`32` `rw56_pad8` L0 + `32` `rw32_pad0` WHIR `L1..L4`, `8` `K=3` taps/leaf)
 - **Zero-Toolchain Python Golden Suite (`scripts/verify_models.py`)**: ALL UNITS PASS.

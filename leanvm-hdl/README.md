@@ -26,11 +26,14 @@ Clean-sheet, deeply-embedded Lean 4 hardware RTL built on **[`lambda-hdl`](https
 # 1. Zero-toolchain bit-exact Python golden verification (runs in <1s, also in CI)
 python3 scripts/verify_models.py
 
-# 2. Full flow: Lean 4 build + 17-theorem pure axiom audit + 9 Lean sims + 6 Z3 BMC/k-Ind proofs
-#    + 20 CIRCT firtool lowerings + 6 Yosys Backend LEC proofs (+ mutant rejection)
+# 2. Full hardware flow: Lean 4 build + 17-thm pure axiom audit + 9 Lean sims + 6 Z3 BMC/k-Ind proofs
+#    + 20 CIRCT firtool lowerings + 6 RTL LEC + 5 ECP5 Gate-Level LEC + nextpnr-ecp5 post-route Fmax
 #    + 3-way CppSim == Verilator batch co-simulation + Yosys Xilinx XC7 synthesis
 # (Bootstrap ../repos/lambda-hdl first via `../scripts/setup.sh --hdl`)
 nix develop ../repos/lambda-hdl --command make all
+
+# 3. Live EF leanXMSS Rust proof -> 576 live vectors -> CppSim == Verilator RTL cross-check (0 bit diffs)
+nix develop ../repos/lambda-hdl --command make live_crosscheck
 ```
 
 See [`../notes/fpga/leanvm-hdl-architecture.md`](../notes/fpga/leanvm-hdl-architecture.md) for the complete Yosys XC7 PPA table and verification ledger.

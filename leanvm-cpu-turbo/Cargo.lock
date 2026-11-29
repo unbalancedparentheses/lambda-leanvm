@@ -175,6 +175,7 @@ dependencies = [
  "experimental_primitives",
  "fiat_shamir_prover",
  "isa",
+ "keccak256",
  "leanvm-cpu-turbo",
  "libc",
  "tracing",

@@ -1,4 +1,4 @@
-.PHONY: all pycheck build audit gen z3 firtool lec cppsim cosim yosys clean
+.PHONY: all pycheck build audit gen z3 firtool lec cppsim cosim yosys pnr live_crosscheck clean
 
 DESIGNS := MulKPipe MulEPipe UnreducedEAccPipe GF2P8Affine GF2P8Mul RMFEPackProduct \
            Cyclic5Quad3 SkipEvalGFNI KeccakRoundStage KeccakK3WitnessCore MerkleLeafAbsorber \
@@ -6,8 +6,10 @@ DESIGNS := MulKPipe MulEPipe UnreducedEAccPipe GF2P8Affine GF2P8Mul RMFEPackProd
            LeanVMStreamCtrl LeanVMProverTile LeanVMAxiHbmShell LeanVMHbmProverTop
 
 LEC_DESIGNS := GF2P8Affine GF2P8Mul BusGridEvalX SkipEvalGFNI MerkleLeafAbsorber LeanVMStreamCtrl
+PNR_GATE_LEC := GF2P8Affine GF2P8Mul BusGridEvalX SkipEvalGFNI LeanVMStreamCtrl
+PNR_ONLY := MulKPipe LeanVMAxiHbmShell
 
-all: pycheck build audit gen z3 firtool lec cppsim cosim yosys
+all: pycheck build audit gen z3 firtool lec cppsim cosim yosys pnr
 
 pycheck:
 	python3 scripts/verify_models.py
@@ -84,6 +86,33 @@ yosys: firtool
 	  echo "=== YOSYS XC7: $$d ==="; \
 	  yosys -p "read_verilog -sv -DSYNTHESIS gen/$$d.sv; synth_xilinx -family xc7 -top $$d; stat" 2>&1 | awk "/=== $$d ===/,/End of script/"; \
 	done
+
+pnr: gen
+	@echo "=== Post-Synthesis Gate-Level LEC (RTL === synth_ecp5 Netlist) & Real Lattice ECP5-85F Post-Route P&R ==="
+	@set -e; for d in $(PNR_GATE_LEC); do \
+	  yosys -q -p "read_verilog -sv -DSYNTHESIS gen/$$d.sv; synth_ecp5 -top $$d -json gen/$${d}_ecp5.json; write_verilog -noattr gen/$${d}_ecp5_gates.v"; \
+	  yosys -q -p "read_verilog -sv -DSYNTHESIS gen/$$d.sv; prep -top $$d; memory_map; flatten; rename $$d gold; design -stash gold; read_verilog +/ecp5/cells_sim.v; read_verilog gen/$${d}_ecp5_gates.v; hierarchy -top $$d; proc; memory_map; flatten; opt; rename $$d gate; design -copy-from gold -as gold gold; miter -equiv -flatten -make_assert -ignore_gold_x gold gate miter; hierarchy -top miter; sat -verify -prove-asserts -prove-skip 1 -seq 4 -set-init-zero -set-at 1 in_reset 1 -set-at 2 in_reset 0 miter"; \
+	  echo "  [GATE-LEC PASS] RTL gen/$$d.sv === Post-synth_ecp5 Gate Netlist (4-cycle SAT miter!)"; \
+	  nextpnr-ecp5 --85k --package CABGA381 --json gen/$${d}_ecp5.json --out-of-context --freq 100 2>&1 | grep -E "Max frequency for clock|TRELLIS_COMB|TRELLIS_FF|DP16KD" | sed "s/^/  [$$d] /"; \
+	done
+	@set -e; for d in $(PNR_ONLY); do \
+	  yosys -q -p "read_verilog -sv -DSYNTHESIS gen/$$d.sv; synth_ecp5 -top $$d -json gen/$${d}_ecp5.json"; \
+	  nextpnr-ecp5 --85k --package CABGA381 --json gen/$${d}_ecp5.json --out-of-context --freq 100 2>&1 | grep -E "Max frequency for clock|TRELLIS_COMB|TRELLIS_FF|DP16KD" | sed "s/^/  [$$d] /"; \
+	done
+
+live_crosscheck: cosim
+	@echo "=== Live Rust leanXMSS Proof -> CppSim == Verilator RTL Cross-Check (576 live EF vectors) ==="
+	(cd ../leanvm-cpu-turbo && cargo run --release -p lean_vm_turbo --bin dump_hdl_vectors -- ../leanvm-hdl/gen/live_leanvm_vectors.txt)
+	c++ -O2 -std=c++17 -DWITH_VERILATOR -Igen \
+	  -I$$(verilator -getenv VERILATOR_ROOT)/include -I$$(verilator -getenv VERILATOR_ROOT)/include/vltstd \
+	  -Isim/obj_verilator_MerkleLeafHashCore -Isim/obj_verilator_LeanVMHbmProverTop \
+	  sim/tb_live_crosscheck.cpp \
+	  $$(verilator -getenv VERILATOR_ROOT)/include/verilated.cpp \
+	  $$(verilator -getenv VERILATOR_ROOT)/include/verilated_threads.cpp \
+	  sim/obj_verilator_MerkleLeafHashCore/VMerkleLeafHashCore__ALL.a \
+	  sim/obj_verilator_LeanVMHbmProverTop/VLeanVMHbmProverTop__ALL.a \
+	  -pthread -o sim/obj_verilator_LeanVMHbmProverTop/run_live_crosscheck
+	./sim/obj_verilator_LeanVMHbmProverTop/run_live_crosscheck gen/live_leanvm_vectors.txt
 
 clean:
 	rm -rf gen .lake/build sim/obj_*
