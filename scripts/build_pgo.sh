@@ -58,6 +58,21 @@ find_llvm_profdata() {
         command -v llvm-profdata
         return 0
     fi
+    # macOS Xcode / Homebrew LLVM discovery.
+    if command -v xcrun >/dev/null 2>&1; then
+        local xc
+        xc="$(xcrun -f llvm-profdata 2>/dev/null || true)"
+        if [[ -n "$xc" && -x "$xc" ]]; then
+            echo "$xc"
+            return 0
+        fi
+    fi
+    for hb in /opt/homebrew/opt/llvm/bin/llvm-profdata /usr/local/opt/llvm/bin/llvm-profdata; do
+        if [[ -x "$hb" ]]; then
+            echo "$hb"
+            return 0
+        fi
+    done
     # NixOS / nix-store fallback: pick the highest LLVM major >= RUSTC_LLVM_MAJOR.
     local best=""
     local best_ver=0
@@ -103,7 +118,13 @@ echo "[PGO] output target:    $OUT_TARGET_DIR"
 
 # Disable profraw name compression during generation so llvm-profdata binaries
 # built without zlib (e.g. circt-llvm) merge cleanly alongside zlib-enabled ones.
-GEN_RUSTFLAGS="-C target-cpu=native -C profile-generate=$PROF_DIR -C llvm-args=-enable-name-compression=false"
+# Keep `PANIC_ABORT` identical across both profile-generate and profile-use so CFGs match 100%!
+PANIC_ABORT="${PANIC_ABORT:-1}"
+PANIC_FLAG=""
+if [[ "$PANIC_ABORT" == "1" ]]; then
+    PANIC_FLAG="-C panic=abort"
+fi
+GEN_RUSTFLAGS="-C target-cpu=native $PANIC_FLAG -C profile-generate=$PROF_DIR -C llvm-args=-enable-name-compression=false"
 
 echo "[PGO 1/4] Building instrumented release binaries..."
 (
@@ -123,7 +144,7 @@ echo "[PGO 3/4] Merging raw profiles..."
 ls -lh "$MERGED_PROF"
 
 echo "[PGO 4/4] Building PGO-optimized release binaries into $OUT_TARGET_DIR..."
-USE_RUSTFLAGS="-C target-cpu=native -C profile-use=$MERGED_PROF -C llvm-args=-pgo-warn-missing-function"
+USE_RUSTFLAGS="-C target-cpu=native $PANIC_FLAG -C profile-use=$MERGED_PROF -C llvm-args=-pgo-warn-missing-function"
 (
     cd "$CRATE_DIR"
     RUSTFLAGS="$USE_RUSTFLAGS" cargo build --release --offline --workspace --target-dir "$OUT_TARGET_DIR"

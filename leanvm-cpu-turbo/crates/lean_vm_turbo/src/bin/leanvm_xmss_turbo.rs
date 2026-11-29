@@ -117,48 +117,92 @@ fn format_cpu_list(cpus: &[usize]) -> String {
     cpus.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(",")
 }
 
-/// Partition detected CCD physical cores into `n_workers` (`2`, `4`, or `8`) disjoint CCD-local
-/// CPU sets so every worker stays strictly inside one CCD's L3 cache!
-fn partition_ccd_workers(n_workers: usize, phys_only: bool) -> Option<Vec<String>> {
-    let domains = detect_ccd_physical_cores();
-    if domains.len() < 2 || n_workers < 2 || !n_workers.is_power_of_two() || n_workers > 8 {
+/// Partition host cores into `n_workers` (`2`, `4`, or `8`) disjoint worker assignments:
+/// - **Linux multi-CCD / multi-socket (`domains.len() >= 2`)**: isolates each worker inside one L3
+///   domain (supports 2-CCD Ryzen, 4/8/16-CCD EPYC, and multi-socket Intel Xeon).
+/// - **Linux single-LLC Intel (`domains.len() == 1`)**: partitions physical cores evenly into
+///   disjoint pinned CPU sets across the single L3 domain.
+/// - **macOS / non-Linux (Apple Silicon M-series, Intel Mac, etc.)**: sizes each worker via
+///   `parallel::set_num_threads(avail / n_workers)` without Linux-only `sched_setaffinity`.
+///
+/// Returns `(cpu_pin_spec_or_empty, optional_explicit_thread_count)` per worker.
+fn partition_ccd_workers(n_workers: usize, phys_only: bool) -> Option<Vec<(String, Option<usize>)>> {
+    if n_workers < 2 || !n_workers.is_power_of_two() || n_workers > 8 {
         return None;
     }
-    let per_ccd = n_workers / 2;
-    let mut specs = Vec::with_capacity(n_workers);
-    for (_, cores) in domains.iter().take(2) {
-        if cores.len() < per_ccd {
-            return None;
-        }
-        let base = cores.len() / per_ccd;
-        let max_threads: Option<usize> = std::env::var("CCD_THREADS_PER_WORKER")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .filter(|&t| t >= 1);
-        for w in 0..per_ccd {
-            let slice = &cores[w * base..(w + 1) * base];
-            let mut cpus = Vec::new();
-            // Always add all primary physical cores first, then SMT siblings up to `max_threads`!
-            for sibs in slice {
-                cpus.push(sibs[0]);
-            }
-            if !phys_only {
-                for sibs in slice {
-                    for &s in sibs.iter().skip(1) {
-                        if max_threads.is_none_or(|cap| cpus.len() < cap) {
-                            cpus.push(s);
+    let explicit_threads: Option<usize> = std::env::var("CCD_THREADS_PER_WORKER")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&t| t >= 1);
+
+    let domains = detect_ccd_physical_cores();
+    if !domains.is_empty() {
+        // Use all available L3 domains up to `n_workers` (works for 1-LLC Intel, 2-CCD Ryzen, 4-16 CCD EPYC).
+        let n_dom = domains.len().min(n_workers);
+        if n_workers.is_multiple_of(n_dom) {
+            let per_dom = n_workers / n_dom;
+            let mut specs = Vec::with_capacity(n_workers);
+            let mut ok = true;
+            for (_, cores) in domains.iter().take(n_dom) {
+                if cores.len() < per_dom {
+                    ok = false;
+                    break;
+                }
+                let base = cores.len() / per_dom;
+                for w in 0..per_dom {
+                    let slice = &cores[w * base..(w + 1) * base];
+                    let mut cpus = Vec::new();
+                    for sibs in slice {
+                        cpus.push(sibs[0]);
+                    }
+                    if !phys_only {
+                        for sibs in slice {
+                            for &s in sibs.iter().skip(1) {
+                                if explicit_threads.is_none_or(|cap| cpus.len() < cap) {
+                                    cpus.push(s);
+                                }
+                            }
                         }
                     }
+                    if let Some(cap) = explicit_threads {
+                        cpus.truncate(cap);
+                    }
+                    cpus.sort_unstable();
+                    specs.push((format_cpu_list(&cpus), explicit_threads));
                 }
             }
-            if let Some(cap) = max_threads {
-                cpus.truncate(cap);
+            if ok {
+                return Some(specs);
             }
-            cpus.sort_unstable();
-            specs.push(format_cpu_list(&cpus));
         }
     }
-    Some(specs)
+
+    // Portable fallback (macOS Apple Silicon / Intel Mac / non-Linux / small core counts):
+    // partition logical parallelism cleanly via `parallel::set_num_threads`.
+    let avail = std::thread::available_parallelism().map_or(n_workers, usize::from);
+    if avail < n_workers {
+        return None;
+    }
+    let per_worker = explicit_threads.unwrap_or((avail / n_workers).max(1));
+    Some(vec![(String::new(), Some(per_worker)); n_workers])
+}
+
+/// Apply optional CPU affinity pinning (Linux) and explicit `parallel::set_num_threads` (macOS/Intel/Linux)
+/// BEFORE `ExperimentalProver::init()` / `TurboLeanVmProver::init()`.
+fn configure_worker_parallelism() {
+    if let Ok(cpu_spec) = std::env::var("CCD_CPUS") {
+        let cpus = parse_cpu_list(&cpu_spec);
+        if !cpus.is_empty() {
+            pin_process_to_cpus(&cpus).expect("pin worker to CPUs");
+        }
+    }
+    if let Some(n_threads) = std::env::var("WORKER_THREADS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+    {
+        parallel::set_num_threads(n_threads);
+    }
 }
 
 /// Pin the current process to `cpus` via `sched_setaffinity` BEFORE `parallel::init()` so
@@ -209,14 +253,12 @@ fn forward_tuning_envs(cmd: &mut Command) {
     }
 }
 
-/// Worker entry point when invoked with `CCD_WORKER=<idx>` by the 2-CCD coordinator.
+/// Worker entry point when invoked with `CCD_WORKER=<idx>` by the multi-worker coordinator.
 fn run_ccd_worker(ccd_idx: usize) {
-    let cpu_spec = std::env::var("CCD_CPUS").expect("CCD_CPUS");
-    let cpus = parse_cpu_list(&cpu_spec);
-    pin_process_to_cpus(&cpus).expect("pin CCD worker");
+    configure_worker_parallelism();
 
     let use_ef = std::env::var("CCD_PROVER").ok().as_deref() == Some("ef");
-    // Initialize pool AFTER sched_setaffinity so `experimental_parallel` confines workers to this CCD!
+    // Initialize pool AFTER affinity/thread setup so `experimental_parallel` uses the exact worker core set!
     if use_ef {
         ExperimentalProver::init();
     } else {
@@ -272,12 +314,10 @@ fn run_ccd_worker(ccd_idx: usize) {
     let _ = std::io::stdout().flush();
 }
 
-/// Persistent CCD-pinned worker for dynamic work-stealing pipelined `8->1` trees (`PIPELINE_WORKER=<idx>`).
-/// Handles both `LEAF <tree> <leaf>` and `REC <tree>` tasks strictly inside its own CCD's L3 cache!
+/// Persistent worker for dynamic work-stealing pipelined `8->1` trees (`PIPELINE_WORKER=<idx>`).
+/// Handles both `LEAF <tree> <leaf>` and `REC <tree>` tasks on AMD multi-CCD, Intel, and macOS!
 fn run_pipeline_worker(worker_idx: usize) {
-    let cpu_spec = std::env::var("CCD_CPUS").expect("CCD_CPUS");
-    let cpus = parse_cpu_list(&cpu_spec);
-    pin_process_to_cpus(&cpus).expect("pin pipeline worker");
+    configure_worker_parallelism();
 
     let use_ef = std::env::var("PIPELINE_PROVER").ok().as_deref() == Some("ef");
     if use_ef {
@@ -420,7 +460,7 @@ fn run_pipelined_8to1(
     verify_ef_bytes: bool,
 ) {
     let specs = partition_ccd_workers(n_workers, phys_only)
-        .expect("multiple CCD L3 domains required for PIPELINE_TREES");
+        .expect("sufficient CPU cores required for PIPELINE_TREES");
     let exe = std::env::current_exe().expect("current_exe");
     let pid = std::process::id();
     let prover_tag = if use_ef { "ef" } else { "turbo" };
@@ -433,13 +473,16 @@ fn run_pipelined_8to1(
         let mut cmd = Command::new(&exe);
         cmd.env("PIPELINE_WORKER", w.to_string())
             .env("PIPELINE_PROVER", prover_tag)
-            .env("CCD_CPUS", &specs[w])
+            .env("CCD_CPUS", &specs[w].0)
             .env("CCD_OUT_DIR", &out_dir)
             .env("XMSS", n_xmss.to_string())
             .env("RATE", log_inv_rate.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+        if let Some(t) = specs[w].1 {
+            cmd.env("WORKER_THREADS", t.to_string());
+        }
         forward_tuning_envs(&mut cmd);
         procs.push(cmd.spawn().expect("spawn pipeline worker"));
     }
@@ -857,7 +900,7 @@ fn prove_8_leaves_concurrent<K: Ord + Copy, S>(
             .join(",");
         let mut cmd = Command::new(&exe);
         cmd.env("CCD_WORKER", w.to_string())
-            .env("CCD_CPUS", &specs[w])
+            .env("CCD_CPUS", &specs[w].0)
             .env("CCD_LEAVES", &leaf_csv)
             .env("CCD_OUT_DIR", &out_dir)
             .env("XMSS", n_xmss.to_string())
@@ -865,6 +908,9 @@ fn prove_8_leaves_concurrent<K: Ord + Copy, S>(
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+        if let Some(t) = specs[w].1 {
+            cmd.env("WORKER_THREADS", t.to_string());
+        }
         if let Ok(v) = std::env::var("CCD_PROVER") {
             cmd.env("CCD_PROVER", v);
         }
@@ -935,19 +981,50 @@ fn prove_8_leaves_concurrent<K: Ord + Copy, S>(
     let _ = std::fs::remove_dir_all(&out_dir);
 
     let combined_rss: f64 = worker_rss.iter().sum();
-    Some((children, wall_ms, combined_rss, worker_ms, specs))
+    let spec_strs: Vec<String> = specs.into_iter().map(|(s, _)| s).collect();
+    Some((children, wall_ms, combined_rss, worker_ms, spec_strs))
 }
 
 fn peak_rss_gib() -> f64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("VmHWM:"))
-                .and_then(|l| l.split_whitespace().nth(1))
-                .and_then(|v| v.parse::<f64>().ok())
-        })
-        .map_or(0.0, |kb| kb / (1024.0 * 1024.0))
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("VmHWM:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|v| v.parse::<f64>().ok())
+            })
+            .map_or(0.0, |kb| kb / (1024.0 * 1024.0))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe {
+            let mut ru: libc::rusage = std::mem::zeroed();
+            if libc::getrusage(libc::RUSAGE_SELF, &mut ru) == 0 {
+                // On macOS, `ru_maxrss` is in bytes.
+                ru.ru_maxrss as f64 / (1024.0 * 1024.0 * 1024.0)
+            } else {
+                0.0
+            }
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+    {
+        unsafe {
+            let mut ru: libc::rusage = std::mem::zeroed();
+            if libc::getrusage(libc::RUSAGE_SELF, &mut ru) == 0 {
+                ru.ru_maxrss as f64 / (1024.0 * 1024.0)
+            } else {
+                0.0
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        0.0
+    }
 }
 
 fn print_bd() {

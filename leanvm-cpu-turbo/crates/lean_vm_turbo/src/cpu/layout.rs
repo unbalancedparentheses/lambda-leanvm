@@ -448,8 +448,39 @@ fn fill_keccak_non_output_columns(
     }
     assert_eq!(idx, ACTIVE);
 
-    let zeros = [F64::ZERO; RUN];
+    #[derive(Clone, Copy)]
+    struct KeccakPcInfo {
+        gpow_pc: F64,
+        gpow_offsets: [F64; 8],
+        flags: [F64; 4], // [in_odd, out_odd, out_two, out_all]
+        k: tables::KeccakOp,
+        free_cell: usize,
+        free_high: bool,
+    }
     let flag = |b: bool| F64(u64::from(b));
+    let pc_table: Vec<Option<KeccakPcInfo>> = prog
+        .iter()
+        .enumerate()
+        .map(|(pc, op)| match *op {
+            Op::Keccak { m, tail, b8, cap, out, .. } => {
+                let k = tables::KeccakOp::of(op);
+                let (two, all) = k.out_cells.flags();
+                let (free_cell, free_high) = KECCAK_FREE_LIMB[usize::from(k.in_odd)];
+                let offsets = [m[0], m[1], m[2], m[3], tail, b8, cap, out];
+                Some(KeccakPcInfo {
+                    gpow_pc: gpow[pc],
+                    gpow_offsets: offsets.map(|o| gpow[o as usize]),
+                    flags: [flag(k.in_odd), flag(k.out_odd), flag(two), flag(all)],
+                    k,
+                    free_cell,
+                    free_high,
+                })
+            }
+            _ => None,
+        })
+        .collect();
+
+    let zeros = [F64::ZERO; RUN];
     parallel::for_each_chunk(height.div_ceil(RUN), |first, end| {
         let stream = primitives::stream::Stream::new();
         for b in first..end {
@@ -466,26 +497,19 @@ fn fill_keccak_non_output_columns(
             let mut buf = [[F64::ZERO; RUN]; ACTIVE];
             for j in 0..live {
                 let r = rows.get(start + j);
-                let op = &prog[r.pc as usize];
-                let offsets = match *op {
-                    Op::Keccak { m, tail, b8, cap, out, .. } => [m[0], m[1], m[2], m[3], tail, b8, cap, out],
-                    other => unreachable!("not a KECCAK: {other:?}"),
-                };
-                let k = tables::KeccakOp::of(op);
-                let (two, all) = k.out_cells.flags();
-                let (cell, high) = KECCAK_FREE_LIMB[usize::from(k.in_odd)];
-                let free = mem.word(k.cell(r.fp, cell) as usize);
+                let info = pc_table[r.pc as usize].expect("KECCAK trace row must point to Op::Keccak");
+                let free = mem.word(info.k.cell(r.fp, info.free_cell) as usize);
 
-                buf[PC][j] = gpow[r.pc as usize];
+                buf[PC][j] = info.gpow_pc;
                 buf[FP][j] = gpow[r.fp as usize];
-                for (o_i, &off) in offsets.iter().enumerate() {
-                    buf[O_M0 + o_i][j] = gpow[off as usize];
+                for o_i in 0..8 {
+                    buf[O_M0 + o_i][j] = info.gpow_offsets[o_i];
                 }
-                buf[IN_ODD][j] = flag(k.in_odd);
-                buf[OUT_ODD][j] = flag(k.out_odd);
-                buf[OUT_TWO][j] = flag(two);
-                buf[OUT_ALL][j] = flag(all);
-                buf[FREE][j] = F64(if high { free.c1 } else { free.c0 });
+                buf[IN_ODD][j] = info.flags[0];
+                buf[OUT_ODD][j] = info.flags[1];
+                buf[OUT_TWO][j] = info.flags[2];
+                buf[OUT_ALL][j] = info.flags[3];
+                buf[FREE][j] = F64(if info.free_high { free.c1 } else { free.c0 });
                 for (rc_i, &cnt) in r.r.iter().enumerate() {
                     buf[V_IN + rc_i][j] = gpow[cnt as usize];
                 }

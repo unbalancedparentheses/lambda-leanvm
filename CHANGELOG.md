@@ -4,6 +4,15 @@ Chronological log of all verified research, engineering, hardware, and formal ve
 
 ---
 
+## [Committed & Verified] — 2026-11-29
+
+### Track 1 CPU Turbo M16: Cross-Platform Intel/macOS/AMD Pipeline, Specialized AVX-512 Merkle Leaf Hashers, Pre-Decoded Keccak Fill & Zero-Mismatch PGO+`panic=abort` (`1.196×` vs EF Piped, `4.73 GiB` Rate `1/4` RAM, `0` Byte Diffs!)
+- Upgraded [`leanvm-cpu-turbo/src/ntt_turbo.rs`](leanvm-cpu-turbo/src/ntt_turbo.rs), [`leanvm-cpu-turbo/crates/lean_vm_turbo/src/cpu/layout.rs`](leanvm-cpu-turbo/crates/lean_vm_turbo/src/cpu/layout.rs), [`leanvm-cpu-turbo/crates/lean_vm_turbo/src/bin/leanvm_xmss_turbo.rs`](leanvm-cpu-turbo/crates/lean_vm_turbo/src/bin/leanvm_xmss_turbo.rs), and [`scripts/build_pgo.sh`](scripts/build_pgo.sh) + [`notes/track1-cpu-turbo-m16.md`](notes/track1-cpu-turbo-m16.md) (`0` compiler warnings, `repos/leanVM` 100% untouched, **`10/10` native AVX-512 tests + `5/5` non-AVX-512 `x86-64-v3` tests PASS**, **`0` PGO CFG-mismatch warnings**, **`0` byte differences across every leaf and `8→1` proof**).
+- **Paired M16 PGO+`panic=abort` warm-vs-warm gains (`8×11,200 = 89,600` sigs, identical load):**
+  - **Rate `1/2` `4`-Worker Continuous:** widened speedup over EF in the exact same continuous pipeline from `1.173×` (M15) to **`1.196×`** (`2,701.0` vs `2,259.2 /s` under load; clean-idle M15 Std `2,936 /s`, `15.74 GiB` vs EF `16.47 GiB`).
+  - **Rate `1/4` `2`-Worker `phys_only=1` Continuous:** **`1.153×`** over EF piped (`2,427.6` vs `2,104.9 /s` under load; clean-idle `2,456 /s`) while slashing combined worker Peak RSS to **`4.73 GiB`** vs EF `6.61 GiB` (**`-1.88 GiB` / `-28.4%`**!).
+- **Core M16 engineering:** Branchless specialized AVX-512 `hash_leaves_x8_rw56_pad8` (L0) & `hash_leaves_x8_rw32_pad0` (WHIR `L1..L4`), universal per-PC pre-decoded `KeccakPcInfo` witness fill, cross-platform `partition_ccd_workers()` supporting multi-CCD AMD / multi-socket Xeon (`domains >= 2`), single-LLC Intel Linux (`domains == 1`, disjoint physical-core pinning), and macOS Apple Silicon / Intel Mac (`parallel::set_num_threads`), macOS `getrusage` Peak RSS, and matched `-C panic=abort` + macOS `xcrun`/`Homebrew` `llvm-profdata` in `scripts/build_pgo.sh`.
+
 ## [Committed & Verified] — 2026-11-28
 
 ### Track 1 CPU Turbo M15: Continuous Phase-Staggered CCD Streaming & NT-Streamed `AIR` (`3.814 s/tree` / `2,936 sigs/s` Rate `1/2`, `4.559 s/tree` / `2,456 sigs/s` Rate `1/4`, `0` Byte Diffs!)

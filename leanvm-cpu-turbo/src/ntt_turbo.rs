@@ -1633,6 +1633,129 @@ unsafe fn absorb_words_x8(
     }
 }
 
+#[inline(always)]
+unsafe fn gather_word_x8(base_ptr: *const u64, row_words: usize, src_w: usize) -> __m512i {
+    unsafe {
+        _mm512_set_epi64(
+            *base_ptr.add(7 * row_words + src_w) as i64,
+            *base_ptr.add(6 * row_words + src_w) as i64,
+            *base_ptr.add(5 * row_words + src_w) as i64,
+            *base_ptr.add(4 * row_words + src_w) as i64,
+            *base_ptr.add(3 * row_words + src_w) as i64,
+            *base_ptr.add(2 * row_words + src_w) as i64,
+            *base_ptr.add(row_words + src_w) as i64,
+            *base_ptr.add(src_w) as i64,
+        )
+    }
+}
+
+#[inline(always)]
+unsafe fn load_transpose8(base_ptr: *const u64, row_words: usize, src_w: usize) -> [__m512i; 8] {
+    unsafe {
+        let rows8 = std::array::from_fn(|l| _mm512_loadu_si512(base_ptr.add(l * row_words + src_w).cast()));
+        transpose8(rows8)
+    }
+}
+
+#[inline(always)]
+unsafe fn xor_block17_x8(st: &mut [__m512i; STATE_LANES], base_ptr: *const u64, row_words: usize, src_w: usize) {
+    unsafe {
+        let c0 = load_transpose8(base_ptr, row_words, src_w);
+        for k in 0..8 {
+            st[k] = _mm512_xor_si512(st[k], c0[k]);
+        }
+        let c1 = load_transpose8(base_ptr, row_words, src_w + 8);
+        for k in 0..8 {
+            st[8 + k] = _mm512_xor_si512(st[8 + k], c1[k]);
+        }
+        st[16] = _mm512_xor_si512(st[16], gather_word_x8(base_ptr, row_words, src_w + 16));
+    }
+}
+
+/// Branchless specialized 8-way AVX-512 Keccak-256 leaf hasher for L0 commits (`row_words=56, pad_words=8, ZERO_STATE`).
+#[inline(never)]
+unsafe fn hash_leaves_x8_rw56_pad8(rows: &[u64], groups: usize, out: &mut [MaybeUninit<Hash>]) {
+    const RW: usize = 56;
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let pad_first = _mm512_set1_epi64(PAD_FIRST_U64 as i64);
+        let end_bit = _mm512_set1_epi64(END_BIT_U64 as i64);
+        let mask5: __mmask8 = 0x1f;
+        let ptr = rows.as_ptr();
+        for g in 0..groups {
+            let base = ptr.add(8 * g * RW);
+            // Block 0: virtual [0..8] are zero padding, [8..16] = src[0..8], [16] = src[8].
+            let mut st = [zero; STATE_LANES];
+            let b0 = load_transpose8(base, RW, 0);
+            st[8..16].copy_from_slice(&b0);
+            st[16] = gather_word_x8(base, RW, 8);
+            keccak_permute_x8(&mut st);
+
+            // Block 1: src[9..26]
+            xor_block17_x8(&mut st, base, RW, 9);
+            keccak_permute_x8(&mut st);
+
+            // Block 2: src[26..43]
+            xor_block17_x8(&mut st, base, RW, 26);
+            keccak_permute_x8(&mut st);
+
+            // Final block (rem = 13): src[43..56]
+            let c0 = load_transpose8(base, RW, 43);
+            for k in 0..8 {
+                st[k] = _mm512_xor_si512(st[k], c0[k]);
+            }
+            let r5 = std::array::from_fn(|l| _mm512_maskz_loadu_epi64(mask5, base.add(l * RW + 51).cast()));
+            let c1 = transpose8(r5);
+            for k in 0..5 {
+                st[8 + k] = _mm512_xor_si512(st[8 + k], c1[k]);
+            }
+            st[13] = _mm512_xor_si512(st[13], pad_first);
+            st[16] = _mm512_xor_si512(st[16], end_bit);
+            keccak_permute_first_row_x8(&mut st);
+            store_digests_x8(&st, &mut out[8 * g..8 * g + 8]);
+        }
+    }
+}
+
+/// Branchless specialized 8-way AVX-512 Keccak-256 leaf hasher for WHIR L1..L4 commits (`row_words=32, pad_words=0, ZERO_STATE`).
+#[inline(never)]
+unsafe fn hash_leaves_x8_rw32_pad0(rows: &[u64], groups: usize, out: &mut [MaybeUninit<Hash>]) {
+    const RW: usize = 32;
+    unsafe {
+        let zero = _mm512_setzero_si512();
+        let pad_first = _mm512_set1_epi64(PAD_FIRST_U64 as i64);
+        let end_bit = _mm512_set1_epi64(END_BIT_U64 as i64);
+        let mask7: __mmask8 = 0x7f;
+        let ptr = rows.as_ptr();
+        for g in 0..groups {
+            let base = ptr.add(8 * g * RW);
+            // Block 0: src[0..17] directly into zeroed state (no XOR needed!)
+            let mut st = [zero; STATE_LANES];
+            let b0 = load_transpose8(base, RW, 0);
+            let b1 = load_transpose8(base, RW, 8);
+            st[0..8].copy_from_slice(&b0);
+            st[8..16].copy_from_slice(&b1);
+            st[16] = gather_word_x8(base, RW, 16);
+            keccak_permute_x8(&mut st);
+
+            // Final block (rem = 15): src[17..32]
+            let c0 = load_transpose8(base, RW, 17);
+            for k in 0..8 {
+                st[k] = _mm512_xor_si512(st[k], c0[k]);
+            }
+            let r7 = std::array::from_fn(|l| _mm512_maskz_loadu_epi64(mask7, base.add(l * RW + 25).cast()));
+            let c1 = transpose8(r7);
+            for k in 0..7 {
+                st[8 + k] = _mm512_xor_si512(st[8 + k], c1[k]);
+            }
+            st[15] = _mm512_xor_si512(st[15], pad_first);
+            st[16] = _mm512_xor_si512(st[16], end_bit);
+            keccak_permute_first_row_x8(&mut st);
+            store_digests_x8(&st, &mut out[8 * g..8 * g + 8]);
+        }
+    }
+}
+
 /// Zero-copy pad-aware 8-way AVX-512 Keccak-256 leaf hasher (ZERO `Tile::extend` copy!).
 #[inline(never)]
 unsafe fn hash_leaves_x8_avx512(
@@ -1646,25 +1769,31 @@ unsafe fn hash_leaves_x8_avx512(
         let n = out.len();
         let groups = n / 8;
         let total_words = pad_words + row_words;
-        let blocks = total_words / RATE_LANES;
-        let rem = total_words % RATE_LANES;
-        let init_st: [__m512i; STATE_LANES] = std::array::from_fn(|i| _mm512_set1_epi64(state[i] as i64));
-        let pad_first = _mm512_set1_epi64(PAD_FIRST_U64 as i64);
-        let end_bit = _mm512_set1_epi64(END_BIT_U64 as i64);
-        let ptr = rows.as_ptr();
+        if groups > 0 && row_words == 56 && pad_words == 8 && *state == ZERO_STATE {
+            hash_leaves_x8_rw56_pad8(rows, groups, out);
+        } else if groups > 0 && row_words == 32 && pad_words == 0 && *state == ZERO_STATE {
+            hash_leaves_x8_rw32_pad0(rows, groups, out);
+        } else {
+            let blocks = total_words / RATE_LANES;
+            let rem = total_words % RATE_LANES;
+            let init_st: [__m512i; STATE_LANES] = std::array::from_fn(|i| _mm512_set1_epi64(state[i] as i64));
+            let pad_first = _mm512_set1_epi64(PAD_FIRST_U64 as i64);
+            let end_bit = _mm512_set1_epi64(END_BIT_U64 as i64);
+            let ptr = rows.as_ptr();
 
-        for g in 0..groups {
-            let base_ptr = ptr.add(8 * g * row_words);
-            let mut st = init_st;
-            for b in 0..blocks {
-                absorb_words_x8(&mut st, base_ptr, row_words, pad_words, b * RATE_LANES, RATE_LANES);
-                keccak_permute_x8(&mut st);
+            for g in 0..groups {
+                let base_ptr = ptr.add(8 * g * row_words);
+                let mut st = init_st;
+                for b in 0..blocks {
+                    absorb_words_x8(&mut st, base_ptr, row_words, pad_words, b * RATE_LANES, RATE_LANES);
+                    keccak_permute_x8(&mut st);
+                }
+                absorb_words_x8(&mut st, base_ptr, row_words, pad_words, blocks * RATE_LANES, rem);
+                st[rem] = _mm512_xor_si512(st[rem], pad_first);
+                st[RATE_LANES - 1] = _mm512_xor_si512(st[RATE_LANES - 1], end_bit);
+                keccak_permute_first_row_x8(&mut st);
+                store_digests_x8(&st, &mut out[8 * g..8 * g + 8]);
             }
-            absorb_words_x8(&mut st, base_ptr, row_words, pad_words, blocks * RATE_LANES, rem);
-            st[rem] = _mm512_xor_si512(st[rem], pad_first);
-            st[RATE_LANES - 1] = _mm512_xor_si512(st[RATE_LANES - 1], end_bit);
-            keccak_permute_first_row_x8(&mut st);
-            store_digests_x8(&st, &mut out[8 * g..8 * g + 8]);
         }
 
         // Tail `< 8` leaves: exact fallback via EF's `hash_many_from_state_uninit`.
