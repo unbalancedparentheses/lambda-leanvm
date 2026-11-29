@@ -126,23 +126,28 @@ struct Groups {
 
 impl Groups {
     fn new(weights: &[F128]) -> Self {
-        let mut order = vec![[0u16; BITS]; DIGITS];
-        let mut starts = vec![[0u16; (1 << DIGIT_BITS) + 1]; DIGITS];
-        for (d, (order, starts)) in order.iter_mut().zip(&mut starts).enumerate() {
-            let digits: Vec<usize> = weights[..BITS].iter().map(|&w| digit(w, d)).collect();
-            for &v in &digits {
-                starts[v + 1] += 1;
-            }
-            for v in 0..1 << DIGIT_BITS {
-                starts[v + 1] += starts[v];
-            }
-            let mut next = *starts;
-            for (p, &v) in digits.iter().enumerate() {
-                order[next[v] as usize] = p as u16;
-                next[v] += 1;
-            }
-        }
+        // A digit to a task: the dispatching thread alone would take a third of a millisecond a proof.
+        let (order, starts) = parallel::map_collect(DIGITS, |d| Self::digit(weights, d)).into_iter().unzip();
         Self { order, starts }
+    }
+
+    /// The positions by digit `d` of their weight, and where each value's run of them starts.
+    fn digit(weights: &[F128], d: usize) -> ([u16; BITS], [u16; (1 << DIGIT_BITS) + 1]) {
+        let mut order = [0u16; BITS];
+        let mut starts = [0u16; (1 << DIGIT_BITS) + 1];
+        let digits: Vec<usize> = weights[..BITS].iter().map(|&w| digit(w, d)).collect();
+        for &v in &digits {
+            starts[v + 1] += 1;
+        }
+        for v in 0..1 << DIGIT_BITS {
+            starts[v + 1] += starts[v];
+        }
+        let mut next = starts;
+        for (p, &v) in digits.iter().enumerate() {
+            order[next[v] as usize] = p as u16;
+            next[v] += 1;
+        }
+        (order, starts)
     }
 
     /// `sum over positions of weight[j] (x) payloads[j]` into `rows`: row `DIGIT_BITS * d + i`
