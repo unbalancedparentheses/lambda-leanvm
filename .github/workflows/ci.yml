@@ -47,6 +47,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
+      # rustdoc doesn't read RUSTFLAGS; without this, doctests see build.rs's cfg but not the target features.
+      RUSTDOCFLAGS: ${{ matrix.rustflags }}
     steps:
       - uses: actions/checkout@v4
       - name: Bootstrap read-only repos/leanVM (pinned)
