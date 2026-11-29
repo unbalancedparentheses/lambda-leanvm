@@ -157,12 +157,14 @@ impl<T> Rows<T> {
     }
 }
 
+type AppendPlan<'a, T> = (Vec<(&'a [T], &'a [u32], usize)>, Vec<parallel::SendPtr<T>>, usize);
+
 impl<T: Row> Rows<T> {
     fn prepare_append<'a>(
         &mut self,
         parts: &[(&'a RowSet, &'a [u32])],
         rows: impl Fn(&'a RowSet) -> &'a Rows<T>,
-    ) -> (Vec<(&'a [T], &'a [u32], usize)>, Vec<parallel::SendPtr<T>>, usize) {
+    ) -> AppendPlan<'a, T> {
         let mut tasks = Vec::new();
         let mut end = self.len;
         for &(part, offsets) in parts {

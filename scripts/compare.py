@@ -70,9 +70,15 @@ def get_host_info() -> dict[str, Any]:
             if line.startswith("model name"):
                 cpu = line.split(":", 1)[1].strip()
                 break
+    elif platform.system() == "Darwin":
+        rc_s, sysctl_out = run_cmd(["sysctl", "-n", "machdep.cpu.brand_string"])
+        if rc_s == 0 and sysctl_out.strip():
+            cpu = sysctl_out.strip()
     load1 = 0.0
     if Path("/proc/loadavg").exists():
         load1 = float(Path("/proc/loadavg").read_text().split()[0])
+    elif hasattr(os, "getloadavg"):
+        load1 = float(os.getloadavg()[0])
     leanvm_sha = ""
     if (LEANVM_DIR / ".git").exists():
         _, sha_out = run_cmd(["git", "-C", str(LEANVM_DIR), "rev-parse", "--short", "HEAD"])

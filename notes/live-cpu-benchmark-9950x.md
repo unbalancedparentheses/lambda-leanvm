@@ -1,6 +1,6 @@
 # Live 9950X CPU Head-to-Head Benchmark Report — Byte-Identical `leanVM` (Zero Verifier Changes)
 
-**Date:** 2026-11-29 (Milestone 16 Standard & PGO+`panic=abort` + live EF `stable_prover` vs. `experimental_prover` baseline! See [`notes/track1-cpu-turbo-m16.md`](track1-cpu-turbo-m16.md))  
+**Date:** 2026-11-29 (Milestone 16 Standard & PGO+`panic=abort` + live EF `stable_prover` vs. `experimental_prover` baseline! See [`notes/milestones/track1-cpu-turbo-m16.md`](milestones/track1-cpu-turbo-m16.md))  
 **Machine:** AMD Ryzen 9 9950X (16-core / 32-thread Zen 5, AVX-512 + `GFNI` + `VPCLMULQDQ` + `VBMI`, dual 32 MiB CCD L3, 123 GiB DDR5), **CPU-only**.  
 **Invariants:**
 - **`repos/leanVM/` is 100% untouched** — zero changes to EF's verifier or protocol.

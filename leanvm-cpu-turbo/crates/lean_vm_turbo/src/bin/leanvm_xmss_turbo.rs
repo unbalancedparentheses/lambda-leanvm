@@ -389,11 +389,11 @@ fn run_pipeline_worker(worker_idx: usize) {
             ["REC", tree_s] => {
                 let tree_id: usize = tree_s.parse().expect("tree_id");
                 let mut children = Vec::with_capacity(8);
-                for leaf_idx in 0..8 {
+                for (leaf_idx, claim) in leaf_claims.iter().enumerate().take(8) {
                     let path = out_dir.join(format!("t{tree_id}_l{leaf_idx}.bin"));
                     let bytes = std::fs::read(&path).expect("read pipeline leaf proof");
                     let proof = AggregateProof::from_bytes(&bytes).expect("decode pipeline leaf proof");
-                    children.push((leaf_claims[leaf_idx].clone(), proof));
+                    children.push((claim.clone(), proof));
                 }
                 let t0 = Instant::now();
                 let (rc, rp, _) = if use_ef {
@@ -469,18 +469,18 @@ fn run_pipelined_8to1(
     std::fs::create_dir_all(&out_dir).expect("create pipeline dir");
 
     let mut procs = Vec::with_capacity(n_workers);
-    for w in 0..n_workers {
+    for (w, (cpus, threads)) in specs.iter().enumerate().take(n_workers) {
         let mut cmd = Command::new(&exe);
         cmd.env("PIPELINE_WORKER", w.to_string())
             .env("PIPELINE_PROVER", prover_tag)
-            .env("CCD_CPUS", &specs[w].0)
+            .env("CCD_CPUS", cpus)
             .env("CCD_OUT_DIR", &out_dir)
             .env("XMSS", n_xmss.to_string())
             .env("RATE", log_inv_rate.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        if let Some(t) = specs[w].1 {
+        if let Some(t) = threads {
             cmd.env("WORKER_THREADS", t.to_string());
         }
         forward_tuning_envs(&mut cmd);
@@ -733,9 +733,9 @@ fn run_pipelined_8to1(
             let _ = run_wave(warmup_trees, 0, false, 0, 0, stagger_ms, &mut handles);
             if parent_tail_enabled {
                 let mut kids = Vec::with_capacity(8);
-                for l in 0..8 {
+                for (l, claim) in leaf_claims.iter().enumerate().take(8) {
                     let bytes = std::fs::read(out_dir.join(format!("t0_l{l}.bin"))).expect("read warmup leaf");
-                    kids.push((leaf_claims[l].clone(), AggregateProof::from_bytes(&bytes).expect("decode")));
+                    kids.push((claim.clone(), AggregateProof::from_bytes(&bytes).expect("decode")));
                 }
                 let (rc, rp, _) = if use_ef {
                     aggregate::<ExperimentalProver>(&kids, vec![], vec![], None, OutputClaims::All, log_inv_rate)
@@ -754,9 +754,9 @@ fn run_pipelined_8to1(
             let mut parent_rec_ms = 0.0;
             if let Some(tid) = tail_tid {
                 let mut kids = Vec::with_capacity(8);
-                for l in 0..8 {
+                for (l, claim) in leaf_claims.iter().enumerate().take(8) {
                     let bytes = std::fs::read(out_dir.join(format!("t{tid}_l{l}.bin"))).expect("read tail leaf");
-                    kids.push((leaf_claims[l].clone(), AggregateProof::from_bytes(&bytes).expect("decode")));
+                    kids.push((claim.clone(), AggregateProof::from_bytes(&bytes).expect("decode")));
                 }
                 let t_r = Instant::now();
                 let (rc, rp, _) = if use_ef {
@@ -801,9 +801,9 @@ fn run_pipelined_8to1(
         assert!(ef_lp.verify(&ef_lc));
         assert_eq!(leaf0_bytes, ef_lp.to_bytes(), "pipeline leaf 0 must have 0 byte differences vs EF!");
         let mut kids = Vec::with_capacity(8);
-        for l in 0..8 {
+        for (l, claim) in leaf_claims.iter().enumerate().take(8) {
             let bytes = std::fs::read(out_dir.join(format!("t{check_tid}_l{l}.bin"))).expect("read check leaf");
-            kids.push((leaf_claims[l].clone(), AggregateProof::from_bytes(&bytes).expect("decode")));
+            kids.push((claim.clone(), AggregateProof::from_bytes(&bytes).expect("decode")));
         }
         let (ef_rc, ef_rp, _) =
             aggregate::<ExperimentalProver>(&kids, vec![], vec![], None, OutputClaims::All, log_inv_rate)
@@ -869,6 +869,14 @@ fn claims_for_xmss_chunk<K: Ord + Copy, S>(chunk: &[(K, [u8; 32], S)]) -> Vec<(K
     out
 }
 
+type ConcurrentLeavesResult = (
+    Vec<(AggregateClaims, AggregateProof)>,
+    f64,
+    f64,
+    Vec<f64>,
+    Vec<String>,
+);
+
 /// Prove 8 leaves concurrently across `n_workers` (`2`, `4`, or `8`) CCD-local pinned processes,
 /// returning `(children, wall_ms, combined_peak_rss_gib, per_worker_ms, per_worker_specs)`.
 fn prove_8_leaves_concurrent<K: Ord + Copy, S>(
@@ -878,7 +886,7 @@ fn prove_8_leaves_concurrent<K: Ord + Copy, S>(
     n_workers: usize,
     phys_only: bool,
     build_claims: impl Fn(&[(K, [u8; 32], S)]) -> AggregateClaims,
-) -> Option<(Vec<(AggregateClaims, AggregateProof)>, f64, f64, Vec<f64>, Vec<String>)> {
+) -> Option<ConcurrentLeavesResult> {
     let specs = partition_ccd_workers(n_workers, phys_only)?;
     let exe = std::env::current_exe().expect("current_exe");
     let pid = std::process::id();

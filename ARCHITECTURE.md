@@ -1,0 +1,41 @@
+# `lambda-leanvm` Architecture Map
+
+Quick reference for `leanEthereum/leanVM` engineers showing **where each optimization lives**, how it maps back to upstream `repos/leanVM/`, and which pieces are **universal** (help Apple Silicon / Intel / AMD) vs. **AVX-512 specific**.
+
+---
+
+## 1. Drop-In CPU Prover (`leanvm-cpu-turbo/`)
+
+All crates link directly against untouched `repos/leanVM/` (`verifier`, `isa`, `fiat_shamir_prover`, `experimental_primitives`, `experimental_parallel`, `experimental_pcs`, `experimental_keccak_gkr`, `aggregation`) and produce **100% bit-for-bit identical proofs (`0` byte differences)**.
+
+| Upstream `repos/leanVM/` Crate / Module | Our Drop-In File(s) | Main Optimization(s) | Portability |
+| :--- | :--- | :--- | :--- |
+| `experimental_prover/pcs` (`l0`, `whir`, `open`, `ood`) | `leanvm-cpu-turbo/src/pcs_turbo.rs`<br>`leanvm-cpu-turbo/src/pcs_portable.rs` | **Zero-Write PCS L0 Round 1 (`Pairs::FoldedStack`)** fusing r1+r2 in L1d (eliminates `208–416 MiB` DRAM write), **planar `(lo, hi)` `F128` L0**, paired 2-row `PackedEq`, `dot_base_f64_pair`, warm-page `jemalloc`/THP reuse | Algorithmic (Universal) + AVX-512 fast path |
+| `experimental_prover/pcs` (`ntt`, `merkle`) | `leanvm-cpu-turbo/src/ntt_turbo.rs` | **Zero-spill in-place 8-way AVX-512 Keccak-$f[1600]$** (`<= 31` live ZMMs), **branchless specialized Merkle leaf hashers** (`hash_leaves_x8_rw56_pad8` for L0, `hash_leaves_x8_rw32_pad0` for WHIR `L1..L4`), L3-resident pruned radix-8/4 NTT | AVX-512 (portable fallback delegates to EF) |
+| `experimental_prover/keccak_gkr` (`witness`, `skip`, `tables`, `products`) | `leanvm-cpu-turbo/src/witness_turbo.rs`<br>`leanvm-cpu-turbo/src/gkr_skip.rs`<br>`leanvm-cpu-turbo/src/gkr_tables.rs`<br>`leanvm-cpu-turbo/src/gkr_products.rs`<br>`leanvm-cpu-turbo/src/gkr_turbo.rs`<br>(`*_portable.rs` fallbacks) | **Sparse `K=3` witness checkpointing** (`~3×` less Keccak witness RAM), **zero-spill pair-by-pair `SkipScratch`** (`1.53×`), **`2.75 KiB` L1d-hot `GFNI` `SkipEval`** + fused `Eval_s ∘ CRT`, **exact char-2 3-product Cyclic-5** (`-20%` muls), **zero-`s.acc` single-pass `ProductSums`**, quad-row `RowMapsF128`, VBMI `vpermb` staging | Algorithmic (Universal) + AVX-512 / GFNI / VBMI |
+| `experimental_prover/lean_vm_core` (`gkr`, `leaf`) | `leanvm-cpu-turbo/crates/lean_vm_turbo/src/gkr.rs`<br>`leanvm-cpu-turbo/crates/lean_vm_turbo/src/leaf.rs` | **Two-rounds-per-pass `4→1` Bus GKR** over `{0,1,x,x+1,∞}` (`t = F64(2)`, zero-CLMUL grid, `9`-mul 2D Karatsuba), **unreduced bilinear accumulators** (`-67%` field reductions), zero-UB `MaybeUninit` identity padding-skip, `init_groups` THP recycling | **100% Universal** + AVX-512 inner loops |
+| `experimental_prover/lean_vm_core` (`constraints`) | `leanvm-cpu-turbo/crates/lean_vm_turbo/src/constraints.rs` | `State::BaseLeft` (`F64x8`) specialization, fused `expand` + `fold_and_message`, **NT streaming stores** (`_mm512_stream_si512` above `8 MiB`) | Universal + AVX-512 NT stores |
+| `experimental_prover/lean_vm_core` (`cpu/*`, `keccak`) | `leanvm-cpu-turbo/crates/lean_vm_turbo/src/cpu/{execute,layout,segments,trace,mod}.rs`<br>`leanvm-cpu-turbo/crates/lean_vm_turbo/src/keccak.rs` | **Universal per-PC pre-decoded `KeccakPcInfo` column fill**, zero-copy `Steps::take_steps` + fused fixups, direct-to-`q_keccak` placement | **100% Universal** |
+| `lean_xmss` / `aggregation` tree driver | `leanvm-cpu-turbo/crates/lean_vm_turbo/src/bin/leanvm_xmss_turbo.rs` | **Cross-platform continuous phase-staggered multi-worker `8→1` pipeline** (`partition_ccd_workers`: multi-CCD AMD / single-LLC Intel Linux / macOS `parallel::set_num_threads`), priority `REC`-first work-stealing, `/dev/shm` IPC | **100% Universal (AMD / Intel / macOS)** |
+
+---
+
+## 2. Verified Hardware RTL (`leanvm-hdl/`, Built on `lambda-hdl`)
+
+Clean-sheet Lean 4 deeply-embedded hardware RTL (`HExpr`/`HRule`/`HModule`, **zero Sparkle dependency**) synced to our M16 prover architecture:
+
+| Module (`leanvm-hdl/LeanVMHDL/`) | Mirrors CPU Prover Stage | Hardware Architecture & M16 Sync |
+| :--- | :--- | :--- |
+| `FieldTower.lean` | `experimental_primitives` / `gkr.rs` | Pipelined `K = GF(2^64)` & `E = GF(2^128)` Karatsuba multipliers (`1 mul/cycle`) + **unreduced bilinear accumulator** (`-67%` reductions) |
+| `AffineGFNI.lean` | `gkr_tables.rs` / `gkr_products.rs` / `gkr_skip.rs` | `8×8` affine byte-map (`GF2P8AFFINE`), 6-pt RMFE pack product, **exact 3-product Cyclic-5 `quad_sums`** (`-20%` `E`-muls), and compact `SkipEval` unit |
+| `KeccakPipe.lean` | `ntt_turbo.rs` / `witness_turbo.rs` | 24-stage pipelined Keccak-$f[1600]$ (`1 perm/cycle`, 0-gate `rho`/`pi`) with **`K=3` sparse witness taps** (`r = 0,3,6,9,12,15,18,21`) + **branchless `rw56_pad8` / `rw32_pad0` Merkle leaf absorber** |
+| `FoldedStackL0.lean` | `pcs_turbo.rs` (`Pairs::FoldedStack`) | **Zero-Write PCS L0 Round-1/Round-2 fused fold datapath** streaming directly from `F64` stack to planar `(lo, hi)` `F128` without an intermediate Round-1 HBM write |
+| `BusGkr2Round.lean` | `crates/lean_vm_turbo/src/gkr.rs` | **Two-rounds-per-pass `4→1` Bus GKR engine** (`t = x = F64(2)` zero-mul grid eval, `9`-mul 2D Karatsuba, halving HBM passes) |
+| `AdditiveNTT.lean` | `ntt_turbo.rs` | Pipelined `GF(2^64)` / `GF(2^128)` Cantor/additive NTT butterfly (`1 butterfly/cycle`) |
+| `ProverTile.lean` & `AxiHbmShell.lean` | Full `leanVM` FPGA/ASIC Accelerator | Composed prover tile + `lambda-hdl` AXI4/HBM streaming shell with formal BMC / $k$-induction & Yosys/Verilator/CIRCT verification |
+
+---
+
+## 3. Upstream PR Patches (`upstream-prs/`)
+
+Ready-to-apply surgical patches verified directly against untouched `repos/leanVM/` with `git -C repos/leanVM apply --check` — see [`upstream-prs/README.md`](upstream-prs/README.md).

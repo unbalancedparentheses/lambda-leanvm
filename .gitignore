@@ -10,6 +10,9 @@ repos/
 **/.lake/
 **/obj_dir/
 **/build/sim/
+**/build/yosys/
+leanvm-hdl/gen/
+leanvm-hdl/sim/obj_*/
 *.gch
 *.o
 *.a

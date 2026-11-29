@@ -1,5 +1,0 @@
-.lake/
-build/sim/
-build/yosys/
-obj_dir/
-*.vcd

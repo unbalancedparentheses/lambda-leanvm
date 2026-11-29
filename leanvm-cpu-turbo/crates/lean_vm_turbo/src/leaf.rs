@@ -171,13 +171,13 @@ impl LeafBlock {
         let real = self.rows.saturating_sub(z0).min(out.len());
         let (real_out, padding) = out.split_at_mut(real);
         padding.fill(MaybeUninit::new(F64::ONE));
-        if self.const_part == F128::ZERO && self.terms.len() == 1 {
-            if let (Source::Col(col_i), c) = self.terms[0] {
-                if c == F128::ONE {
-                    real_out.write_copy_of_slice(&cols[col_i][z0..z0 + real]);
-                    return unsafe { out.assume_init_mut() };
-                }
-            }
+        if self.const_part == F128::ZERO
+            && self.terms.len() == 1
+            && let (Source::Col(col_i), c) = self.terms[0]
+            && c == F128::ONE
+        {
+            real_out.write_copy_of_slice(&cols[col_i][z0..z0 + real]);
+            return unsafe { out.assume_init_mut() };
         }
         let mut index = g_pow(z0);
         for (i, slot) in real_out.iter_mut().enumerate() {
@@ -1144,6 +1144,7 @@ fn known_claim(claims: &[ColumnClaim], col: usize, point: &[F128]) -> bool {
     claims.iter().any(|c| c.col == col && c.point == point)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decompose_prove(
     blocks: &[Block],
     lay: &Layout,
@@ -1241,6 +1242,7 @@ pub(crate) struct BusProof {
     pub forms: [Vec<BusForm>; N_BUS_TREES],
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_balance(
     push: &[Block],
     pull: &[Block],

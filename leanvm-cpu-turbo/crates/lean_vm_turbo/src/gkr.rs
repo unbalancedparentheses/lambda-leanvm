@@ -11,7 +11,7 @@
 //!    cuts `mul_sum`s from `6 → 5` per group using branchless 3-op/5-op `times_x`/`times_x2` (0 CLMULs!),
 //!    recovering `(q0+q1, c2, c3, c4)` once per `Message::flush()` (every 512 groups).
 //! 3. **THP (`uninit_huge_vec`) + Reusable Layer Ping-Pong `groups`/`spare` + Single-Dispatch `message_all`
-//!    + `32 MiB` L3 Streaming Cutoff:** eliminates 18× `mmap`/`munmap` TLB shootdowns per proof and keeps
+//!    and `32 MiB` L3 Streaming Cutoff:** eliminates 18× `mmap`/`munmap` TLB shootdowns per proof and keeps
 //!    <= 32 MiB layers hot in Zen 5's 64 MiB L3!
 
 use std::mem::MaybeUninit;
@@ -3505,10 +3505,10 @@ mod tests {
 
         // Expected parent layer (products of 4-tuples)
         let prod_ext = |v: &[F128]| -> Vec<F128> {
-            v.chunks_exact(4).map(|c| c[0] * c[1] * c[2] * c[3]).collect()
+            v.as_chunks::<4>().0.iter().map(|c| c[0] * c[1] * c[2] * c[3]).collect()
         };
         let prod_base = |v: &[F64]| -> Vec<F128> {
-            v.chunks_exact(4).map(|c| F128::from(c[0] * c[1] * c[2] * c[3])).collect()
+            v.as_chunks::<4>().0.iter().map(|c| F128::from(c[0] * c[1] * c[2] * c[3])).collect()
         };
         // Point with `point[0] == 0` (triggers r == 0 fallback!) and `point[1] == 1`, `point[2] == non-zero`
         let mut pt = vec![F128::ZERO, F128::ONE];
@@ -3519,6 +3519,7 @@ mod tests {
         // Pack into `ExtGroups` and `BaseGroups` with an uninitialized `ones` tail (groups 96..128)
         // to exercise both zero-UB `MaybeUninit` `ones`-skipping AND `r == 0` / `r == 1` scalar fallback!
         let live_elems = 96 * 64;
+        #[allow(clippy::single_range_in_vec_init)]
         let ones_rows = vec![(live_elems / 4)..(n_elems / 4)];
         let mut ext0 = ext0;
         let mut ext1 = ext1;

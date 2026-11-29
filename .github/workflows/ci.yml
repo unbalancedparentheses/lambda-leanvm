@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  cpu-prover:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86-64-v3 (portable)
+            os: ubuntu-latest
+            rustflags: "-C target-cpu=x86-64-v3"
+          - name: macOS Apple Silicon (aarch64)
+            os: macos-latest
+            rustflags: "-C target-cpu=native"
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bootstrap read-only repos/leanVM
+        run: ./scripts/setup.sh
+      - name: Install Rust nightly (edition 2024 / portable_simd)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: clippy, rustfmt
+      - name: Check upstream-prs patches apply cleanly
+        run: |
+          for p in upstream-prs/*.patch; do
+            git -C repos/leanVM apply --check "../../$p"
+          done
+      - name: Check clippy (-D warnings)
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: cargo clippy --workspace --all-targets --manifest-path leanvm-cpu-turbo/Cargo.toml -- -D warnings
+      - name: Run unit tests (0-byte-diff & portability)
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: cargo test --release --workspace --manifest-path leanvm-cpu-turbo/Cargo.toml
+
+  hdl-golden:
+    name: Hardware Golden Models (leanvm-hdl)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Python bit-exact hardware golden models
+        run: python3 leanvm-hdl/scripts/verify_models.py

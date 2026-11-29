@@ -495,6 +495,7 @@ fn fill_keccak_non_output_columns(
             }
             let live = len.min(n_rows - start);
             let mut buf = [[F64::ZERO; RUN]; ACTIVE];
+            #[allow(clippy::needless_range_loop)]
             for j in 0..live {
                 let r = rows.get(start + j);
                 let info = pc_table[r.pc as usize].expect("KECCAK trace row must point to Op::Keccak");
@@ -633,6 +634,7 @@ fn build_with_gpow(
                     let page = exec.mem.page(at >> page_log);
                     for line in (at..at + BLOCK).step_by(LINE) {
                         let mut buf = [[F64::ZERO; LINE]; 3];
+                        #[allow(clippy::needless_range_loop)]
                         for j in 0..LINE {
                             let [lo, hi, count] = values(page, line + j);
                             buf[0][j] = lo;
