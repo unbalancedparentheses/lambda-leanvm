@@ -94,10 +94,10 @@ Or run the end-to-end benchmark directly:
 
 ```bash
 cd leanvm-cpu-turbo
-cargo run --release --bin leanvm_xmss_turbo                 # 1,400 signatures, rate 1/4
-RATE=1 cargo run --release --bin leanvm_xmss_turbo          # rate 1/2
-RECURSION=1 cargo run --release --bin leanvm_xmss_turbo     # 8→1 recursion
-PHASES=1 cargo run --release --bin leanvm_xmss_turbo        # per-phase timings
+cargo run --release -p lean_vm_turbo --bin leanvm_xmss_turbo                 # 1,400 signatures, rate 1/4
+RATE=1 cargo run --release -p lean_vm_turbo --bin leanvm_xmss_turbo          # rate 1/2
+RECURSION=1 cargo run --release -p lean_vm_turbo --bin leanvm_xmss_turbo     # 8→1 recursion
+PHASES=1 cargo run --release -p lean_vm_turbo --bin leanvm_xmss_turbo        # per-phase timings
 ```
 
 Each run fails if either proof fails EF's verifier or if a single byte differs from EF's proof.
