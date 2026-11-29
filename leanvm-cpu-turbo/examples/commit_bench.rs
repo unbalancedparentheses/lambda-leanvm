@@ -23,7 +23,66 @@ fn best<R>(n: usize, mut f: impl FnMut() -> R) -> f64 {
     best
 }
 
+/// Run `f` on `threads` threads at QoS `class` (0x21 interactive: performance cores; 0x11 utility: efficiency).
+#[cfg(target_os = "macos")]
+fn on_qos(class: u32, threads: usize, f: impl Fn() + Sync) -> f64 {
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+    }
+    let t = Instant::now();
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                unsafe { pthread_set_qos_class_self_np(class, 0) };
+                f()
+            });
+        }
+    });
+    t.elapsed().as_secs_f64()
+}
+
 fn main() {
+    #[cfg(target_os = "macos")]
+    if std::env::var("ECORE").is_ok() {
+        use leanvm_cpu_turbo::keccak_neon as k;
+        let per = 1usize << 16;
+        let run = |name: &str, class: u32, threads: usize, f: &(dyn Fn(&mut [[u64; STATE_LANES]]) + Sync)| {
+            let secs = on_qos(class, threads, || {
+                let mut st: Vec<[u64; STATE_LANES]> = (0..per).map(|s| core::array::from_fn(|i| (i + s) as u64)).collect();
+                for _ in 0..8 {
+                    f(&mut st);
+                }
+                std::hint::black_box(&st);
+            });
+            println!("{name:>28} x{threads:2}: {:.2} ns/perm aggregate", secs * 1e9 / (per * 8 * threads) as f64);
+        };
+        let both = |name: &str, pf: &(dyn Fn(&mut [[u64; STATE_LANES]]) + Sync), ef: &(dyn Fn(&mut [[u64; STATE_LANES]]) + Sync)| {
+            let work = |f: &(dyn Fn(&mut [[u64; STATE_LANES]]) + Sync)| {
+                let mut st: Vec<[u64; STATE_LANES]> = (0..per).map(|s| core::array::from_fn(|i| (i + s) as u64)).collect();
+                for _ in 0..8 {
+                    f(&mut st);
+                }
+                std::hint::black_box(&st);
+            };
+            let t = Instant::now();
+            std::thread::scope(|s| {
+                s.spawn(|| on_qos(0x21, 5, || work(pf)));
+                s.spawn(|| on_qos(0x11, 12, || work(ef)));
+            });
+            println!("{name:>28}: {:.2} ns/perm aggregate (17 threads, wall)", t.elapsed().as_secs_f64() * 1e9 / (per * 8 * 17) as f64);
+        };
+        both("P x2 + E x2", &|s| k::keccak_f_many(s), &|s| k::keccak_f_many(s));
+        both("P x3 + E x3", &|s| k::keccak_f_many3(s), &|s| k::keccak_f_many3(s));
+        both("P x3 + E x2", &|s| k::keccak_f_many3(s), &|s| k::keccak_f_many(s));
+        both("P x2 + E x3", &|s| k::keccak_f_many(s), &|s| k::keccak_f_many3(s));
+        for (cls, n, tag) in [(0x11u32, 12usize, "E"), (0x21, 5, "P")] {
+            run(&format!("{tag} XAR 2-way"), cls, n, &|s| k::keccak_f_many(s));
+            run(&format!("{tag} XAR+scalar 3"), cls, n, &|s| k::keccak_f_many3(s));
+            run(&format!("{tag} EF lanes"), cls, n, &|s| primitives::hash::keccak_f_many(s));
+            run(&format!("{tag} scalar"), cls, n, &|s| s.iter_mut().for_each(|x| { for &rc in &primitives::hash::RC { k::round_scalar(x, rc) } }));
+        }
+        return;
+    }
     parallel::init();
     let n = 1usize << 16;
     let mut states: Vec<[u64; STATE_LANES]> =
@@ -43,6 +102,8 @@ fn main() {
         println!("XAR+scalar keccak_f_many3 all threads: {:.2} ns/perm", t * 1e9 / big.len() as f64);
         let t = best(5, || parallel::chunks_mut(&mut big, 3 * 1024, |_, c| if leanvm_cpu_turbo::keccak_neon::scalar_pipes_spare() { leanvm_cpu_turbo::keccak_neon::keccak_f_many3(c) } else { leanvm_cpu_turbo::keccak_neon::keccak_f_many(c) }));
         println!("by core type all threads: {:.2} ns/perm", t * 1e9 / big.len() as f64);
+        let t = best(5, || parallel::chunks_mut(&mut big, 3 * 1024, |_, c| if leanvm_cpu_turbo::keccak_neon::scalar_pipes_spare() { leanvm_cpu_turbo::keccak_neon::keccak_f_many(c) } else { leanvm_cpu_turbo::keccak_neon::keccak_f_many3(c) }));
+        println!("inverse (P x2, E x3) all threads: {:.2} ns/perm", t * 1e9 / big.len() as f64);
     }
     let t = best(5, || {
         for s in states.iter_mut() {
