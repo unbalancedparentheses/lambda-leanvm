@@ -12,7 +12,7 @@
 //! 3. Vectorized AVX-512 `folded.block` (`F128x8::from(F64x8)` instead of scalar loop + precomputed
 //!    constant `cx` lanes).
 
-use core::arch::x86_64::*;
+use crate::simd512::*;
 use std::cell::RefCell;
 use std::mem::MaybeUninit;
 use std::sync::OnceLock;
@@ -24,7 +24,6 @@ use pcs::ntt::AdditiveNttF64;
 use pcs::stack_open::{RingSwitchOpen, StackClaim};
 use pcs::whir::{ProverConfig, eval_sk_at_vks};
 use primitives::bit_fold::{BLOCK as BF_ROWS, BitFold};
-use primitives::bits::bit_transpose_64bytes_m512;
 use primitives::field::{
     Acc8, F64, F128, F128Unreduced, F128x8, Weights8, dot_base, fold_pairs8_ext, msg_lone8_ext,
     msg_terms8_ext, mul4, powers, xor_into8,
@@ -41,6 +40,15 @@ use crate::ntt_turbo::{
     TurboCodeword, TurboCutTree, TurboMerkleBuilder, codeword_rows, encode_interleaved_reusing, encode_lane_major_reusing,
     transpose_butterfly_lanes,
 };
+
+/// `sum a_i * b_i`, unreduced: one wide product per lane on AVX-512, EF's dot product elsewhere.
+#[inline(always)]
+fn dot8(a: F128x8, b: F128x8) -> Acc8 {
+    #[cfg(turbo_avx512)]
+    return a.mul_unreduced(b);
+    #[cfg(not(turbo_avx512))]
+    primitives::field::msg_lone8_ext(&a.to_array(), &b.to_array())
+}
 
 const DEGREE_E: usize = 128;
 const PACKING_WIDTH: usize = 64;
@@ -1286,7 +1294,6 @@ fn s0_at<T: Coef>(block: &[T], q: usize, first: usize, outside: impl Fn(usize) -
 /// Direct AVX-512 `mul_x_block` for `F64`: **1 `VPCLMULQDQ`** per 8 elements (odd lanes have
 /// `a[0] == F64::ONE` -> blended directly without multiplication!).
 fn mul_x_block_f64(block: &[F64], first: usize, outside: impl Fn(usize) -> F64, out: &mut [F64]) {
-    use primitives::field::gf2_64x2::x86_64::reduce_halves512;
     let a = xmul_constants();
     unsafe {
         let zero = _mm512_setzero_si512();
@@ -1321,7 +1328,6 @@ fn mul_x_block_f128_planar(
     out_lo: &mut [F64],
     out_hi: &mut [F64],
 ) {
-    use primitives::field::gf2_64x2::x86_64::reduce_halves512;
     let a = xmul_constants();
     unsafe {
         let idx_sa = _mm512_setr_epi64(0, 0, 1, 2, 3, 4, 5, 6);
@@ -1661,7 +1667,6 @@ impl Folded<'_> {
         out_lo: &mut [MaybeUninit<F64>],
         out_hi: &mut [MaybeUninit<F64>],
     ) {
-        use primitives::field::gf2_64x2::x86_64::{reduce_halves512, times_x512};
         let n = out_lo.len();
         let n_chunks = n / 8;
         let alpha = self.ch.alpha;
@@ -1792,7 +1797,6 @@ impl Folded<'_> {
         out_lo: &'o mut [MaybeUninit<F64>],
         out_hi: &'o mut [MaybeUninit<F64>],
     ) -> (&'o mut [F64], &'o mut [F64]) {
-        use primitives::field::gf2_64x2::x86_64::reduce_halves512;
         let n = out_lo.len();
         debug_assert_eq!(out_hi.len(), n);
         let alpha = self.ch.alpha;
@@ -2558,10 +2562,10 @@ impl Dense {
                             F128x8::from_array(wh.try_into().unwrap()),
                         );
                         let xfm = F128x8::from_array(xf8);
-                        acc[0] ^= w0.mul_unreduced(gm);
-                        acc[1] ^= (w0 + w1).mul_unreduced(fm);
-                        acc[2] ^= w0.mul_unreduced(xfm);
-                        acc[3] ^= w1.mul_unreduced(xfm);
+                        acc[0] ^= dot8(w0, gm);
+                        acc[1] ^= dot8(w0 + w1, fm);
+                        acc[2] ^= dot8(w0, xfm);
+                        acc[3] ^= dot8(w1, xfm);
                     }
                 } else {
                     let mut sc = [F128Unreduced::ZERO; 4];
@@ -3374,7 +3378,7 @@ pub fn open_commitment_turbo_raw(
                 let (e8, er) = eq[at].as_chunks::<8>();
                 let mut acc = Acc8::ZERO;
                 for (a, b) in p8.iter().zip(e8) {
-                    acc ^= F128x8::from_array(a).mul_unreduced(F128x8::from_array(b));
+                    acc ^= dot8(F128x8::from_array(a), F128x8::from_array(b));
                 }
                 let mut rem = F128Unreduced::ZERO;
                 for (&a, &b) in pr.iter().zip(er) {

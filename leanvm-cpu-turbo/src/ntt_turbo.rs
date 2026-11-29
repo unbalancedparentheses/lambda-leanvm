@@ -7,7 +7,7 @@
 //!    compute, codeword memory, and Merkle leaf sponge absorptions), matching EF's exact
 //!    zero-prefixed Merkle root bit-for-bit!
 
-use core::arch::x86_64::*;
+use crate::simd512::*;
 use std::cell::RefCell;
 use std::mem::MaybeUninit;
 use std::sync::OnceLock;
@@ -17,8 +17,9 @@ use fiat_shamir::merkle::{Hash, MerklePath};
 use parallel::SendPtr;
 use pcs::ntt::AdditiveNttF64;
 use primitives::field::F64;
-use primitives::hash::{OUT_LEN, RATE, RC, STATE_LANES, hash_many_from_state_uninit, lanes, zero_prefix_state};
-use primitives::simd::{from_words, load, load_prefix, store, store_prefix, transpose8, xor};
+#[cfg(turbo_avx512)]
+use primitives::hash::RC;
+use primitives::hash::{OUT_LEN, RATE, STATE_LANES, hash_many_from_state_uninit, lanes, zero_prefix_state};
 use primitives::stream::Stream;
 use primitives::{cast_slice, log2_strict_usize};
 
@@ -707,7 +708,7 @@ fn fill_stage_tiles(
                 if (pad_lines >> k) & 1 == 0 {
                     let off = block(k) * msg_rows + pf_off;
                     unsafe {
-                        _mm_prefetch(msg.as_ptr().add(off).cast::<i8>(), _MM_HINT_T0);
+                        _mm_prefetch::<_MM_HINT_T0>(msg.as_ptr().add(off).cast::<i8>());
                     }
                 }
             }
@@ -1426,6 +1427,7 @@ const PAD_FIRST_U64: u64 = 0x01;
 const END_BIT_U64: u64 = 0x80u64 << 56;
 
 #[inline(always)]
+#[cfg(turbo_avx512)]
 unsafe fn xor5_512(a: __m512i, b: __m512i, c: __m512i, d: __m512i, e: __m512i) -> __m512i {
     unsafe {
         let t = _mm512_ternarylogic_epi64::<0x96>(a, b, c);
@@ -1436,6 +1438,7 @@ unsafe fn xor5_512(a: __m512i, b: __m512i, c: __m512i, d: __m512i, e: __m512i) -
 /// Zero-spill in-place 8-way AVX-512 Keccak-f[1600] round (`<= 31` live ZMMs: `a[0..25]` stays
 /// 100% register-pinned across all 24 rounds, eliminating the 25-ZMM `e` ping-pong buffer!).
 #[inline(always)]
+#[cfg(turbo_avx512)]
 unsafe fn keccak_round_inplace_x8(a: &mut [__m512i; STATE_LANES], rc: u64) {
     unsafe {
         // Theta: c[0..5] (5 ZMMs) + d (1 ZMM) = 31 ZMMs live, then c[0..5] all die!
@@ -1512,6 +1515,7 @@ unsafe fn keccak_round_inplace_x8(a: &mut [__m512i; STATE_LANES], rc: u64) {
 
 /// Final round computing ONLY the 4 digest lanes `a[0..4]` (Keccak-256 output).
 #[inline(always)]
+#[cfg(turbo_avx512)]
 unsafe fn keccak_final_row0_x8(a: &mut [__m512i; STATE_LANES], rc: u64) {
     unsafe {
         let c0 = xor5_512(a[0], a[5], a[10], a[15], a[20]);
@@ -1537,6 +1541,7 @@ unsafe fn keccak_final_row0_x8(a: &mut [__m512i; STATE_LANES], rc: u64) {
 }
 
 #[inline(always)]
+#[cfg(turbo_avx512)]
 unsafe fn keccak_permute_x8(a: &mut [__m512i; STATE_LANES]) {
     unsafe {
         for &rc in &RC {
@@ -1546,6 +1551,7 @@ unsafe fn keccak_permute_x8(a: &mut [__m512i; STATE_LANES]) {
 }
 
 #[inline(always)]
+#[cfg(turbo_avx512)]
 unsafe fn keccak_permute_first_row_x8(a: &mut [__m512i; STATE_LANES]) {
     unsafe {
         for &rc in &RC[..RC.len() - 1] {
@@ -1556,6 +1562,7 @@ unsafe fn keccak_permute_first_row_x8(a: &mut [__m512i; STATE_LANES]) {
 }
 
 #[inline(always)]
+#[cfg(turbo_avx512)]
 unsafe fn store_digests_x8(st: &[__m512i; STATE_LANES], out: &mut [MaybeUninit<Hash>]) {
     unsafe {
         let zero = _mm512_setzero_si512();
@@ -1573,6 +1580,7 @@ unsafe fn store_digests_x8(st: &[__m512i; STATE_LANES], out: &mut [MaybeUninit<H
 /// Absorb `count <= 17` virtual `u64` words starting at `block_w0` across 8 leaves directly from
 /// `rows` (skipping leading `pad_words` zeroes and using scalar gather for single-word `w = 16`!).
 #[inline(always)]
+#[cfg(turbo_avx512)]
 unsafe fn absorb_words_x8(
     st: &mut [__m512i; STATE_LANES],
     base_ptr: *const u64,
@@ -1634,6 +1642,7 @@ unsafe fn absorb_words_x8(
 }
 
 #[inline(always)]
+#[cfg(turbo_avx512)]
 unsafe fn gather_word_x8(base_ptr: *const u64, row_words: usize, src_w: usize) -> __m512i {
     unsafe {
         _mm512_set_epi64(
@@ -1650,6 +1659,7 @@ unsafe fn gather_word_x8(base_ptr: *const u64, row_words: usize, src_w: usize) -
 }
 
 #[inline(always)]
+#[cfg(turbo_avx512)]
 unsafe fn load_transpose8(base_ptr: *const u64, row_words: usize, src_w: usize) -> [__m512i; 8] {
     unsafe {
         let rows8 = std::array::from_fn(|l| _mm512_loadu_si512(base_ptr.add(l * row_words + src_w).cast()));
@@ -1658,6 +1668,7 @@ unsafe fn load_transpose8(base_ptr: *const u64, row_words: usize, src_w: usize) 
 }
 
 #[inline(always)]
+#[cfg(turbo_avx512)]
 unsafe fn xor_block17_x8(st: &mut [__m512i; STATE_LANES], base_ptr: *const u64, row_words: usize, src_w: usize) {
     unsafe {
         let c0 = load_transpose8(base_ptr, row_words, src_w);
@@ -1674,6 +1685,7 @@ unsafe fn xor_block17_x8(st: &mut [__m512i; STATE_LANES], base_ptr: *const u64, 
 
 /// Branchless specialized 8-way AVX-512 Keccak-256 leaf hasher for L0 commits (`row_words=56, pad_words=8, ZERO_STATE`).
 #[inline(never)]
+#[cfg(turbo_avx512)]
 unsafe fn hash_leaves_x8_rw56_pad8(rows: &[u64], groups: usize, out: &mut [MaybeUninit<Hash>]) {
     const RW: usize = 56;
     unsafe {
@@ -1719,6 +1731,7 @@ unsafe fn hash_leaves_x8_rw56_pad8(rows: &[u64], groups: usize, out: &mut [Maybe
 
 /// Branchless specialized 8-way AVX-512 Keccak-256 leaf hasher for WHIR L1..L4 commits (`row_words=32, pad_words=0, ZERO_STATE`).
 #[inline(never)]
+#[cfg(turbo_avx512)]
 unsafe fn hash_leaves_x8_rw32_pad0(rows: &[u64], groups: usize, out: &mut [MaybeUninit<Hash>]) {
     const RW: usize = 32;
     unsafe {
@@ -1758,6 +1771,7 @@ unsafe fn hash_leaves_x8_rw32_pad0(rows: &[u64], groups: usize, out: &mut [Maybe
 
 /// Zero-copy pad-aware 8-way AVX-512 Keccak-256 leaf hasher (ZERO `Tile::extend` copy!).
 #[inline(never)]
+#[cfg(turbo_avx512)]
 unsafe fn hash_leaves_x8_avx512(
     rows: &[u64],
     row_words: usize,
@@ -1817,6 +1831,7 @@ unsafe fn hash_leaves_x8_avx512(
 /// Specialized 8-way AVX-512 Keccak-256 internal Merkle node compression (`64 B = 8 u64s` per pair):
 /// single `transpose8`, zero initial-state XOR, `permute_first_row_x8`, zero runtime dispatch!
 #[inline(never)]
+#[cfg(turbo_avx512)]
 unsafe fn hash_pairs_x8_avx512(children: &[Hash], out: &mut [MaybeUninit<Hash>]) {
     unsafe {
         let n_pairs = out.len();
@@ -1844,6 +1859,130 @@ unsafe fn hash_pairs_x8_avx512(children: &[Hash], out: &mut [MaybeUninit<Hash>])
             let rem_bytes = children[2 * done..].as_flattened();
             hash_many_from_state_uninit(rem_bytes, 2 * OUT_LEN, &ZERO_STATE, digest_bytes(&mut out[done..]));
         }
+    }
+}
+
+/// Leaf `i` is `zeros(pad_words) ‖ rows[i]`, absorbed from `state`, one digest per row.
+#[inline]
+fn hash_leaves(rows: &[u64], row_words: usize, pad_words: usize, state: &[u64; STATE_LANES], out: &mut [MaybeUninit<Hash>]) {
+    #[cfg(turbo_avx512)]
+    // SAFETY: the cfg enables AVX-512, and `rows` holds `out.len()` rows of `row_words`.
+    unsafe {
+        hash_leaves_x8_avx512(rows, row_words, pad_words, state, out)
+    };
+    #[cfg(turbo_neon)]
+    hash_leaves_x2_neon(rows, row_words, pad_words, state, out);
+}
+
+/// Parent `i` is the hash of children `2 i` and `2 i + 1`.
+#[inline]
+fn hash_pairs(children: &[Hash], out: &mut [MaybeUninit<Hash>]) {
+    #[cfg(turbo_avx512)]
+    // SAFETY: the cfg enables AVX-512, and `children` holds two per parent.
+    unsafe {
+        hash_pairs_x8_avx512(children, out)
+    };
+    #[cfg(turbo_neon)]
+    hash_pairs_x2_neon(children, out);
+}
+
+/// Two leaves per two-way `XAR` Keccak ([`crate::keccak_neon`]), zero padding skipped, an odd last leaf scalar.
+#[cfg(turbo_neon)]
+fn hash_leaves_x2_neon(
+    rows: &[u64],
+    row_words: usize,
+    pad_words: usize,
+    state: &[u64; STATE_LANES],
+    out: &mut [MaybeUninit<Hash>],
+) {
+    use crate::keccak_neon::{V, load2, permute};
+    use core::arch::aarch64::*;
+
+    let n = out.len();
+    assert!(rows.len() >= n * row_words);
+    let total = pad_words + row_words;
+    let (blocks, rem) = (total / RATE_LANES, total % RATE_LANES);
+    // SAFETY: NEON is baseline.
+    let pair = |a: u64, b: u64| -> V { unsafe { vcombine_u64(vcreate_u64(a), vcreate_u64(b)) } };
+    let xor = |a: V, b: V| -> V { unsafe { veorq_u64(a, b) } };
+    let (pad_first, end_bit) = (pair(PAD_FIRST_U64, PAD_FIRST_U64), pair(END_BIT_U64, END_BIT_U64));
+    let init = load2(state, state);
+    let (digests, tail) = out.as_chunks_mut::<2>();
+    for (i, d) in digests.iter_mut().enumerate() {
+        let (a, b) = (&rows[2 * i * row_words..][..row_words], &rows[(2 * i + 1) * row_words..][..row_words]);
+        let mut st = init;
+        // Image word `w` is row word `w - pad_words`, or zero before it.
+        let absorb = |st: &mut [V; STATE_LANES], start: usize, lanes: usize| {
+            for (j, lane) in st[..lanes].iter_mut().enumerate() {
+                if let Some(w) = (start + j).checked_sub(pad_words) {
+                    *lane = xor(*lane, pair(a[w], b[w]));
+                }
+            }
+        };
+        for blk in 0..blocks {
+            absorb(&mut st, blk * RATE_LANES, RATE_LANES);
+            permute(&mut st);
+        }
+        absorb(&mut st, blocks * RATE_LANES, rem);
+        st[rem] = xor(st[rem], pad_first);
+        st[RATE_LANES - 1] = xor(st[RATE_LANES - 1], end_bit);
+        permute(&mut st);
+        store_digests_x2(&st, d);
+    }
+    if !tail.is_empty() {
+        let last = n - 1;
+        let mut image = vec![0u64; total];
+        image[pad_words..].copy_from_slice(&rows[last * row_words..][..row_words]);
+        hash_many_from_state_uninit(cast_slice(&image), 8 * total, state, digest_bytes(tail));
+    }
+}
+
+/// Two parents per two-way Keccak: a 64-byte image, one block.
+#[cfg(turbo_neon)]
+fn hash_pairs_x2_neon(children: &[Hash], out: &mut [MaybeUninit<Hash>]) {
+    use crate::keccak_neon::{V, permute};
+    use core::arch::aarch64::*;
+
+    let n = out.len();
+    assert_eq!(children.len(), 2 * n);
+    let words: &[u64] = cast_slice(children.as_flattened());
+    // SAFETY: NEON is baseline.
+    let pair = |a: u64, b: u64| -> V { unsafe { vcombine_u64(vcreate_u64(a), vcreate_u64(b)) } };
+    // SAFETY: NEON is baseline.
+    let zero: V = unsafe { vdupq_n_u64(0) };
+    let (digests, tail) = out.as_chunks_mut::<2>();
+    for (i, d) in digests.iter_mut().enumerate() {
+        let (a, b) = (&words[16 * i..][..8], &words[16 * i + 8..][..8]);
+        let mut st = [zero; STATE_LANES];
+        for j in 0..8 {
+            st[j] = pair(a[j], b[j]);
+        }
+        st[8] = pair(PAD_FIRST_U64, PAD_FIRST_U64);
+        st[RATE_LANES - 1] = pair(END_BIT_U64, END_BIT_U64);
+        permute(&mut st);
+        store_digests_x2(&st, d);
+    }
+    if !tail.is_empty() {
+        let at = 2 * (n - 1);
+        hash_many_from_state_uninit(children[at..].as_flattened(), 2 * OUT_LEN, &ZERO_STATE, digest_bytes(tail));
+    }
+}
+
+/// The two digests of a two-way state: its first four lanes, little-endian.
+#[cfg(turbo_neon)]
+#[inline(always)]
+fn store_digests_x2(st: &[crate::keccak_neon::V; STATE_LANES], out: &mut [MaybeUninit<Hash>; 2]) {
+    use core::arch::aarch64::*;
+    let mut d = [[0u64; 4]; 2];
+    for (k, lane) in st[..4].iter().enumerate() {
+        // SAFETY: NEON is baseline.
+        unsafe {
+            d[0][k] = vgetq_lane_u64::<0>(*lane);
+            d[1][k] = vgetq_lane_u64::<1>(*lane);
+        }
+    }
+    for (o, d) in out.iter_mut().zip(d) {
+        o.write(cast_slice::<u64, u8>(&d).try_into().unwrap());
     }
 }
 
@@ -1877,7 +2016,7 @@ impl LeafHasher {
 
     #[inline]
     fn hash_words(&self, rows: &[u64], out: &mut [MaybeUninit<Hash>]) {
-        unsafe { hash_leaves_x8_avx512(rows, self.row_words, self.pad_words, &self.state, out) };
+        hash_leaves(rows, self.row_words, self.pad_words, &self.state, out);
     }
 }
 
@@ -1913,7 +2052,7 @@ impl Nodes {
         for j in level..level + height {
             let (children, parents) = unsafe { (self.level_mut(j, first, n), self.level_mut(j + 1, first / 2, n / 2)) };
             let children = unsafe { children.assume_init_ref() };
-            unsafe { hash_pairs_x8_avx512(children, parents) };
+            hash_pairs(children, parents);
             (first, n) = (first / 2, n / 2);
         }
     }
@@ -2007,7 +2146,7 @@ impl TurboMerkleBuilder {
                 let (mut src, mut dst, mut m) = (a, b, chunk);
                 for _ in 0..self.cut {
                     let children = src[..m].assume_init_ref();
-                    hash_pairs_x8_avx512(children, &mut dst[..m / 2]);
+                    hash_pairs(children, &mut dst[..m / 2]);
                     (src, dst, m) = (dst, src, m / 2);
                 }
                 self.nodes

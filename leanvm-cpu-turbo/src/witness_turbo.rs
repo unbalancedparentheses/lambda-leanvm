@@ -13,13 +13,12 @@
 //! while advancing 1..2 Keccak rounds in AVX-512 (`vpternlogq` `0x96` Theta + `0xd2` Chi) happens
 //! 100% inside each core's 1 MiB L2 cache with ZERO extra DRAM traffic!
 
-use core::arch::x86_64::*;
+use crate::simd512::*;
 use std::cell::RefCell;
 use std::mem::MaybeUninit;
 
 use keccak_gkr::{OutputClaim, Shape};
 use parallel::SendPtr;
-use primitives::bits::bit_transpose_64bytes_m512;
 use primitives::field::{F64, F128, F128Unreduced};
 use primitives::hash::{PI, RC, RHO, ROUNDS, STATE_LANES};
 use primitives::multilinear::eq_table;

@@ -22,8 +22,10 @@ pub mod gkr_products;
 pub mod gkr_skip;
 #[cfg(turbo_avx512)]
 pub mod gkr_tables;
-#[cfg(turbo_avx512)]
+#[cfg(any(turbo_avx512, turbo_neon))]
 pub mod ntt_turbo;
+#[cfg(any(turbo_avx512, turbo_neon))]
+pub mod simd512;
 
 #[cfg(turbo_avx512)]
 pub mod gkr_turbo;
@@ -39,9 +41,9 @@ pub mod huge;
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3", not(turbo_avx512)))]
 pub mod keccak_neon;
 
-#[cfg(turbo_avx512)]
+#[cfg(any(turbo_avx512, turbo_neon))]
 pub mod pcs_turbo;
-#[cfg(not(turbo_avx512))]
+#[cfg(not(any(turbo_avx512, turbo_neon)))]
 #[path = "pcs_portable.rs"]
 pub mod pcs_turbo;
 
