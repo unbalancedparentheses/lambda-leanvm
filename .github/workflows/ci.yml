@@ -132,7 +132,10 @@ jobs:
           B=leanvm-cpu-turbo/target/release/leanvm_xmss_turbo
           if [ "$(uname)" = Darwin ]; then cpu=$(sysctl -n machdep.cpu.brand_string); else cpu=$(lscpu | sed -n 's/^Model name: *//p' | head -1); fi
           {
-            echo "### ${{ matrix.name }}: $cpu ($(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu) threads)"
+            f=$(rustc --print cfg $RUSTFLAGS | sed -n 's/^target_feature="\(.*\)"$/\1/p' | tr '\n' ' ')
+            has() { for x in "$@"; do case " $f " in *" $x "*) ;; *) return 1;; esac; done; }
+            if has avx512f avx512bw gfni vpclmulqdq; then path="Turbo AVX-512"; elif has aes sha3; then path="Turbo NEON"; else path="portable (EF's kernels, so expect ~1.00x)"; fi
+            echo "### ${{ matrix.name }}: $cpu, $(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu) threads, code path: $path"
             echo
             echo "Shared CI runner: timings are noisy and only indicative. Every run asserts 0 byte differences vs EF."
             echo
