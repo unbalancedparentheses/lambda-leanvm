@@ -831,3 +831,121 @@ mod tests {
         }
     }
 }
+
+/// Single-thread per-block timings of the layer's kernels:
+/// `cargo test --release --lib bench_kernels -- --ignored --nocapture`.
+#[cfg(test)]
+mod bench {
+    use primitives::test_rng::Rng;
+    use std::time::Instant;
+
+    use super::*;
+
+    fn time<R>(label: &str, reps: usize, mut f: impl FnMut() -> R) {
+        for _ in 0..reps / 4 + 1 {
+            std::hint::black_box(f());
+        }
+        let t = Instant::now();
+        for _ in 0..reps {
+            std::hint::black_box(f());
+        }
+        println!("{label:<28} {:>8.2} us/block", t.elapsed().as_secs_f64() * 1e6 / reps as f64);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_kernels() {
+        let mut rng = Rng::new(7);
+        let block: Vec<u64> = (0..BITS * 8).map(|_| rng.next_u64()).collect();
+        let weights: Vec<F128> = (0..BITS).map(|_| rng.ext()).collect();
+        let reps = 400;
+        let mut payloads = vec![[Part::ZERO; BITS]; PACKS / PART];
+        let mut rows = vec![[Part::ZERO; 128]; PACKS / PART];
+        let groups = Groups::new(&weights);
+        time("product: embed+products", reps, || {
+            for r in 0..5 {
+                for z in 0..64 {
+                    let js = row_positions(r, z);
+                    let e: [[u32; PACKS]; 5] = std::array::from_fn(|x| embed(words(&block, js[x])));
+                    for x in 0..5 {
+                        let p = products(&e[x], &e[(x + 1) % 5], &e[(x + 2) % 5]);
+                        for (q, part) in payloads.iter_mut().enumerate() {
+                            part[js[x]] = Part::pack(p[PART * q..][..PART].try_into().unwrap());
+                        }
+                    }
+                }
+            }
+            payloads[0][0].0[0]
+        });
+        time("product: add_rows", reps, || {
+            for (payloads, rows) in payloads.iter().zip(rows.iter_mut()) {
+                groups.add_rows(payloads, rows);
+            }
+            rows[0][0].0[0]
+        });
+        let w = rng.ext();
+        time("product: transpose+mul", reps, || {
+            let mut sums = vec![F128Unreduced::ZERO; PAYLOAD_BITS];
+            let mut columns = [[0u64; 64]; 2];
+            for m in 0..PAYLOAD_BITS / 64 {
+                let (q, wd) = (m / PART_WORDS, m % PART_WORDS);
+                for (k, column) in columns.iter_mut().enumerate() {
+                    for (b, word) in column.iter_mut().enumerate() {
+                        *word = rows[q][64 * k + b].0[wd];
+                    }
+                    transpose64(column);
+                }
+                for (t, sum) in sums[64 * m..][..64].iter_mut().enumerate() {
+                    *sum ^= w.mul_unreduced(F128::new(columns[0][t], columns[1][t]));
+                }
+            }
+            sums[0]
+        });
+        let s = rng.ext();
+        let field = PowerField::new(s).unwrap();
+        let polys: Vec<Element> = weights.iter().map(|&w| field.to_poly(w)).collect();
+        let mut skip = SkipBlock::new(&polys);
+        time("skip: run", reps, || {
+            skip.run(&block);
+            skip.get(0)
+        });
+        let fold: Vec<Element> = (0..GROUP).map(|_| field.to_poly(rng.ext())).collect();
+        let fold: [[u64; GROUP]; 2] = std::array::from_fn(|k| std::array::from_fn(|q| fold[q][k]));
+        let mut wide = vec![0u64; 6 * BITS];
+        let mut out = vec![0u64; 2 * ROW];
+        time("tables: build 2 rows", reps, || {
+            for j in 0..BITS {
+                let sums = keccak_gkr::kernels::fold_groups(&embed(words(&block, j)), &fold);
+                for (wide, sum) in wide.as_chunks_mut::<{ 3 * BITS }>().0.iter_mut().zip(&sums) {
+                    let sum: [u64; 3] = super::super::basis::carry(sum);
+                    for (k, &word) in sum.iter().enumerate() {
+                        wide[k * BITS + j] = word;
+                    }
+                }
+            }
+            for (t, wide) in out.as_chunks_mut::<ROW>().0.iter_mut().zip(wide.as_chunks::<{ 3 * BITS }>().0) {
+                field.reduce_row(t, wide, BITS);
+            }
+            out[0]
+        });
+        let claim = Claim {
+            value: F128::ZERO,
+            mu: [F128::ZERO; 16],
+            point: vec![],
+            weights: weights.clone(),
+        };
+        let kappa = rng.ext();
+        let round = Round::new(&field, &claim, &polys, s, kappa);
+        let quad: Vec<Vec<u64>> = (0..4).map(|_| (0..ROW).map(|_| rng.next_u64()).collect()).collect();
+        time("tables/tail: quad add", reps, || {
+            let mut sums = Sums::default();
+            round.add(&mut sums, std::array::from_fn(|k| &quad[k][..]), kappa);
+            sums.0[0][0]
+        });
+        let c = field.to_poly(rng.ext());
+        time("tail: fold_row (2)", reps, || {
+            field.fold_row(&mut out, &quad[0], [(&quad[1][..], &c)], BITS);
+            out[0]
+        });
+    }
+}

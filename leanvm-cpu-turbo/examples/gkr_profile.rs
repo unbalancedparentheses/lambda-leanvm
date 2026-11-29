@@ -49,6 +49,9 @@ fn main() {
     let n: usize = std::env::var("N").ok().and_then(|s| s.parse().ok()).unwrap_or(261_064);
     let repeat: usize = std::env::var("REPEAT").ok().and_then(|s| s.parse().ok()).unwrap_or(5);
     let skip_ef = std::env::var("SKIP_EF").is_ok();
+    if let Some(t) = std::env::var("THREADS").ok().and_then(|s| s.parse().ok()) {
+        parallel::set_num_threads(t);
+    }
     let shape = Shape::new(n, 12);
     let mut rng = Rng::new(0x5EED ^ n as u64);
     let inputs: Vec<[u64; 25]> = (0..n).map(|_| std::array::from_fn(|_| rng.next_u64())).collect();
