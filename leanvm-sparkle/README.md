@@ -20,11 +20,11 @@ python3 scripts/verify_models.py
 
 ## Building & Synthesizing with Sparkle (`Lean 4.32.1`)
 
-Once `elan` + `leanprover/lean4:v4.32.1` is available (e.g., via `nix-shell ../../repos/sparkle/shell.nix`):
+Once `elan` + `leanprover/lean4:v4.32.1` is available (e.g., via `nix-shell ../repos/sparkle/shell.nix`):
 
 ```bash
 # 1. Build Sparkle first (one-time, ~5 min)
-(cd ../../repos/sparkle && lake build && lake build Tools.VedU1Entry)
+(cd ../repos/sparkle && lake build && lake build Tools.VedU1Entry)
 
 # 2. Typecheck proofs and build leanvm-sparkle
 lake build
@@ -33,4 +33,4 @@ lake build
 lake env lean LeanVMSparkle/FieldTower.lean
 ```
 
-See [`../../design/track3-sparkle-fpga-asic.md`](../../design/track3-sparkle-fpga-asic.md) for the full architecture, comparison vs. `lfglabs-dev/lean-silicon`, honest assessment of Sparkle maturity, and FPGA (Alveo U280 / VU9P / Agilex) & ASIC PPA estimates.
+See [`../notes/fpga/track3-sparkle-fpga-asic.md`](../notes/fpga/track3-sparkle-fpga-asic.md) for the full architecture, comparison vs. `lfglabs-dev/lean-silicon`, honest assessment of Sparkle maturity, and FPGA (Alveo U280 / VU9P / Agilex) & ASIC PPA estimates.

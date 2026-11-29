@@ -7,7 +7,7 @@ package «leanvm-sparkle» where
   ]
 
 -- Local Sparkle HDL dependency (Verilean/sparkle, Lean 4.32.1)
-require sparkle from "../../repos/sparkle"
+require sparkle from "../repos/sparkle"
 
 @[default_target]
 lean_lib «LeanVMSparkle» where

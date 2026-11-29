@@ -10,7 +10,6 @@ repos/
 **/.lake/
 **/obj_dir/
 **/build/sim/
-gpu/leanvm-cuda-bmma/build/
 *.gch
 *.o
 *.a
