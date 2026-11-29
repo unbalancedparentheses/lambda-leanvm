@@ -23,7 +23,9 @@ use primitives::hash::{OUT_LEN, RATE, STATE_LANES, hash_many_from_state_uninit, 
 use primitives::stream::Stream;
 use primitives::{cast_slice, log2_strict_usize};
 
-use crate::huge::{assume_init_vec, into_uninit_vec, take_or_alloc_huge};
+#[cfg(turbo_avx512)]
+use crate::huge::take_or_alloc_huge;
+use crate::huge::{assume_init_vec, into_uninit_vec};
 
 const L2_WORDS: usize = 1 << 16; // 512 KiB (words + scratch <= 1 MiB Zen 5 L2)
 const L3_WORDS: usize = 1 << 18; // 2 MiB
@@ -33,12 +35,15 @@ const LANE_VECTORS: usize = 2;
 
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
+#[cfg(turbo_avx512)]
 struct Line([F64; 8]);
 
+#[cfg(turbo_avx512)]
 unsafe impl primitives::Plain for Line {}
 
 /// Alignment-checked 64-byte NT streaming store (zero UB / zero panic on unaligned src or dst!).
 #[inline(always)]
+#[cfg(turbo_avx512)]
 unsafe fn stream_line_f64(stream: &Stream, dst: *mut F64, src: &[F64]) {
     debug_assert_eq!(src.len(), 8);
     if (dst as usize).is_multiple_of(64) {
@@ -636,11 +641,13 @@ impl Plan {
         }
     }
 
+    #[cfg(turbo_avx512)]
     fn reads_lanes(&self) -> bool {
         let g = (self.deep_start - self.start).min(self.max_g);
         self.start < self.deep_start && self.num_ntts.is_multiple_of(8) && self.log_d - self.start - g >= LOG_BATCH
     }
 
+    #[cfg(turbo_avx512)]
     fn rebuilds_from_lanes(&self) -> bool {
         self.reads_lanes() && self.deep_start - self.start <= self.max_g
     }
@@ -653,10 +660,12 @@ impl Plan {
         self.num_ntts << self.log_sub()
     }
 
+    #[cfg(turbo_avx512)]
     fn log_task(&self) -> usize {
         self.log_sub().max(self.max_g.min(self.log_d - par_log(self.log_d)))
     }
 
+    #[cfg(turbo_avx512)]
     fn fuses_rows(&self) -> bool {
         0 < self.deep_start && self.deep_start < self.log_d
     }
@@ -770,12 +779,78 @@ pub fn encode_lane_major_thp(
     encode_lane_major_reusing(ntt, msg, n_lanes, row_words, log_inv_rate, &mut None, on_rows)
 }
 
+#[cfg(turbo_avx512)]
 const KEEP_CODEWORD_MAX_BYTES: usize = 1 << 30;
+
+/// A codeword buffer of `len` words: `slot`'s if it holds that many, else a zeroed one, whose pages the OS maps
+/// on first write.
+///
+/// The codeword slots (`PcsWorkspace::codeword_buf`, `l1_codeword_buf`) only ever receive a finished codeword's
+/// words ([`TurboCodeword::into_uninit_buf`]), whose length is the initialized prefix: so a buffer at least `len`
+/// long holds `len` initialized words.
+#[cfg(turbo_neon)]
+fn take_or_zero(slot: &mut Option<Vec<MaybeUninit<F64>>>, len: usize) -> Vec<F64> {
+    match slot.take() {
+        Some(mut v) if v.len() >= len => {
+            v.truncate(len);
+            // SAFETY: the first `len` words are initialized, by the slots' invariant above.
+            unsafe { assume_init_vec(v) }
+        }
+        _ => vec![F64::ZERO; len],
+    }
+}
+
+#[cfg(turbo_neon)]
+fn as_uninit(words: &mut [F64]) -> &mut [MaybeUninit<F64>] {
+    // SAFETY: same layout; writes through it keep every word initialized.
+    unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), words.len()) }
+}
+
+/// Hand a finished codeword's rows to `on_rows`, in blocks, from every thread.
+#[cfg(turbo_neon)]
+fn hand_over(data: &mut [F64], plan: &Plan, on_rows: &(dyn Fn(usize, &[F64]) + Sync)) {
+    let log_ho = plan.log_handover_rows();
+    parallel::chunks_mut(data, plan.num_ntts << log_ho, |i, rows| on_rows(i << log_ho, rows));
+}
 
 /// Same as [`encode_lane_major_thp`], reusing a pre-faulted THP codeword buffer if provided.
 /// For codewords `> 1 GiB` (e.g., Rate 1/4 `XMSS=1400`), encodes half of the cosets at a time in a
 /// half-size THP buffer and drops it immediately (`TurboCodeword::Nothing`), cutting Peak RSS by ~2 GiB!
+///
+/// On NEON the transform is EF's in-place encode and the rows go to `on_rows` after it, kept whole: there the
+/// AVX-512-shaped fused kernels run at 0.67-0.78x EF's (the transform is compute bound on Apple silicon, see EF's
+/// `ntt::plan`), and one more pass over the codeword costs little next to that.
 pub fn encode_lane_major_reusing(
+    ntt: &AdditiveNttF64,
+    msg: &[F64],
+    n_lanes: usize,
+    row_words: usize,
+    log_inv_rate: usize,
+    buf_reuse: &mut Option<Vec<MaybeUninit<F64>>>,
+    on_rows: &(dyn Fn(usize, &[F64]) + Sync),
+) -> TurboCodeword {
+    #[cfg(turbo_avx512)]
+    return encode_lane_major_fused(ntt, msg, n_lanes, row_words, log_inv_rate, buf_reuse, on_rows);
+    #[cfg(turbo_neon)]
+    {
+        assert!(n_lanes > 0 && n_lanes <= row_words, "n_lanes must lie in 1..={row_words}");
+        assert!(msg.len().is_multiple_of(n_lanes), "msg must hold whole lanes");
+        let msg_rows = msg.len() / n_lanes;
+        assert!(msg_rows > 0 && msg_rows.is_power_of_two(), "msg_rows must be a power of two");
+        let log_rows = log2_strict_usize(msg_rows);
+        let plan = Plan::new(log_rows + log_inv_rate, row_words, log_inv_rate);
+        let mut data = take_or_zero(buf_reuse, row_words << plan.log_d);
+        transpose_lane_major(as_uninit(&mut data[..msg_rows * row_words]), msg, n_lanes, row_words, log_rows);
+        ntt.encode_interleaved_in_place(&mut data, row_words, log_inv_rate);
+        hand_over(&mut data, &plan, on_rows);
+        TurboCodeword::Whole(data, plan)
+    }
+}
+
+/// [`encode_lane_major_reusing`] on the AVX-512 kernels: the Merkle hashing fused into the deep pass, and above
+/// 1 GiB the codeword streamed by half cosets rather than kept.
+#[cfg(turbo_avx512)]
+fn encode_lane_major_fused(
     ntt: &AdditiveNttF64,
     msg: &[F64],
     n_lanes: usize,
@@ -796,11 +871,7 @@ pub fn encode_lane_major_reusing(
 
     // Half-coset streaming path for > 1 GiB codewords (Rate 1/4 XMSS=1400):
     // Holds only half the cosets in RAM, streams deep+Merkle, and drops buffer before `bus` runs!
-    if primitives::REBUILD_OVER_STORE
-        && total_bytes > KEEP_CODEWORD_MAX_BYTES
-        && plan.fuses_rows()
-        && plan.rebuilds_from_lanes()
-    {
+    if total_bytes > KEEP_CODEWORD_MAX_BYTES && plan.fuses_rows() && plan.rebuilds_from_lanes() {
         let g = plan.deep_start - plan.start;
         let log_step = log_d - plan.start - g;
         let rows = 1usize << g;
@@ -990,9 +1061,7 @@ pub fn encode_lane_major_reusing(
 
     let mut data = unsafe { assume_init_vec(buf) };
     let fuses = plan.fuses_rows();
-    // Deferring the deep layers to the queries trades their rebuild for memory, where EF does
-    // (`REBUILD_OVER_STORE`); elsewhere the codeword is kept whole, as EF keeps it.
-    let defer = fuses && primitives::REBUILD_OVER_STORE;
+    let defer = fuses;
 
     // Deep pass
     if plan.deep_start < plan.log_d {
@@ -1040,7 +1109,37 @@ pub fn encode_interleaved_thp(
 }
 
 /// Same as [`encode_interleaved_thp`], reusing a pre-faulted THP buffer from `reuse` when large!
+///
+/// On NEON the transform is EF's in-place encode and the rows go to `on_rows` after it, kept whole: there the
+/// AVX-512-shaped fused kernels run at 0.67-0.78x EF's (the transform is compute bound on Apple silicon, see EF's
+/// `ntt::plan`), and one more pass over the codeword costs little next to that.
 pub fn encode_interleaved_reusing(
+    ntt: &AdditiveNttF64,
+    msg: &[F64],
+    num_ntts: usize,
+    log_inv_rate: usize,
+    on_rows: &(dyn Fn(usize, &[F64]) + Sync),
+    reuse: &mut Option<Vec<MaybeUninit<F64>>>,
+) -> TurboCodeword {
+    #[cfg(turbo_avx512)]
+    return encode_interleaved_fused(ntt, msg, num_ntts, log_inv_rate, on_rows, reuse);
+    #[cfg(turbo_neon)]
+    {
+        assert!(num_ntts > 0 && msg.len().is_multiple_of(num_ntts), "msg must hold whole interleaved rows");
+        let msg_rows = msg.len() / num_ntts;
+        assert!(msg_rows > 0 && msg_rows.is_power_of_two(), "msg_rows must be a power of two");
+        let plan = Plan::new(log2_strict_usize(msg_rows) + log_inv_rate, num_ntts, log_inv_rate);
+        let mut data = take_or_zero(reuse, num_ntts << plan.log_d);
+        data[..msg.len()].copy_from_slice(msg);
+        ntt.encode_interleaved_in_place(&mut data, num_ntts, log_inv_rate);
+        hand_over(&mut data, &plan, on_rows);
+        TurboCodeword::Whole(data, plan)
+    }
+}
+
+/// [`encode_interleaved_reusing`] with the Merkle hashing fused into the deep pass: the AVX-512 kernels.
+#[cfg(turbo_avx512)]
+fn encode_interleaved_fused(
     ntt: &AdditiveNttF64,
     msg: &[F64],
     num_ntts: usize,
@@ -1204,9 +1303,7 @@ pub fn encode_interleaved_reusing(
 
     let mut data = unsafe { assume_init_vec(buf) };
     let fuses = plan.fuses_rows();
-    // Deferring the deep layers to the queries trades their rebuild for memory, where EF does
-    // (`REBUILD_OVER_STORE`); elsewhere the codeword is kept whole, as EF keeps it.
-    let defer = fuses && primitives::REBUILD_OVER_STORE;
+    let defer = fuses;
 
     if plan.deep_start < plan.log_d {
         let log_task = plan.log_task();
