@@ -6,6 +6,16 @@
 //! transparently falls back to 100% byte-identical portable kernels while keeping THP buffer helpers and
 //! the full public API intact.
 
+#![allow(
+    clippy::needless_range_loop,
+    clippy::too_many_arguments,
+    clippy::missing_safety_doc,
+    clippy::new_without_default,
+    clippy::large_enum_variant,
+    clippy::collapsible_if,
+    clippy::chunks_exact_to_as_chunks
+)]
+
 #[cfg(turbo_avx512)]
 pub mod gkr_products;
 #[cfg(turbo_avx512)]

@@ -1059,7 +1059,33 @@ fn print_bd() {
     );
 }
 
+fn print_usage() {
+    println!(
+        "leanvm_xmss_turbo — Byte-identical leanXMSS prover & continuous 8->1 pipeline\n\n\
+         COMMON ENVIRONMENT VARIABLES:\n\
+         \x20 XMSS=1400               Signatures per leaf (default: 1400)\n\
+         \x20 RATE=1|2                WHIR log-inv-rate: 1 = Rate 1/2 (default), 2 = Rate 1/4\n\
+         \x20 REPEAT=3                Warm repetitions (default: 3)\n\
+         \x20 RECURSION=0|1           Also prove 8->1 recursion tree (default: 1)\n\
+         \x20 ONLY=ef|turbo           Run only EF or Turbo in isolation (clean Peak RSS)\n\
+         \x20 CONCURRENT_LEAVES=2     2-CCD concurrent single 8->1 tree\n\
+         \x20 PIPELINE_TREES=8        Run persistent multi-worker 8->1 pipeline (e.g. 8 or 12 trees)\n\
+         \x20 PIPELINE_WORKERS=4      Workers in pipeline (default: 4 for Rate 1/2, 2 for Rate 1/4)\n\
+         \x20 PIPELINE_CONTINUOUS=1   Zero-drain steady-state streaming (default: 1 when trees >= 4)\n\
+         \x20 PIPELINE_STAGGER_MS=400 Initial worker phase stagger in ms (default: 400 on W=4, 420 on W=2)\n\
+         \x20 PIPELINE_PROVER=turbo|ef Prover inside pipeline (default: turbo)\n\
+         \x20 CCD_PHYS_ONLY=0|1       Pin workers to physical cores only (recommended: 1 on Rate 1/4)\n\n\
+         EXAMPLES:\n\
+         \x20 XMSS=1400 RATE=1 RECURSION=1 REPEAT=3 leanvm_xmss_turbo\n\
+         \x20 XMSS=1400 RATE=1 PIPELINE_TREES=8 PIPELINE_WORKERS=4 PIPELINE_CONTINUOUS=1 leanvm_xmss_turbo"
+    );
+}
+
 fn main() {
+    if std::env::args().any(|a| a == "-h" || a == "--help") {
+        print_usage();
+        return;
+    }
     if let Ok(worker_str) = std::env::var("PIPELINE_WORKER") {
         let worker_idx: usize = worker_str.parse().expect("PIPELINE_WORKER index");
         run_pipeline_worker(worker_idx);

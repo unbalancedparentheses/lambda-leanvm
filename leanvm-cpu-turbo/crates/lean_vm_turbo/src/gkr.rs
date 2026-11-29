@@ -14,6 +14,14 @@
 //!    and `32 MiB` L3 Streaming Cutoff:** eliminates 18× `mmap`/`munmap` TLB shootdowns per proof and keeps
 //!    <= 32 MiB layers hot in Zen 5's 64 MiB L3!
 
+#![allow(
+    clippy::needless_range_loop,
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::single_range_in_vec_init
+)]
+
 use std::mem::MaybeUninit;
 use std::ops::Range;
 

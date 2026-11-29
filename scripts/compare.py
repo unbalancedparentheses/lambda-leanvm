@@ -234,6 +234,27 @@ def parse_xmss_iso(ef_out: str, tb_out: str, rate_label: str) -> dict[str, Any]:
     }
 
 
+def parse_pipeline(ef_out: str, tb_out: str, label: str, workers: int, trees: int) -> dict[str, Any]:
+    pat_tree = re.compile(r"Total wall = [\d.]+ s \(([\d.]+) s/tree\) \| THROUGHPUT = ([\d.]+) sigs/s")
+    pat_rss = re.compile(r"Combined Workers PeakRSS = ([\d.]+) GiB")
+    m_ef = pat_tree.search(ef_out)
+    m_tb = pat_tree.search(tb_out)
+    r_ef = pat_rss.search(ef_out)
+    r_tb = pat_rss.search(tb_out)
+    ef_ms = float(m_ef.group(1)) * 1e3 if m_ef else None
+    tb_ms = float(m_tb.group(1)) * 1e3 if m_tb else None
+    zero_diffs = "0 byte differences vs EF" in tb_out
+    return {
+        "workload": f"`leanXMSS` `8→1` Continuous {workers}W ({label}, `{trees}` trees)",
+        "ef_ms": ef_ms,
+        "turbo_ms": tb_ms,
+        "speedup": (ef_ms / tb_ms) if (ef_ms and tb_ms) else None,
+        "ef_rss_gib": float(r_ef.group(1)) if r_ef else None,
+        "turbo_rss_gib": float(r_tb.group(1)) if r_tb else None,
+        "zero_diffs": zero_diffs,
+    }
+
+
 def fmt_time(ms: float | None) -> str:
     if ms is None:
         return "—"
@@ -276,7 +297,9 @@ def main() -> int:
     group = ap.add_mutually_exclusive_group()
     group.add_argument("--quick", action="store_true", help="Fast verification + comparison table (default)")
     group.add_argument("--xmss", action="store_true", help="Full leanXMSS Rate 1/2 & 1/4 + isolated RSS + 2-CCD trees")
+    group.add_argument("--pipeline", action="store_true", help="Continuous multi-worker 8->1 pipeline (EF piped vs Turbo piped)")
     group.add_argument("--full", action="store_true", help="All 8 workloads + isolated RSS + 2-CCD trees")
+    ap.add_argument("--trees", type=int, default=8, help="Trees to measure in --pipeline mode (default: 8)")
     ap.add_argument("--repeat", type=int, default=None, help="Warm repetitions per workload (default: 2 quick, 3 full/xmss)")
     ap.add_argument("--pgo", action="store_true", help="Use PGO binaries from leanvm-cpu-turbo/target-pgo/release/")
     ap.add_argument("--bin-dir", type=Path, default=None, help="Custom directory containing leanvm-cpu-turbo & leanvm_xmss_turbo")
@@ -287,7 +310,7 @@ def main() -> int:
     ap.add_argument("--verbose", action="store_true", help="Stream full benchmark stdout")
     args = ap.parse_args()
 
-    mode = "full" if args.full else ("xmss" if args.xmss else "quick")
+    mode = "full" if args.full else ("pipeline" if args.pipeline else ("xmss" if args.xmss else "quick"))
     repeat = args.repeat if args.repeat is not None else (2 if mode == "quick" else 3)
 
     check_clean_leanvm()
@@ -343,48 +366,70 @@ def main() -> int:
                 return rc1 or rc2
             rows.append(parse_keccak_iso(ef_out, tb_out, n))
 
-    rates = [(1, "Rate `1/2`")] if mode == "quick" else [(1, "Rate `1/2`"), (2, "Rate `1/4`")]
-    for rate, label in rates:
-        rec_flag = "0" if mode == "quick" else "1"
-        r_rep = 1 if mode == "quick" else repeat
-        print(f"[RUN] leanXMSS 1,400 {label} paired (RECURSION={rec_flag}, REPEAT={r_rep})...")
-        rc, out = run_cmd(
-            [xmss_bin],
-            env={"XMSS": "1400", "RATE": str(rate), "REPEAT": str(r_rep), "RECURSION": rec_flag},
-            stream=args.verbose,
-        )
-        if rc != 0:
-            sys.stderr.write(out)
-            return rc
-        rows.extend(parse_xmss_paired(out, label, include_tree=(mode != "quick"), concurrent=False))
-
-        if mode in ("xmss", "full"):
-            print(f"[RUN] leanXMSS 1,400 {label} isolated EF vs TURBO (Peak RSS, REPEAT={repeat})...")
-            rc1, ef_out = run_cmd(
-                [xmss_bin],
-                env={"XMSS": "1400", "RATE": str(rate), "ONLY": "ef", "REPEAT": str(repeat)},
-                stream=args.verbose,
-            )
-            rc2, tb_out = run_cmd(
-                [xmss_bin],
-                env={"XMSS": "1400", "RATE": str(rate), "ONLY": "turbo", "REPEAT": str(repeat)},
-                stream=args.verbose,
-            )
+    if mode == "pipeline":
+        pipe_configs = [
+            (1, "Rate `1/2`", 4, 0),
+            (2, "Rate `1/4`", 2, 1),
+        ]
+        for rate, label, workers, phys_only in pipe_configs:
+            base_env = {
+                "XMSS": "1400",
+                "RATE": str(rate),
+                "PIPELINE_TREES": str(args.trees),
+                "PIPELINE_WORKERS": str(workers),
+                "PIPELINE_CONTINUOUS": "1",
+                "CCD_PHYS_ONLY": str(phys_only),
+            }
+            print(f"[RUN] Continuous {workers}W {label} ({args.trees} trees): EF piped vs Turbo piped...")
+            rc1, ef_out = run_cmd([xmss_bin], env={**base_env, "PIPELINE_PROVER": "ef"}, stream=args.verbose)
+            rc2, tb_out = run_cmd([xmss_bin], env={**base_env, "PIPELINE_PROVER": "turbo", "PIPELINE_VERIFY_EF": "1"}, stream=args.verbose)
             if rc1 != 0 or rc2 != 0:
                 sys.stderr.write(ef_out + tb_out)
                 return rc1 or rc2
-            rows.append(parse_xmss_iso(ef_out, tb_out, label))
-
-            print(f"[RUN] leanXMSS 11,200 {label} 2-CCD Concurrent Tree (CONCURRENT_LEAVES=2)...")
+            rows.append(parse_pipeline(ef_out, tb_out, label, workers, args.trees))
+    else:
+        rates = [(1, "Rate `1/2`")] if mode == "quick" else [(1, "Rate `1/2`"), (2, "Rate `1/4`")]
+        for rate, label in rates:
+            rec_flag = "0" if mode == "quick" else "1"
+            r_rep = 1 if mode == "quick" else repeat
+            print(f"[RUN] leanXMSS 1,400 {label} paired (RECURSION={rec_flag}, REPEAT={r_rep})...")
             rc, out = run_cmd(
                 [xmss_bin],
-                env={"XMSS": "1400", "RATE": str(rate), "CONCURRENT_LEAVES": "2", "REPEAT": "1"},
+                env={"XMSS": "1400", "RATE": str(rate), "REPEAT": str(r_rep), "RECURSION": rec_flag},
                 stream=args.verbose,
             )
             if rc != 0:
                 sys.stderr.write(out)
                 return rc
-            rows.extend(parse_xmss_paired(out, label, include_tree=True, concurrent=True))
+            rows.extend(parse_xmss_paired(out, label, include_tree=(mode != "quick"), concurrent=False))
+
+            if mode in ("xmss", "full"):
+                print(f"[RUN] leanXMSS 1,400 {label} isolated EF vs TURBO (Peak RSS, REPEAT={repeat})...")
+                rc1, ef_out = run_cmd(
+                    [xmss_bin],
+                    env={"XMSS": "1400", "RATE": str(rate), "ONLY": "ef", "REPEAT": str(repeat)},
+                    stream=args.verbose,
+                )
+                rc2, tb_out = run_cmd(
+                    [xmss_bin],
+                    env={"XMSS": "1400", "RATE": str(rate), "ONLY": "turbo", "REPEAT": str(repeat)},
+                    stream=args.verbose,
+                )
+                if rc1 != 0 or rc2 != 0:
+                    sys.stderr.write(ef_out + tb_out)
+                    return rc1 or rc2
+                rows.append(parse_xmss_iso(ef_out, tb_out, label))
+
+                print(f"[RUN] leanXMSS 11,200 {label} 2-CCD Concurrent Tree (CONCURRENT_LEAVES=2)...")
+                rc, out = run_cmd(
+                    [xmss_bin],
+                    env={"XMSS": "1400", "RATE": str(rate), "CONCURRENT_LEAVES": "2", "REPEAT": "1"},
+                    stream=args.verbose,
+                )
+                if rc != 0:
+                    sys.stderr.write(out)
+                    return rc
+                rows.extend(parse_xmss_paired(out, label, include_tree=True, concurrent=True))
 
     meta = {
         "timestamp": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),

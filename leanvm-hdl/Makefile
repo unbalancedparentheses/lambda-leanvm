@@ -1,11 +1,11 @@
-.PHONY: all build gen z3 firtool verilator yosys pycheck clean
+.PHONY: all build gen z3 firtool cppsim cosim verilator yosys pycheck clean
 
 DESIGNS := MulKPipe MulEPipe UnreducedEAccPipe GF2P8Affine GF2P8Mul RMFEPackProduct \
            Cyclic5Quad3 KeccakRoundStage KeccakK3WitnessCore MerkleLeafAbsorber \
            FoldedStackL0 BusGridEvalX BusFold4To1 AdditiveNTTButterfly \
            LeanVMProverTile LeanVMAxiHbmShell
 
-all: pycheck build gen z3 firtool verilator yosys
+all: pycheck build gen z3 firtool cppsim cosim yosys
 
 pycheck:
 	python3 scripts/verify_models.py
@@ -16,6 +16,28 @@ build:
 gen: build
 	mkdir -p gen
 	lake exe leanvm-hdl-gen
+
+cppsim: gen
+	mkdir -p sim/obj_cppsim
+	c++ -O2 -std=c++17 -Igen sim/tb_leanvm_hdl.cpp -o sim/obj_cppsim/run_cppsim
+	./sim/obj_cppsim/run_cppsim
+
+cosim: gen
+	@for d in LeanVMProverTile KeccakK3WitnessCore LeanVMAxiHbmShell; do \
+	  verilator --cc --build -j 0 --top-module $$d --prefix V$$d \
+	    --Mdir sim/obj_verilator_$$d gen/$$d.sv -Wno-WIDTH -Wno-UNUSED; \
+	done
+	c++ -O2 -std=c++17 -DWITH_VERILATOR -Igen \
+	  -I$$(verilator -getenv VERILATOR_ROOT)/include -I$$(verilator -getenv VERILATOR_ROOT)/include/vltstd \
+	  -Isim/obj_verilator_LeanVMProverTile -Isim/obj_verilator_KeccakK3WitnessCore -Isim/obj_verilator_LeanVMAxiHbmShell \
+	  sim/tb_leanvm_hdl.cpp \
+	  $$(verilator -getenv VERILATOR_ROOT)/include/verilated.cpp \
+	  $$(verilator -getenv VERILATOR_ROOT)/include/verilated_threads.cpp \
+	  sim/obj_verilator_LeanVMProverTile/VLeanVMProverTile__ALL.a \
+	  sim/obj_verilator_KeccakK3WitnessCore/VKeccakK3WitnessCore__ALL.a \
+	  sim/obj_verilator_LeanVMAxiHbmShell/VLeanVMAxiHbmShell__ALL.a \
+	  -pthread -o sim/obj_verilator_LeanVMProverTile/run_cosim
+	./sim/obj_verilator_LeanVMProverTile/run_cosim
 
 z3: gen
 	@for f in gen/*.smt2; do \

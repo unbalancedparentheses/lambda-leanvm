@@ -40,6 +40,13 @@ jobs:
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo test --release --workspace --manifest-path leanvm-cpu-turbo/Cargo.toml
+      - name: Live Apple Silicon macOS proving benchmark (EF vs Turbo, 0 byte diffs)
+        if: matrix.os == 'macos-latest'
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: |
+          cargo build --release --workspace --manifest-path leanvm-cpu-turbo/Cargo.toml
+          ./scripts/bench.sh --quick --skip-build --repeat 1 --verbose
 
   hdl-golden:
     name: Hardware Golden Models (leanvm-hdl)
