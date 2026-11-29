@@ -27,7 +27,10 @@ pub mod ntt_turbo;
 
 #[cfg(turbo_avx512)]
 pub mod gkr_turbo;
-#[cfg(not(turbo_avx512))]
+#[cfg(all(not(turbo_avx512), target_arch = "aarch64", target_feature = "aes"))]
+#[path = "gkr_neon.rs"]
+pub mod gkr_turbo;
+#[cfg(not(any(turbo_avx512, all(target_arch = "aarch64", target_feature = "aes"))))]
 #[path = "gkr_portable.rs"]
 pub mod gkr_turbo;
 

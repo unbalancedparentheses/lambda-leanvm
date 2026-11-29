@@ -201,6 +201,7 @@ dependencies = [
  "fiat_shamir_prover",
  "isa",
  "libc",
+ "tracing",
  "verifier",
 ]
 

@@ -18,6 +18,7 @@ keccak_gkr = { package = "experimental_keccak_gkr", path = "../repos/leanVM/crat
 libc = "0.2"
 
 [dev-dependencies]
+tracing = "0.1.26"
 
 [profile.release]
 lto = "fat"
