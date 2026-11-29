@@ -796,7 +796,11 @@ pub fn encode_lane_major_reusing(
 
     // Half-coset streaming path for > 1 GiB codewords (Rate 1/4 XMSS=1400):
     // Holds only half the cosets in RAM, streams deep+Merkle, and drops buffer before `bus` runs!
-    if total_bytes > KEEP_CODEWORD_MAX_BYTES && plan.fuses_rows() && plan.rebuilds_from_lanes() {
+    if primitives::REBUILD_OVER_STORE
+        && total_bytes > KEEP_CODEWORD_MAX_BYTES
+        && plan.fuses_rows()
+        && plan.rebuilds_from_lanes()
+    {
         let g = plan.deep_start - plan.start;
         let log_step = log_d - plan.start - g;
         let rows = 1usize << g;
@@ -986,7 +990,9 @@ pub fn encode_lane_major_reusing(
 
     let mut data = unsafe { assume_init_vec(buf) };
     let fuses = plan.fuses_rows();
-    let defer = fuses;
+    // Deferring the deep layers to the queries trades their rebuild for memory, where EF does
+    // (`REBUILD_OVER_STORE`); elsewhere the codeword is kept whole, as EF keeps it.
+    let defer = fuses && primitives::REBUILD_OVER_STORE;
 
     // Deep pass
     if plan.deep_start < plan.log_d {
@@ -1198,7 +1204,9 @@ pub fn encode_interleaved_reusing(
 
     let mut data = unsafe { assume_init_vec(buf) };
     let fuses = plan.fuses_rows();
-    let defer = fuses;
+    // Deferring the deep layers to the queries trades their rebuild for memory, where EF does
+    // (`REBUILD_OVER_STORE`); elsewhere the codeword is kept whole, as EF keeps it.
+    let defer = fuses && primitives::REBUILD_OVER_STORE;
 
     if plan.deep_start < plan.log_d {
         let log_task = plan.log_task();
