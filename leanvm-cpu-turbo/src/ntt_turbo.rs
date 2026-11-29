@@ -20,6 +20,7 @@ use primitives::field::F64;
 #[cfg(turbo_avx512)]
 use primitives::hash::RC;
 use primitives::hash::{OUT_LEN, RATE, STATE_LANES, hash_many_from_state_uninit, lanes, zero_prefix_state};
+#[cfg(turbo_avx512)]
 use primitives::stream::Stream;
 use primitives::{cast_slice, log2_strict_usize};
 
@@ -670,6 +671,7 @@ impl Plan {
         0 < self.deep_start && self.deep_start < self.log_d
     }
 
+    #[cfg(turbo_avx512)]
     fn log_handover_rows(&self) -> usize {
         let log_tasks = (4 * parallel::num_threads()).next_power_of_two().ilog2() as usize;
         self.log_d - log_tasks.min(self.log_d)
@@ -737,6 +739,7 @@ fn fill_stage_tiles(
     }
 }
 
+#[cfg(turbo_avx512)]
 fn transpose_lane_major(out: &mut [MaybeUninit<F64>], msg: &[F64], n_lanes: usize, row_words: usize, log_rows: usize) {
     let rows = 1usize << log_rows;
     const TILE_WORDS: usize = 4096;
@@ -806,20 +809,23 @@ fn as_uninit(words: &mut [F64]) -> &mut [MaybeUninit<F64>] {
     unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), words.len()) }
 }
 
-/// Hand a finished codeword's rows to `on_rows`, in blocks, from every thread.
+/// The twiddles of EF's NTT as compiled here ([`crate::ntt_ef`]) for a `2^log_d`-row domain, built once a size.
 #[cfg(turbo_neon)]
-fn hand_over(data: &mut [F64], plan: &Plan, on_rows: &(dyn Fn(usize, &[F64]) + Sync)) {
-    let log_ho = plan.log_handover_rows();
-    parallel::chunks_mut(data, plan.num_ntts << log_ho, |i, rows| on_rows(i << log_ho, rows));
+fn ef_ntt(log_d: usize) -> std::sync::Arc<crate::ntt_ef::AdditiveNttF64> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    static CACHE: OnceLock<Mutex<HashMap<usize, Arc<crate::ntt_ef::AdditiveNttF64>>>> = OnceLock::new();
+    let mut cache = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(cache.entry(log_d).or_insert_with(|| Arc::new(crate::ntt_ef::AdditiveNttF64::standard(log_d))))
 }
 
 /// Same as [`encode_lane_major_thp`], reusing a pre-faulted THP codeword buffer if provided.
 /// For codewords `> 1 GiB` (e.g., Rate 1/4 `XMSS=1400`), encodes half of the cosets at a time in a
 /// half-size THP buffer and drops it immediately (`TurboCodeword::Nothing`), cutting Peak RSS by ~2 GiB!
 ///
-/// On NEON the transform is EF's in-place encode and the rows go to `on_rows` after it, kept whole: there the
-/// AVX-512-shaped fused kernels run at 0.67-0.78x EF's (the transform is compute bound on Apple silicon, see EF's
-/// `ntt::plan`), and one more pass over the codeword costs little next to that.
+/// On NEON the transform is EF's own encode ([`crate::ntt_ef`]: the AVX-512-shaped fused kernels run at 0.67-0.78x
+/// EF's there, the transform being compute bound on Apple silicon), which reads the lane-major message itself and
+/// hands each deep sub-block's rows to `on_rows` while they are in cache, into a reused buffer kept whole.
 pub fn encode_lane_major_reusing(
     ntt: &AdditiveNttF64,
     msg: &[F64],
@@ -839,10 +845,17 @@ pub fn encode_lane_major_reusing(
         assert!(msg_rows > 0 && msg_rows.is_power_of_two(), "msg_rows must be a power of two");
         let log_rows = log2_strict_usize(msg_rows);
         let plan = Plan::new(log_rows + log_inv_rate, row_words, log_inv_rate);
+        let _ = ntt;
         let mut data = take_or_zero(buf_reuse, row_words << plan.log_d);
-        transpose_lane_major(as_uninit(&mut data[..msg_rows * row_words]), msg, n_lanes, row_words, log_rows);
-        ntt.encode_interleaved_in_place(&mut data, row_words, log_inv_rate);
-        hand_over(&mut data, &plan, on_rows);
+        crate::ntt_ef::encode_lane_major_into(
+            &ef_ntt(plan.log_d),
+            as_uninit(&mut data),
+            msg,
+            n_lanes,
+            row_words,
+            log_inv_rate,
+            on_rows,
+        );
         TurboCodeword::Whole(data, plan)
     }
 }
@@ -1110,9 +1123,8 @@ pub fn encode_interleaved_thp(
 
 /// Same as [`encode_interleaved_thp`], reusing a pre-faulted THP buffer from `reuse` when large!
 ///
-/// On NEON the transform is EF's in-place encode and the rows go to `on_rows` after it, kept whole: there the
-/// AVX-512-shaped fused kernels run at 0.67-0.78x EF's (the transform is compute bound on Apple silicon, see EF's
-/// `ntt::plan`), and one more pass over the codeword costs little next to that.
+/// On NEON the transform is EF's own in-place encode ([`crate::ntt_ef`]), which hands each deep sub-block's rows
+/// to `on_rows` while they are in cache, kept whole.
 pub fn encode_interleaved_reusing(
     ntt: &AdditiveNttF64,
     msg: &[F64],
@@ -1130,9 +1142,11 @@ pub fn encode_interleaved_reusing(
         assert!(msg_rows > 0 && msg_rows.is_power_of_two(), "msg_rows must be a power of two");
         let plan = Plan::new(log2_strict_usize(msg_rows) + log_inv_rate, num_ntts, log_inv_rate);
         let mut data = take_or_zero(reuse, num_ntts << plan.log_d);
-        data[..msg.len()].copy_from_slice(msg);
-        ntt.encode_interleaved_in_place(&mut data, num_ntts, log_inv_rate);
-        hand_over(&mut data, &plan, on_rows);
+        // Tens of megabytes: copied across the pool rather than by the dispatching thread alone.
+        const COPY: usize = 1 << 16;
+        parallel::chunks_mut(&mut data[..msg.len()], COPY, |i, dst| dst.copy_from_slice(&msg[i * COPY..][..dst.len()]));
+        let _ = ntt;
+        crate::ntt_ef::encode_interleaved_in_place_with(&ef_ntt(plan.log_d), &mut data, num_ntts, log_inv_rate, on_rows);
         TurboCodeword::Whole(data, plan)
     }
 }
