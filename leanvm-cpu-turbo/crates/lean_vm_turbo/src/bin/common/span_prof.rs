@@ -79,6 +79,13 @@ pub fn init() {
     tracing::subscriber::set_global_default(StaticProf(prof)).expect("one global subscriber");
 }
 
+/// Drop the totals so far: the cold run's one-time work (the guest's compile, first page faults) is not a warm cost.
+pub fn reset() {
+    if let Some(prof) = PROF.get() {
+        prof.state.lock().unwrap().totals.clear();
+    }
+}
+
 /// Print and clear the totals, `divisor` runs averaged.
 pub fn report(tag: &str, divisor: f64) {
     let Some(prof) = PROF.get() else { return };

@@ -1227,6 +1227,7 @@ fn main() {
                 .expect("EF aggregate");
         let cold_ms = t.elapsed().as_secs_f64() * 1e3;
         assert!(proof.verify(&claims), "EF leaf verifies");
+        span_prof::reset();
         let mut warm = 0.0;
         let mut last = None;
         for _ in 0..repeat {
@@ -1242,7 +1243,7 @@ fn main() {
             assert!(p.verify(&c), "EF warm leaf verifies");
         }
         let warm_ms = warm / repeat as f64;
-        span_prof::report("ef", (repeat + 1) as f64);
+        span_prof::report("ef", repeat as f64);
         println!(
             "EF-ONLY    (xmss={n_xmss}, rate=1/{}): cold={cold_ms:6.1} ms | warm({repeat})={warm_ms:6.1} ms ({:.1} sigs/s) | proof={} B | cycles={} | PeakRSS={:.2} GiB",
             1usize << log_inv_rate,
@@ -1261,6 +1262,7 @@ fn main() {
                 .expect("TURBO aggregate");
         let cold_ms = t.elapsed().as_secs_f64() * 1e3;
         assert!(proof.verify(&claims), "TURBO leaf verifies");
+        span_prof::reset();
         let mut warm = 0.0;
         let mut last = None;
         for _ in 0..repeat {
@@ -1276,7 +1278,7 @@ fn main() {
             assert!(p.verify(&c), "TURBO warm workspace-reused leaf verifies");
         }
         let warm_ms = warm / repeat as f64;
-        span_prof::report("turbo", (repeat + 1) as f64);
+        span_prof::report("turbo", repeat as f64);
         println!(
             "TURBO-ONLY (xmss={n_xmss}, rate=1/{}): cold={cold_ms:6.1} ms | warm({repeat})={warm_ms:6.1} ms ({:.1} sigs/s) | proof={} B | cycles={} | PeakRSS={:.2} GiB",
             1usize << log_inv_rate,
