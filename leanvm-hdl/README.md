@@ -1,39 +1,46 @@
-# `leanvm-hdl` — Formally Verified `lambda-hdl` FPGA/ASIC Prover RTL for `leanVM`
+# `leanvm-hdl` — Formally Verified `lambda-hdl` FPGA/ASIC Accelerator for `leanVM` (31 Designs)
 
-Clean-sheet, deeply-embedded Lean 4 hardware RTL built on **[`lambda-hdl`](https://github.com/unbalancedparentheses/lambda-hdl)** (`0` `sorry`, pure Lean kernel axioms `[propext, Quot.sound]` only) and **synced directly to our M16 `leanvm-cpu-turbo` architecture** for Ethereum Foundation's `leanVM` (strictly standard 24-round Ethereum Keccak-$f[1600]$).
+Clean-sheet formally verified Lean 4 hardware RTL built on **[`lambda-hdl`](https://github.com/unbalancedparentheses/lambda-hdl)** (synced 1:1 with our M16 CPU prover [`../leanvm-cpu-turbo/`](../leanvm-cpu-turbo/)) targeting standard 24-round Ethereum Keccak-$f[1600]$ and untouched EF `repos/leanVM/`.
 
-> **Scope note:** `leanvm-hdl` implements the verified FPGA/ASIC compute, hashing, and planar `syncBRAM`/HBM batch-streaming accelerator top-level (`LeanVMHbmProverTop` + `MerkleLeafHashCore`). Host-side control (VM trace generation, Fiat-Shamir transcript/PoW, WHIR query driver, PCIe/XRT host software) remains on CPU.
+## Hardware Architecture (31 Verified `lambda-hdl` Designs)
 
----
+| File | Modules | Role & Throughput |
+|---|---|---|
+| [`LeanVMHDL/FieldTower.lean`](LeanVMHDL/FieldTower.lean) | `MulKPipe`, `MulEPipe`, `UnreducedEAccPipe` | `GF(2^64)` & `GF(2^128)` Karatsuba + M13 unreduced bilinear MAC (`1 mul/cycle`, `-67%` reductions) |
+| [`LeanVMHDL/AffineGFNI.lean`](LeanVMHDL/AffineGFNI.lean) | `GF2P8Affine`, `GF2P8Mul`, `RMFEPackProduct`, `Cyclic5Quad3`, `SkipEvalGFNI` | Exact GFNI / RMFE pack + M5–M13 3-product Cyclic-5 (`-20%` `E`-muls) + M6–M13 zero-spill `SkipEval` |
+| [`LeanVMHDL/KeccakPipe.lean`](LeanVMHDL/KeccakPipe.lean) | `KeccakRoundStage`, `KeccakK3WitnessCore`, `MerkleLeafAbsorber`, `MerkleLeafHashCore` | 0-gate `rho`/`pi`, M5–M16 `K=3` witness taps, M16 branchless `rw56_pad8` (L0) & `rw32_pad0` (WHIR) leaf hasher |
+| [`LeanVMHDL/KeccakPipe24.lean`](LeanVMHDL/KeccakPipe24.lean) | `KeccakPipe24`, `MerkleNodeHashPipe`, `MerkleTreeReducer`, `FiatShamirSponge` | **24-stage unrolled `1 perm/cycle` Keccak-$f[1600]$**, `1 parent/cycle` EF `merkle::hash_pair`, O(D) streaming leaf→root Merkle reducer, bit-exact EF `transcript::Sponge` duplex challenger |
+| [`LeanVMHDL/FoldedStackL0.lean`](LeanVMHDL/FoldedStackL0.lean) | `FoldedStackL0` | M13 Zero-Write PCS L0 Round-1/Round-2 fused fold (`1 quad/cycle`, `0` Round-1 HBM writes) |
+| [`LeanVMHDL/BusGkr2Round.lean`](LeanVMHDL/BusGkr2Round.lean) | `BusGridEvalX`, `BusFold4To1` | M12/M13 Two-Rounds-Per-Pass `4→1` Bus GKR (`0` CLMUL grid + 3-mul fold, `-50%` HBM passes) |
+| [`LeanVMHDL/AdditiveNTT.lean`](LeanVMHDL/AdditiveNTT.lean) | `AdditiveNTTButterfly` | WHIR L0 Cantor/additive NTT butterfly (`1 butterfly/cycle`) |
+| [`LeanVMHDL/ProverTile.lean`](LeanVMHDL/ProverTile.lean) | `LeanVMStreamCtrl`, `LeanVMProverTile`, `LeanVMAxiHbmShell`, `LeanVMHbmProverTop` | Z3-verified streaming FSM + 4-mode prover tile + autonomous planar `syncBRAM` batch accelerator |
+| [`LeanVMHDL/ProverArray.lean`](LeanVMHDL/ProverArray.lean) | `SumcheckQuadAcc`, `CantorNTTStageGen`, `WhirQueryGather`, `LeanVMProverCluster4` | **4-lane parallel prover cluster (`4 ops/cycle`)** + `GF(2^128)` XOR sumcheck accumulator + Cantor NTT stage/twiddle generator + EF WHIR `MerklePath` sibling gather |
+| [`LeanVMHDL/AxiHbmTop.lean`](LeanVMHDL/AxiHbmTop.lean) | `LeanVMAxiLiteCSR`, `LeanVMHbmBurstDMA`, `LeanVMFpgaTop` | Z3-verified ARM AMBA **AXI4-Lite 32-bit CSR Slave** (+ auto-generated `gen/leanvm_csr_regs.h`) + **4-beat 64B AXI4-Burst HBM2 DMA Master** + complete FPGA SoC top |
+| [`fpga/aws-f2/`](fpga/aws-f2/) | `cl_leanvm_top.sv`, `leanvm_vu47p.xdc`, `build_vivado.tcl`, `host_driver.hpp` | AWS F2 Xilinx Virtex UltraScale+ VU47P HBM2 custom logic shell (`4 × LeanVMFpgaTop` + `8 × MerkleNodeHashPipe`), `250 MHz` 3-SLR XDC, Vivado P&R script & zero-drift C++ host driver |
 
-## Hardware Modules (20 Verified Designs, M16-Synced)
-
-| Unit | File | Synced `leanvm-cpu-turbo` Stage | Architecture & Verification |
-| :--- | :--- | :--- | :--- |
-| **Unit 1** | [`LeanVMHDL/FieldTower.lean`](LeanVMHDL/FieldTower.lean) | `experimental_primitives` / M13 `gkr.rs` | `MulKPipe` (`GF(2^64)`, `1,318` XC7 LCs), `MulEPipe` (`GF(2^128)`), **`UnreducedEAccPipe`** (M13 unreduced bilinear MAC, `-67%` reductions) |
-| **Unit 2** | [`LeanVMHDL/AffineGFNI.lean`](LeanVMHDL/AffineGFNI.lean) | `gkr_tables.rs` / `gkr_products.rs` / `gkr_skip.rs` | `GF2P8Affine` (`32` LCs), `GF2P8Mul` (`39` LCs), `RMFEPackProduct`, **`Cyclic5Quad3`** (`-20%` `E`-muls), **`SkipEvalGFNI`** (`320` LCs) |
-| **Unit 3** | [`LeanVMHDL/KeccakPipe.lean`](LeanVMHDL/KeccakPipe.lean) | `witness_turbo.rs` / M16 `ntt_turbo.rs` | `KeccakRoundStage`, **`KeccakK3WitnessCore`** (`K=3` taps), **`MerkleLeafAbsorber`** & **`MerkleLeafHashCore`** (M16 `rw56_pad8` L0 & `rw32_pad0` WHIR `L1..L4`) |
-| **Unit 4** | [`LeanVMHDL/FoldedStackL0.lean`](LeanVMHDL/FoldedStackL0.lean) | M13 `pcs_turbo.rs` (`Pairs::FoldedStack`) | **Zero-Write PCS L0 Round-1/Round-2 Fused Fold** (`F64` stack -> planar `E`, eliminates Round-1 HBM write+read) |
-| **Unit 5** | [`LeanVMHDL/BusGkr2Round.lean`](LeanVMHDL/BusGkr2Round.lean) | M12/M13 `crates/lean_vm_turbo/src/gkr.rs` | **Two-Rounds-Per-Pass `4→1` Bus GKR** (`BusGridEvalX` zero-CLMUL `256` LCs + `BusFold4To1`, `-50%` Bus HBM passes) |
-| **Unit 6** | [`LeanVMHDL/AdditiveNTT.lean`](LeanVMHDL/AdditiveNTT.lean) | `ntt_turbo.rs` | `AdditiveNTTButterfly` (`1 butterfly/cycle` over `GF(2^64)`) |
-| **Unit 7** | [`LeanVMHDL/ProverTile.lean`](LeanVMHDL/ProverTile.lean) | Autonomous Batch Accelerator Top | Z3-verified **`LeanVMStreamCtrl`** (`40` LCs) + **`LeanVMProverTile`** + **`LeanVMAxiHbmShell`** (`2 × RAMB36E1`) + **`LeanVMHbmProverTop`** (planar `syncBRAM` → tile → `syncBRAM`) |
-
----
-
-## Quick Verification
+## Quick Verification Commands
 
 ```bash
-# 1. Zero-toolchain bit-exact Python golden verification (runs in <1s, also in CI)
+# Zero-toolchain golden check (Python only)
 python3 scripts/verify_models.py
 
-# 2. Full hardware flow: Lean 4 build + 17-thm pure axiom audit + 9 Lean sims + 6 Z3 BMC/k-Ind proofs
-#    + 20 CIRCT firtool lowerings + 6 RTL LEC + 5 ECP5 Gate-Level LEC + nextpnr-ecp5 post-route Fmax
-#    + 3-way CppSim == Verilator batch co-simulation + Yosys Xilinx XC7 synthesis
-# (Bootstrap ../repos/lambda-hdl first via `../scripts/setup.sh --hdl`)
-nix develop ../repos/lambda-hdl --command make all
-
-# 3. Live EF leanXMSS Rust proof -> 576 live vectors -> CppSim == Verilator RTL cross-check (0 bit diffs)
-nix develop ../repos/lambda-hdl --command make live_crosscheck
+# Full formal + EDA + P&R + AWS F2 lint + live EF leanXMSS co-verification
+nix develop ../repos/lambda-hdl --command bash -lc \
+  'make all live_crosscheck full_soc_crosscheck'
 ```
 
-See [`../notes/fpga/leanvm-hdl-architecture.md`](../notes/fpga/leanvm-hdl-architecture.md) for the complete Yosys XC7 PPA table and verification ledger.
+## Latest Verified Results
+
+- **Pure Lean 4.32.1 Kernel Axiom Audit (`make audit`):** **`20/20` theorems** depend ONLY on `[propext, Quot.sound]` (`0` `sorryAx`, `0` `bv_decide`, `0` `trustCompiler`).
+- **Lean Cycle-Accurate Simulations (`make gen`):** **`12/12` PASS**, **`31/31` `checkDesign OK`**, **`31/31` CIRCT `firtool 1.163.0` lowerings OK**.
+- **Z3 5.4.1 Formal Proofs (`make z3`):** **`16/16` `unsat`** (BMC + Unbounded $k$-Induction across `KeccakK3WitnessCore`, `LeanVMAxiHbmShell`, `LeanVMStreamCtrl`, `SumcheckQuadAcc`, `CantorNTTStageGen`, `WhirQueryGather`, `LeanVMAxiLiteCSR`, `LeanVMHbmBurstDMA`).
+- **Yosys Formal LEC (`make lec` & `make pnr`):** **`11/11` RTL LEC PASS** (`Direct SV ≡ CIRCT firtool SV`) + `1/1` mutant rejected + **`10/10` Post-Synthesis Gate-Level SAT LEC PASS** (`RTL SV ≡ Yosys synth_ecp5 Gate Netlist`).
+- **Real Lattice ECP5-85F Post-Route P&R (`nextpnr-ecp5`):** `SkipEvalGFNI` **`363.37 MHz`**, `LeanVMHbmBurstDMA` **`266.03 MHz`**, `SumcheckQuadAcc` **`219.88 MHz`**, `LeanVMAxiHbmShell` **`208.94 MHz`** (`4 × DP16KD`), `WhirQueryGather` **`176.06 MHz`**, `CantorNTTStageGen` **`152.46 MHz`**, `LeanVMAxiLiteCSR` **`139.28 MHz`**, `LeanVMStreamCtrl` **`136.00 MHz`**.
+- **AWS F2 Shell Lint (`make lint_f2`):** `fpga/aws-f2/cl_leanvm_top.sv` (`4 × LeanVMFpgaTop + 8 × MerkleNodeHashPipe`) passes `verilator --lint-only -Wall` cleanly.
+- **Live EF `leanXMSS` Full-SoC Co-Verification (`make live_crosscheck full_soc_crosscheck`):**
+  - `LeanVMFpgaTop` driven via `LeanVMHostDriver` (AXI4-Lite CSR + 512 × 64B AXI4-Burst HBM2 reads): **`512/512`** vectors + CSR sumcheck bit-exact (`131–134` cyc/128), `CantorNTTStageGen` **`1,024/1,024`** addresses, `WhirQueryGather` **`96/96`** EF sibling steps.
+  - `LeanVMProverCluster4` (`4 ops/cycle`): **`512/512`** vectors in `32` cycles/mode + 4-lane sumcheck bit-exact.
+  - `MerkleNodeHashPipe` (`KeccakPipe24`): **`32/32`** live EF parent hashes @ **`1 parent/cycle`**.
+  - `MerkleTreeReducer` (64 leaves → root): exact 256-bit EF Merkle root in `1,829` cycles.
+  - `FiatShamirSponge`: `INIT + 6×OBSERVE (auto-duplex rollover) + SAMPLE + 2×OBSERVE + SAMPLE` bit-exact vs. EF `FiatShamirState`.
+  - `MerkleLeafHashCore`: **`64/64`** live EF leaves (`32` `rw56_pad8` + `32` `rw32_pad0`) bit-exact.

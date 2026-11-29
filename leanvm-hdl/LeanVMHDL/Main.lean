@@ -21,7 +21,7 @@ test vectors, and emits:
 open LambdaHDL
 open LeanVMHDL.FieldTower LeanVMHDL.AffineGFNI LeanVMHDL.KeccakPipe
 open LeanVMHDL.FoldedStackL0 LeanVMHDL.BusGkr2Round LeanVMHDL.AdditiveNTT
-open LeanVMHDL.ProverTile
+open LeanVMHDL.ProverTile LeanVMHDL.KeccakPipe24 LeanVMHDL.ProverArray LeanVMHDL.AxiHbmTop
 
 local instance : Inhabited HEnv := ⟨HEnv.empty⟩
 
@@ -230,15 +230,60 @@ private def verifyHardwareSimulations : IO Unit := do
     throw <| IO.userError s!"LeanVMHbmProverTop batch streaming mismatch! b={outAt0.lookup (.bv 16) "batches_done"} o0=({outAt0.lookup (.bv 64) "out_rd_lo"}, {outAt0.lookup (.bv 64) "out_rd_hi"}) o1=({outAt1.lookup (.bv 64) "out_rd_lo"}, {outAt1.lookup (.bv 64) "out_rd_hi"})"
   IO.println "  [SIM PASS] LeanVMHbmProverTop autonomous 2-element syncBRAM -> FoldedStackL0 -> syncBRAM batch bit-exact"
 
+  -- 10. MerkleNodeHashPipe (unrolled 24-stage KeccakPipe24 @ 1 parent/cycle!)
+  let mkZ := #[0#64, 0#64, 0#64, 0#64]
+  let mkL := #[0x01090913877ED8ED#64, 0x66AB35AC2768468F#64, 0xA7715AE18F12A3B5#64, 0x05743059F43FA4F5#64]
+  let mkR := #[0xBD3EFB4705E79DDD#64, 0x3AFF618604DE4AE0#64, 0x8A1D921CA352A3C3#64, 0xA10D04B240699A83#64]
+  let wantP0 := merkleHashPairSpec mkZ mkZ
+  let wantP1 := merkleHashPairSpec mkL mkR
+  let mkPipeIn (l r : Array (BitVec 64)) : HEnv :=
+    HEnv.empty |>.setBit "valid_in" true
+      |>.setBV "left0" l[0]! |>.setBV "left1" l[1]! |>.setBV "left2" l[2]! |>.setBV "left3" l[3]!
+      |>.setBV "right0" r[0]! |>.setBV "right1" r[1]! |>.setBV "right2" r[2]! |>.setBV "right3" r[3]!
+  let pipeOuts := runDesign merkleNodeHashPipeDesign
+    ([mkPipeIn mkZ mkZ, mkPipeIn mkL mkR] ++ List.replicate 25 HEnv.empty)
+  let pOut0 := pipeOuts[24]!
+  let pOut1 := pipeOuts[25]!
+  if !pOut0.lookup .bit "valid_out" || !pOut1.lookup .bit "valid_out" ||
+      pOut0.lookup (.bv 64) "parent0" != wantP0[0]! || pOut0.lookup (.bv 64) "parent3" != wantP0[3]! ||
+      pOut1.lookup (.bv 64) "parent0" != wantP1[0]! || pOut1.lookup (.bv 64) "parent3" != wantP1[3]! then
+    throw <| IO.userError "MerkleNodeHashPipe (KeccakPipe24) 1-parent/cycle simulation mismatch!"
+  IO.println "  [SIM PASS] MerkleNodeHashPipe (24-stage unrolled KeccakPipe24) 2 back-to-back hashes @ 1/cycle bit-exact"
+
+  -- 11. CantorNTTStageGen (log_n = 3, stage = 1 -> 4 butterfly pairs in 4 cycles)
+  let nttGenIn := (HEnv.empty |>.setBit "start" true |>.setBV "log_n" 3#5 |>.setBV "stage" 1#5)
+    :: List.replicate 6 HEnv.empty
+  let nttGenOuts := runDesign cantorNTTStageGenDesign nttGenIn
+  for k in [:4] do
+    let o := nttGenOuts[k + 1]!
+    let (eu, ev, etw) := cantorButterflyAddrSpec (BitVec.ofNat 24 k) 1
+    if !o.lookup .bit "valid_out" ||
+        o.lookup (.bv 24) "idx_u" != eu || o.lookup (.bv 24) "idx_v" != ev ||
+        o.lookup (.bv 24) "tw_idx" != etw then
+      throw <| IO.userError s!"CantorNTTStageGen mismatch at k={k}!"
+  IO.println "  [SIM PASS] CantorNTTStageGen (log_n=3, stage=1) 4/4 butterfly addresses bit-exact"
+
+  -- 12. WhirQueryGather (query_idx = 13, tree_depth = 4 -> 4 sibling levels bit-exact with EF MerklePath)
+  let whirIn := (HEnv.empty |>.setBit "start" true |>.setBV "query_idx" 13#24 |>.setBV "tree_depth" 4#5)
+    :: List.replicate 6 HEnv.empty
+  let whirOuts := runDesign whirQueryGatherDesign whirIn
+  for lvl in [:4] do
+    let o := whirOuts[lvl + 1]!
+    let (eSib, eRight) := whirSiblingSpec 13#24 lvl
+    if !o.lookup .bit "valid_out" ||
+        o.lookup (.bv 24) "sibling_idx" != eSib || o.lookup .bit "is_right" != eRight then
+      throw <| IO.userError s!"WhirQueryGather mismatch at level={lvl}!"
+  IO.println "  [SIM PASS] WhirQueryGather (query=13, depth=4) 4/4 EF MerklePath siblings bit-exact"
+
 def main : IO Unit := do
   let outDir : System.FilePath := "gen"
   IO.FS.createDirAll outDir
-  IO.println "=== leanvm-hdl (lambda-hdl backend, M16-synced) ==="
+  IO.println "=== leanvm-hdl (lambda-hdl backend, M16-synced + AXI4/HBM2 + KeccakPipe24) ==="
 
   -- 1. Bit-exact Lean cycle-accurate simulations against EF leanVM vectors
   verifyHardwareSimulations
 
-  -- 2. Emit SystemVerilog, FIRRTL 4.0, and C++17 CppSim for all designs
+  -- 2. Emit SystemVerilog, FIRRTL 4.0, and C++17 CppSim for all 31 designs
   let designs : List HDesign := [
     mulKPipeDesign,
     mulEPipeDesign,
@@ -252,6 +297,10 @@ def main : IO Unit := do
     keccakK3WitnessDesign,
     merkleLeafAbsorberDesign,
     merkleLeafHashCoreDesign,
+    keccakPipe24Design,
+    merkleNodeHashPipeDesign,
+    merkleTreeReducerDesign,
+    fiatShamirSpongeDesign,
     foldedStackL0Design,
     busGridEvalXDesign,
     busFold4To1Design,
@@ -259,23 +308,35 @@ def main : IO Unit := do
     leanVMStreamCtrlDesign,
     leanVMProverTileDesign,
     leanVMAxiHbmShellDesign,
-    leanVMHbmProverTopDesign
+    leanVMHbmProverTopDesign,
+    sumcheckQuadAccDesign,
+    cantorNTTStageGenDesign,
+    whirQueryGatherDesign,
+    leanVMProverCluster4Design,
+    leanVMAxiLiteCSRDesign,
+    leanVMHbmBurstDMADesign,
+    leanVMFpgaTopDesign
   ]
   for d in designs do
     emitAll outDir d
 
-  -- 3. Emit fail-closed Z3 SMT2 BMC + Unbounded k-Induction proofs
-  IO.FS.writeFile (outDir / "LeanVMAxiHbmShell_bmc.smt2")
-    (LambdaHDL.Backend.SMT2.emitBMC leanVMAxiHbmShellMod 12)
-  IO.FS.writeFile (outDir / "LeanVMAxiHbmShell_kind.smt2")
-    (LambdaHDL.Backend.SMT2.emitKInductionStep leanVMAxiHbmShellMod 2)
-  IO.FS.writeFile (outDir / "KeccakK3WitnessCore_bmc.smt2")
-    (LambdaHDL.Backend.SMT2.emitBMC keccakK3WitnessCoreMod 28)
-  IO.FS.writeFile (outDir / "KeccakK3WitnessCore_kind.smt2")
-    (LambdaHDL.Backend.SMT2.emitKInductionStep keccakK3WitnessCoreMod 2)
-  IO.FS.writeFile (outDir / "LeanVMStreamCtrl_bmc.smt2")
-    (LambdaHDL.Backend.SMT2.emitBMC leanVMStreamCtrlMod 16)
-  IO.FS.writeFile (outDir / "LeanVMStreamCtrl_kind.smt2")
-    (LambdaHDL.Backend.SMT2.emitKInductionStep leanVMStreamCtrlMod 2)
-  IO.println "  [EMIT] Z3 SMT2 BMC + Unbounded k-Induction proofs (Shell, KeccakK3, StreamCtrl)"
+  -- 3. Auto-generate zero-drift C/C++ CSR header directly from Lean `leanVMCSRs`
+  IO.FS.writeFile (outDir / "leanvm_csr_regs.h") emitLeanVMCSRHeader
+  IO.println "  [EMIT] gen/leanvm_csr_regs.h (zero-drift AXI4-Lite CSR C/C++ header)"
+
+  -- 4. Emit fail-closed Z3 SMT2 BMC + Unbounded k-Induction proofs (8 modules x 2 = 16 SMT2 proofs!)
+  let smtTargets : List (String × HModule × Nat) := [
+    ("LeanVMAxiHbmShell",    leanVMAxiHbmShellMod,    12),
+    ("KeccakK3WitnessCore",  keccakK3WitnessCoreMod,  28),
+    ("LeanVMStreamCtrl",     leanVMStreamCtrlMod,     16),
+    ("SumcheckQuadAcc",      sumcheckQuadAccMod,      12),
+    ("CantorNTTStageGen",    cantorNTTStageGenMod,    16),
+    ("WhirQueryGather",      whirQueryGatherMod,      16),
+    ("LeanVMAxiLiteCSR",     leanVMAxiLiteCSRMod,     16),
+    ("LeanVMHbmBurstDMA",    leanVMHbmBurstDMAMod,    16)
+  ]
+  for (name, m, depth) in smtTargets do
+    IO.FS.writeFile (outDir / s!"{name}_bmc.smt2")  (LambdaHDL.Backend.SMT2.emitBMC m depth)
+    IO.FS.writeFile (outDir / s!"{name}_kind.smt2") (LambdaHDL.Backend.SMT2.emitKInductionStep m 2)
+  IO.println s!"  [EMIT] {smtTargets.length * 2} Z3 SMT2 BMC + Unbounded k-Induction proofs ({smtTargets.length} modules)"
   IO.println "=== leanvm-hdl-gen COMPLETE ==="

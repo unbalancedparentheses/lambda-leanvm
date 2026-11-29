@@ -24,3 +24,6 @@ that NONE of `sorryAx`, `bv_decide`, `ofReduceBool`, or `trustCompiler` appear a
 #print axioms LeanVMHDL.BusGkr2Round.fold4_matches_two_single_rounds
 #print axioms LeanVMHDL.BusGkr2Round.eval_line5_matches_interp
 #print axioms LeanVMHDL.AdditiveNTT.ntt_butterfly_diff_invariant
+#print axioms LeanVMHDL.KeccakPipe24.merkleHashPair_zero_exact
+#print axioms LeanVMHDL.ProverArray.cantorButterfly_xor_stride
+#print axioms LeanVMHDL.ProverArray.whirSibling_ef_exact

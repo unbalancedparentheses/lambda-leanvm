@@ -5,3 +5,6 @@ import LeanVMHDL.FoldedStackL0
 import LeanVMHDL.BusGkr2Round
 import LeanVMHDL.AdditiveNTT
 import LeanVMHDL.ProverTile
+import LeanVMHDL.KeccakPipe24
+import LeanVMHDL.ProverArray
+import LeanVMHDL.AxiHbmTop

@@ -7,6 +7,7 @@ use std::io::{BufWriter, Write};
 
 use aggregation::{OutputClaims, aggregate, signers_cache};
 use experimental_lean_vm_core::ExperimentalProver;
+use fiat_shamir::FiatShamirState;
 use isa::Prover;
 use lean_vm_turbo::TurboLeanVmProver;
 use primitives::field::{F64, F128};
@@ -149,6 +150,7 @@ fn main() {
 
     // 6. 64 M16 MerkleLeafHashCore leaves (32 rw56_pad8 L0 + 32 rw32_pad0 WHIR L1..L4)
     let n_merkle = 64usize;
+    let mut leaf_digests: Vec<[u64; 4]> = Vec::with_capacity(n_merkle);
     writeln!(w, "MERKLE {n_merkle}").unwrap();
     for i in 0..n_merkle {
         let mode_rw32 = i >= 32;
@@ -162,6 +164,7 @@ fn main() {
         let digest: [u64; 4] = std::array::from_fn(|k| {
             u64::from_le_bytes(h[k * 8..(k + 1) * 8].try_into().unwrap())
         });
+        leaf_digests.push(digest);
         writeln!(
             w,
             "{} {:016x} {:016x} {:016x} {:016x} {:016x} {:016x} {:016x} {:016x} {:016x} {:016x} {:016x}",
@@ -171,9 +174,78 @@ fn main() {
         )
         .unwrap();
     }
+
+    // 7. Full 64-leaf EF Merkle tree (level-1 parent hashes + final 256-bit Merkle root!)
+    let hash_pair = |l: [u64; 4], r: [u64; 4]| -> [u64; 4] {
+        let mut buf = [0u8; 64];
+        for k in 0..4 {
+            buf[k * 8..(k + 1) * 8].copy_from_slice(&l[k].to_le_bytes());
+            buf[(k + 4) * 8..(k + 5) * 8].copy_from_slice(&r[k].to_le_bytes());
+        }
+        let h = keccak256::hash(&buf);
+        std::array::from_fn(|k| u64::from_le_bytes(h[k * 8..(k + 1) * 8].try_into().unwrap()))
+    };
+    let mut level = leaf_digests.clone();
+    let mut lvl1_parents: Vec<[u64; 4]> = Vec::new();
+    while level.len() > 1 {
+        let next: Vec<[u64; 4]> = (0..level.len() / 2)
+            .map(|i| hash_pair(level[2 * i], level[2 * i + 1]))
+            .collect();
+        if lvl1_parents.is_empty() {
+            lvl1_parents = next.clone();
+        }
+        level = next;
+    }
+    let root = level[0];
+    writeln!(
+        w,
+        "MERKLE_TREE {} {:016x} {:016x} {:016x} {:016x}",
+        lvl1_parents.len(),
+        root[0], root[1], root[2], root[3]
+    )
+    .unwrap();
+    for p in &lvl1_parents {
+        writeln!(w, "{:016x} {:016x} {:016x} {:016x}", p[0], p[1], p[2], p[3]).unwrap();
+    }
+
+    // 8. Live EF FiatShamirState (overwrite-mode duplex Keccak-f[1600] sponge with auto-rollover!)
+    let iv: [u64; 4] = std::array::from_fn(|_| rng.next_u64());
+    let pub_in: [u64; 4] = std::array::from_fn(|_| rng.next_u64());
+    let mut fs = FiatShamirState::<verifier::E>::new(iv, pub_in);
+    let obs_a: [verifier::E; 6] = std::array::from_fn(|_| {
+        let e = rng.next_f128();
+        verifier::E::new(e.c0, e.c1)
+    });
+    for &x in &obs_a {
+        fs.observe(x);
+    }
+    let chal0 = fs.sample();
+    let obs_b: [verifier::E; 2] = std::array::from_fn(|_| {
+        let e = rng.next_f128();
+        verifier::E::new(e.c0, e.c1)
+    });
+    for &x in &obs_b {
+        fs.observe(x);
+    }
+    let chal1 = fs.sample();
+    writeln!(
+        w,
+        "SPONGE {:016x} {:016x} {:016x} {:016x} {:016x} {:016x} {:016x} {:016x}",
+        iv[0], iv[1], iv[2], iv[3], pub_in[0], pub_in[1], pub_in[2], pub_in[3]
+    )
+    .unwrap();
+    for x in obs_a {
+        writeln!(w, "{:016x} {:016x}", x.c0, x.c1).unwrap();
+    }
+    writeln!(w, "{:016x} {:016x}", chal0.c0, chal0.c1).unwrap();
+    for x in obs_b {
+        writeln!(w, "{:016x} {:016x}", x.c0, x.c1).unwrap();
+    }
+    writeln!(w, "{:016x} {:016x}", chal1.c0, chal1.c1).unwrap();
+
     w.flush().unwrap();
     println!(
-        "[RUST] Exported {} live EF/Rust vectors (4x{n_batch} tile + {n_merkle} Merkle) -> {out_path}",
-        4 * n_batch + n_merkle
+        "[RUST] Exported {} live EF/Rust vectors (4x{n_batch} tile + {n_merkle} Merkle + 32 MerklePipe24 + root + EF Sponge) -> {out_path}",
+        4 * n_batch + n_merkle + lvl1_parents.len() + 3
     );
 }

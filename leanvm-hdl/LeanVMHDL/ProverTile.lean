@@ -352,6 +352,9 @@ def leanVMHbmProverTopMod : HModule :=
     output "batches_done" (uCtrl.out "batches_done" (.bv 16))
     output "out_rd_lo"    outLo
     output "out_rd_hi"    outHi
+    output "wb_valid"     outWe
+    output "wb_lo"        wbLoR.val
+    output "wb_hi"        wbHiR.val
 
 def leanVMStreamCtrlDesign : HDesign :=
   { top := "LeanVMStreamCtrl", modules := [leanVMStreamCtrlMod] }
