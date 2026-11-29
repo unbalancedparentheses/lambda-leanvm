@@ -15,7 +15,7 @@ REPOS_DIR="$ROOT_DIR/repos"
 LEANVM_URL="https://github.com/leanEthereum/leanVM.git"
 LEANVM_SHA="0884f60"
 LAMBDA_HDL_URL="https://github.com/unbalancedparentheses/lambda-hdl.git"
-LAMBDA_HDL_SHA="017a71f"
+LAMBDA_HDL_SHA="eef8b74"
 
 WITH_HDL=0
 for arg in "$@"; do
