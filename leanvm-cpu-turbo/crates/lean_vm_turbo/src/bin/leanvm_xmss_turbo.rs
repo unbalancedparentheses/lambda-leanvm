@@ -1081,7 +1081,11 @@ fn print_usage() {
     );
 }
 
+#[path = "common/span_prof.rs"]
+mod span_prof;
+
 fn main() {
+    span_prof::init();
     if std::env::args().any(|a| a == "-h" || a == "--help") {
         print_usage();
         return;
@@ -1235,6 +1239,7 @@ fn main() {
             assert!(p.verify(&c), "EF warm leaf verifies");
         }
         let warm_ms = warm / repeat as f64;
+        span_prof::report("ef", (repeat + 1) as f64);
         println!(
             "EF-ONLY    (xmss={n_xmss}, rate=1/{}): cold={cold_ms:6.1} ms | warm({repeat})={warm_ms:6.1} ms ({:.1} sigs/s) | proof={} B | cycles={} | PeakRSS={:.2} GiB",
             1usize << log_inv_rate,
@@ -1260,12 +1265,15 @@ fn main() {
             let (c, p, _) = aggregate::<TurboLeanVmProver>(&[], leaf0.clone(), vec![], None, OutputClaims::All, log_inv_rate)
                 .expect("TURBO aggregate");
             warm += t.elapsed().as_secs_f64() * 1e3;
+            span_prof::phases(t.elapsed().as_secs_f64() * 1e3, &last_vm_breakdown());
             last = Some((c, p));
         }
+        span_prof::phases_report();
         if let Some((c, p)) = last {
             assert!(p.verify(&c), "TURBO warm workspace-reused leaf verifies");
         }
         let warm_ms = warm / repeat as f64;
+        span_prof::report("turbo", (repeat + 1) as f64);
         println!(
             "TURBO-ONLY (xmss={n_xmss}, rate=1/{}): cold={cold_ms:6.1} ms | warm({repeat})={warm_ms:6.1} ms ({:.1} sigs/s) | proof={} B | cycles={} | PeakRSS={:.2} GiB",
             1usize << log_inv_rate,
