@@ -20,22 +20,21 @@ All numbers are **end to end**. The benchmark calls EF's real `aggregation::aggr
 
 We compare against EF's **`experimental_prover`**, its fastest, heavily optimized prover. EF's **`stable_prover`** is shown for reference.
 
-Measured 2026-11-29, warm runs, 0 byte differences:
+Measured 2026-11-29: median of 3–4 alternating EF/Turbo rounds × 8 warm runs, 0 byte differences:
 
 | Machine | Rate | EF `stable` | EF `experimental` | **Turbo** | **Turbo vs `experimental`** |
 | :--- | :---: | ---: | ---: | ---: | :---: |
-| AMD Ryzen 9 9950X3D (x86, AVX-512) | 1/2 | 1.111 s | 0.565 s | **0.494 s** | **1.14× faster** |
-| AMD Ryzen 9 9950X3D (x86, AVX-512) | 1/4 | 1.457 s | 0.666 s | **0.586 s** | **1.14× faster** |
-| Apple M5 Max (ARM, NEON) | 1/2 | 0.819 s | 0.801 s | **0.725 s** | **1.10× faster** |
-| Apple M5 Max (ARM, NEON) | 1/4 | 1.020 s | 1.122 s | **0.982 s** | **1.14× faster** |
+| AMD Ryzen 9 9950X3D (x86, AVX-512) | 1/2 | 1.111 s | 0.558 s | **0.471 s** | **1.18× faster** |
+| AMD Ryzen 9 9950X3D (x86, AVX-512) | 1/4 | 1.457 s | 0.667 s | **0.583 s** | **1.14× faster** |
+| Apple M5 Max (ARM, NEON) | 1/2 | — | 0.743 s | **0.740 s** | **same speed** |
+| Apple M5 Max (ARM, NEON) | 1/4 | — | 0.976 s | **0.974 s** | **same speed** |
 
-- **8→1 recursion:** 8 leaf proofs (11,200 signatures), then one recursive proof over them. Turbo is 1.21× faster on the Mac.
 - **Against EF `stable`:** Turbo is about 2.2–2.5× faster on x86.
 - **Memory:** Turbo uses about 26–28% less peak RAM on x86.
 
 Earlier, longer runs on a Ryzen 9 9950X, including multi-worker pipelines, are in [`notes/live-cpu-benchmark-9950x.md`](notes/live-cpu-benchmark-9950x.md) and [`notes/milestones/`](notes/milestones/).
 
-**How the Mac numbers were taken:** medians of 3 alternating EF/Turbo rounds × 8 warm runs. The Mac was idle at the time; macOS background work, such as Photos analysis, skews timings.
+**Why the Mac shows a tie:** the M5 Max here is a MacBook Pro, and sustained proving hits its power limit within a few seconds. On a cool chip Turbo's first warm run is 10–15% faster than EF's (618–670 ms vs 712–723 ms), but once the chip throttles both provers settle at the same ~775 ms. Under a power limit what counts is energy per proof, not parallelism, so that is where the Mac work goes next. An earlier Mac measurement of 1.10–1.14× most likely caught EF throttled and Turbo cool; it does not hold up in sustained runs, so it is withdrawn.
 
 ## How it gets faster
 
