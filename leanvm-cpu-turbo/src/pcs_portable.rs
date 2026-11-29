@@ -66,20 +66,14 @@ pub fn commit_and_ood_turbo_raw(
     log_inv_rate: usize,
     _codeword_reuse: &mut Option<Vec<MaybeUninit<F64>>>,
 ) -> (TurboProverData, StackClaim) {
-    let full_len = 1usize << log_n;
-    let (commitment, inner, ood) = if stack.len() == full_len {
-        let (c, pd) = commit(stack, log_n, INITIAL_FOLDING_FACTOR, log_inv_rate);
-        ps.add_root(&c.root);
-        let o = ood_sample(ps, stack, log_n);
-        (c, pd, o)
-    } else {
-        let mut padded = vec![F64::ZERO; full_len];
-        padded[..stack.len()].copy_from_slice(stack);
-        let (c, pd) = commit(&padded, log_n, INITIAL_FOLDING_FACTOR, log_inv_rate);
-        ps.add_root(&c.root);
-        let o = ood_sample(ps, &padded, log_n);
-        (c, pd, o)
-    };
+    // EF's `whir_commit` / `ood_sample` take the stack truncated to its data
+    // lanes and produce the same commitment as the zero-padded `2^log_n` stack,
+    // so commit it as-is instead of padding (no extra encode/hash of zeros).
+    let lane_block = 1usize << (log_n - INITIAL_FOLDING_FACTOR);
+    assert!(stack.len() <= 1usize << log_n && stack.len().is_multiple_of(lane_block));
+    let (commitment, inner) = commit(stack, log_n, INITIAL_FOLDING_FACTOR, log_inv_rate);
+    ps.add_root(&commitment.root);
+    let ood = ood_sample(ps, stack, log_n);
     let _ = commitment;
     (TurboProverData { inner }, ood)
 }
@@ -120,16 +114,12 @@ pub fn open_commitment_turbo_reusing(
 pub fn open_commitment_turbo_raw(
     ps: &mut ProverState,
     log_n: usize,
-    mut stack: Vec<F64>,
+    stack: Vec<F64>,
     prover_data: TurboProverData,
     config: &ProverConfig,
     point_claims: &[StackClaim],
     ring: &RingSwitchOpen,
     _ws: &mut PcsWorkspace,
 ) {
-    let full_len = 1usize << log_n;
-    if stack.len() < full_len {
-        stack.resize(full_len, F64::ZERO);
-    }
     open_batch_mixed_whir_stacked(ps, log_n, stack, prover_data.inner, config, point_claims, ring);
 }
