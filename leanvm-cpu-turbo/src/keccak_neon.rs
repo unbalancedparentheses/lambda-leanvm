@@ -133,6 +133,121 @@ pub fn keccak_f_many(states: &mut [[u64; STATE_LANES]]) {
     }
 }
 
+/// Whether this thread runs where the third, scalar state of [`permute3`] is free: a performance core, which has
+/// the integer pipes to spare beside the vector ones. On Apple silicon EF's pool asks for performance cores with
+/// the user-interactive QoS class and efficiency cores with utility; [`permute3`] is faster on the former and
+/// slower on the latter (one thread: 52 vs 73 ns a state; every thread: 4.6 vs 4.4). Elsewhere: no.
+pub fn scalar_pipes_spare() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        thread_local! {
+            static SPARE: bool = {
+                const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+                unsafe extern "C" {
+                    fn pthread_self() -> usize;
+                    fn pthread_get_qos_class_np(thread: usize, class: *mut u32, relative: *mut i32) -> i32;
+                }
+                let (mut class, mut relative) = (0u32, 0i32);
+                // SAFETY: both out-pointers are valid for the call, and the thread is the caller.
+                let ok = unsafe { pthread_get_qos_class_np(pthread_self(), &mut class, &mut relative) } == 0;
+                ok && class == QOS_CLASS_USER_INTERACTIVE
+            };
+        }
+        SPARE.with(|s| *s)
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// One round of θ, ρ, π, χ, ι on one state in general registers: ARM folds each rotation into the `EOR` or `BIC`
+/// that uses it, so the scalar pipes run a state while the vector pipes run two ([`permute3`]).
+#[inline(always)]
+pub fn round_scalar(a: &mut [u64; STATE_LANES], rc: u64) {
+    let c0 = a[0] ^ a[5] ^ a[10] ^ a[15] ^ a[20];
+    let c1 = a[1] ^ a[6] ^ a[11] ^ a[16] ^ a[21];
+    let c2 = a[2] ^ a[7] ^ a[12] ^ a[17] ^ a[22];
+    let c3 = a[3] ^ a[8] ^ a[13] ^ a[18] ^ a[23];
+    let c4 = a[4] ^ a[9] ^ a[14] ^ a[19] ^ a[24];
+    let d0 = c4 ^ c1.rotate_left(1);
+    let d1 = c0 ^ c2.rotate_left(1);
+    let d2 = c1 ^ c3.rotate_left(1);
+    let d3 = c2 ^ c4.rotate_left(1);
+    let d4 = c3 ^ c0.rotate_left(1);
+    let b0 = a[0] ^ d0;
+    let b1 = (a[6] ^ d1).rotate_left(44);
+    let b2 = (a[12] ^ d2).rotate_left(43);
+    let b3 = (a[18] ^ d3).rotate_left(21);
+    let b4 = (a[24] ^ d4).rotate_left(14);
+    let b5 = (a[3] ^ d3).rotate_left(28);
+    let b6 = (a[9] ^ d4).rotate_left(20);
+    let b7 = (a[10] ^ d0).rotate_left(3);
+    let b8 = (a[16] ^ d1).rotate_left(45);
+    let b9 = (a[22] ^ d2).rotate_left(61);
+    let b10 = (a[1] ^ d1).rotate_left(1);
+    let b11 = (a[7] ^ d2).rotate_left(6);
+    let b12 = (a[13] ^ d3).rotate_left(25);
+    let b13 = (a[19] ^ d4).rotate_left(8);
+    let b14 = (a[20] ^ d0).rotate_left(18);
+    let b15 = (a[4] ^ d4).rotate_left(27);
+    let b16 = (a[5] ^ d0).rotate_left(36);
+    let b17 = (a[11] ^ d1).rotate_left(10);
+    let b18 = (a[17] ^ d2).rotate_left(15);
+    let b19 = (a[23] ^ d3).rotate_left(56);
+    let b20 = (a[2] ^ d2).rotate_left(62);
+    let b21 = (a[8] ^ d3).rotate_left(55);
+    let b22 = (a[14] ^ d4).rotate_left(39);
+    let b23 = (a[15] ^ d0).rotate_left(41);
+    let b24 = (a[21] ^ d1).rotate_left(2);
+    a[0] = b0 ^ (!b1 & b2) ^ rc;
+    a[1] = b1 ^ (!b2 & b3);
+    a[2] = b2 ^ (!b3 & b4);
+    a[3] = b3 ^ (!b4 & b0);
+    a[4] = b4 ^ (!b0 & b1);
+    a[5] = b5 ^ (!b6 & b7);
+    a[6] = b6 ^ (!b7 & b8);
+    a[7] = b7 ^ (!b8 & b9);
+    a[8] = b8 ^ (!b9 & b5);
+    a[9] = b9 ^ (!b5 & b6);
+    a[10] = b10 ^ (!b11 & b12);
+    a[11] = b11 ^ (!b12 & b13);
+    a[12] = b12 ^ (!b13 & b14);
+    a[13] = b13 ^ (!b14 & b10);
+    a[14] = b14 ^ (!b10 & b11);
+    a[15] = b15 ^ (!b16 & b17);
+    a[16] = b16 ^ (!b17 & b18);
+    a[17] = b17 ^ (!b18 & b19);
+    a[18] = b18 ^ (!b19 & b15);
+    a[19] = b19 ^ (!b15 & b16);
+    a[20] = b20 ^ (!b21 & b22);
+    a[21] = b21 ^ (!b22 & b23);
+    a[22] = b22 ^ (!b23 & b24);
+    a[23] = b23 ^ (!b24 & b20);
+    a[24] = b24 ^ (!b20 & b21);
+}
+
+/// Keccak-f\[1600\] on three states: two in vector registers and one in general ones, round by round, so the
+/// out-of-order core runs both kinds of pipe at once.
+#[inline(always)]
+pub fn permute3(v: &mut [V; STATE_LANES], s: &mut [u64; STATE_LANES]) {
+    for &rc in &RC {
+        round(v, rc);
+        round_scalar(s, rc);
+    }
+}
+
+/// [`keccak_f_many`], three states at a time ([`permute3`]).
+pub fn keccak_f_many3(states: &mut [[u64; STATE_LANES]]) {
+    let mut triples = states.chunks_exact_mut(3);
+    for t in &mut triples {
+        let (x, rest) = t.split_at_mut(1);
+        let (y, z) = rest.split_at_mut(1);
+        let mut v = load2(&x[0], &y[0]);
+        permute3(&mut v, &mut z[0]);
+        store2(&v, &mut x[0], &mut y[0]);
+    }
+    keccak_f_many(triples.into_remainder());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,7 +261,10 @@ mod tests {
         for s in &mut want {
             primitives::hash::keccak_f(s);
         }
+        let mut three = states.clone();
         keccak_f_many(&mut states);
         assert_eq!(states, want);
+        keccak_f_many3(&mut three);
+        assert_eq!(three, want);
     }
 }

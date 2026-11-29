@@ -34,6 +34,15 @@ fn main() {
     {
         let t = best(5, || leanvm_cpu_turbo::keccak_neon::keccak_f_many(&mut states));
         println!("XAR keccak_f_many 1T: {:.1} ns/perm", t * 1e9 / n as f64);
+        let t = best(5, || leanvm_cpu_turbo::keccak_neon::keccak_f_many3(&mut states));
+        println!("XAR+scalar keccak_f_many3 1T: {:.1} ns/perm", t * 1e9 / n as f64);
+        let mut big: Vec<[u64; STATE_LANES]> = (0..n * 32).map(|s| core::array::from_fn(|i| (i * 5 + s) as u64)).collect();
+        let t = best(5, || parallel::chunks_mut(&mut big, 3 * 1024, |_, c| leanvm_cpu_turbo::keccak_neon::keccak_f_many(c)));
+        println!("XAR keccak_f_many all threads: {:.2} ns/perm", t * 1e9 / big.len() as f64);
+        let t = best(5, || parallel::chunks_mut(&mut big, 3 * 1024, |_, c| leanvm_cpu_turbo::keccak_neon::keccak_f_many3(c)));
+        println!("XAR+scalar keccak_f_many3 all threads: {:.2} ns/perm", t * 1e9 / big.len() as f64);
+        let t = best(5, || parallel::chunks_mut(&mut big, 3 * 1024, |_, c| if leanvm_cpu_turbo::keccak_neon::scalar_pipes_spare() { leanvm_cpu_turbo::keccak_neon::keccak_f_many3(c) } else { leanvm_cpu_turbo::keccak_neon::keccak_f_many(c) }));
+        println!("by core type all threads: {:.2} ns/perm", t * 1e9 / big.len() as f64);
     }
     let t = best(5, || {
         for s in states.iter_mut() {

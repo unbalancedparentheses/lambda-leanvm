@@ -1879,7 +1879,11 @@ fn hash_leaves(rows: &[u64], row_words: usize, pad_words: usize, state: &[u64; S
         hash_leaves_x8_avx512(rows, row_words, pad_words, state, out)
     };
     #[cfg(turbo_neon)]
-    hash_leaves_x2_neon(rows, row_words, pad_words, state, out);
+    if crate::keccak_neon::scalar_pipes_spare() {
+        hash_leaves_x3_neon(rows, row_words, pad_words, state, out)
+    } else {
+        hash_leaves_x2_neon(rows, row_words, pad_words, state, out)
+    }
 }
 
 /// Parent `i` is the hash of children `2 i` and `2 i + 1`.
@@ -1891,7 +1895,127 @@ fn hash_pairs(children: &[Hash], out: &mut [MaybeUninit<Hash>]) {
         hash_pairs_x8_avx512(children, out)
     };
     #[cfg(turbo_neon)]
-    hash_pairs_x2_neon(children, out);
+    if crate::keccak_neon::scalar_pipes_spare() {
+        hash_pairs_x3_neon(children, out)
+    } else {
+        hash_pairs_x2_neon(children, out)
+    }
+}
+
+/// Three leaves per permutation: two in the two-way `XAR` Keccak and one in general registers
+/// ([`crate::keccak_neon::permute3`]); zero padding skipped, the last one or two leaves scalar.
+#[cfg(turbo_neon)]
+fn hash_leaves_x3_neon(
+    rows: &[u64],
+    row_words: usize,
+    pad_words: usize,
+    state: &[u64; STATE_LANES],
+    out: &mut [MaybeUninit<Hash>],
+) {
+    use crate::keccak_neon::{V, load2, permute3};
+    use core::arch::aarch64::*;
+
+    let n = out.len();
+    assert!(rows.len() >= n * row_words);
+    let total = pad_words + row_words;
+    let (blocks, rem) = (total / RATE_LANES, total % RATE_LANES);
+    // SAFETY: NEON is baseline.
+    let pair = |a: u64, b: u64| -> V { unsafe { vcombine_u64(vcreate_u64(a), vcreate_u64(b)) } };
+    let xor = |a: V, b: V| -> V { unsafe { veorq_u64(a, b) } };
+    let (pad_first, end_bit) = (pair(PAD_FIRST_U64, PAD_FIRST_U64), pair(END_BIT_U64, END_BIT_U64));
+    let init = load2(state, state);
+    let (digests, tail) = out.as_chunks_mut::<3>();
+    for (i, d) in digests.iter_mut().enumerate() {
+        let row = |k: usize| &rows[(3 * i + k) * row_words..][..row_words];
+        let (a, b, c) = (row(0), row(1), row(2));
+        let (mut st, mut sc) = (init, *state);
+        // Image word `w` is row word `w - pad_words`, or zero before it.
+        let absorb = |st: &mut [V; STATE_LANES], sc: &mut [u64; STATE_LANES], start: usize, lanes: usize| {
+            for j in 0..lanes {
+                if let Some(w) = (start + j).checked_sub(pad_words) {
+                    st[j] = xor(st[j], pair(a[w], b[w]));
+                    sc[j] ^= c[w];
+                }
+            }
+        };
+        for blk in 0..blocks {
+            absorb(&mut st, &mut sc, blk * RATE_LANES, RATE_LANES);
+            permute3(&mut st, &mut sc);
+        }
+        absorb(&mut st, &mut sc, blocks * RATE_LANES, rem);
+        st[rem] = xor(st[rem], pad_first);
+        st[RATE_LANES - 1] = xor(st[RATE_LANES - 1], end_bit);
+        sc[rem] ^= PAD_FIRST_U64;
+        sc[RATE_LANES - 1] ^= END_BIT_U64;
+        permute3(&mut st, &mut sc);
+        store_digests_x3(&st, &sc, d);
+    }
+    if !tail.is_empty() {
+        let first = n - tail.len();
+        let mut image = vec![0u64; tail.len() * total];
+        for (k, img) in image.chunks_exact_mut(total).enumerate() {
+            img[pad_words..].copy_from_slice(&rows[(first + k) * row_words..][..row_words]);
+        }
+        hash_many_from_state_uninit(cast_slice(&image), 8 * total, state, digest_bytes(tail));
+    }
+}
+
+/// Three parents per permutation ([`crate::keccak_neon::permute3`]): a 64-byte image, one block.
+#[cfg(turbo_neon)]
+fn hash_pairs_x3_neon(children: &[Hash], out: &mut [MaybeUninit<Hash>]) {
+    use crate::keccak_neon::{V, permute3};
+    use core::arch::aarch64::*;
+
+    let n = out.len();
+    assert_eq!(children.len(), 2 * n);
+    let words: &[u64] = cast_slice(children.as_flattened());
+    // SAFETY: NEON is baseline.
+    let pair = |a: u64, b: u64| -> V { unsafe { vcombine_u64(vcreate_u64(a), vcreate_u64(b)) } };
+    // SAFETY: NEON is baseline.
+    let zero: V = unsafe { vdupq_n_u64(0) };
+    let (digests, tail) = out.as_chunks_mut::<3>();
+    for (i, d) in digests.iter_mut().enumerate() {
+        let image = |k: usize| &words[8 * (3 * i + k)..][..8];
+        let (a, b, c) = (image(0), image(1), image(2));
+        let (mut st, mut sc) = ([zero; STATE_LANES], [0u64; STATE_LANES]);
+        for j in 0..8 {
+            st[j] = pair(a[j], b[j]);
+            sc[j] = c[j];
+        }
+        st[8] = pair(PAD_FIRST_U64, PAD_FIRST_U64);
+        st[RATE_LANES - 1] = pair(END_BIT_U64, END_BIT_U64);
+        sc[8] = PAD_FIRST_U64;
+        sc[RATE_LANES - 1] = END_BIT_U64;
+        permute3(&mut st, &mut sc);
+        store_digests_x3(&st, &sc, d);
+    }
+    if !tail.is_empty() {
+        let at = 2 * (n - tail.len());
+        hash_many_from_state_uninit(children[at..].as_flattened(), 2 * OUT_LEN, &ZERO_STATE, digest_bytes(tail));
+    }
+}
+
+/// The three digests of a two-way state and a scalar one: their first four lanes, little-endian.
+#[cfg(turbo_neon)]
+#[inline(always)]
+fn store_digests_x3(
+    st: &[crate::keccak_neon::V; STATE_LANES],
+    sc: &[u64; STATE_LANES],
+    out: &mut [MaybeUninit<Hash>; 3],
+) {
+    use core::arch::aarch64::*;
+    let mut d = [[0u64; 4]; 3];
+    for (k, lane) in st[..4].iter().enumerate() {
+        // SAFETY: NEON is baseline.
+        unsafe {
+            d[0][k] = vgetq_lane_u64::<0>(*lane);
+            d[1][k] = vgetq_lane_u64::<1>(*lane);
+        }
+    }
+    d[2].copy_from_slice(&sc[..4]);
+    for (o, d) in out.iter_mut().zip(d) {
+        o.write(cast_slice::<u64, u8>(&d).try_into().unwrap());
+    }
 }
 
 /// Two leaves per two-way `XAR` Keccak ([`crate::keccak_neon`]), zero padding skipped, an odd last leaf scalar.
