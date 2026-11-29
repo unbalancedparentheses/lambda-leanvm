@@ -4,7 +4,7 @@ Drop-in CPU prover optimizations and clean-sheet Lean 4–verified FPGA/ASIC har
 
 - **`repos/leanVM/` is 100% untouched** (read-only reference).
 - **100% bit-for-bit identical proofs (`turbo_proof.to_bytes() == ef_proof.to_bytes()`, `0` byte differences)** verified by EF's unmodified `aggregation::verify` and `verifier::verify_keccak_batch` on both cold and warm runs.
-- **Cross-platform CPU-only:** native AVX-512 fast paths + portable fallbacks for Intel AVX2 (`x86-64-v3`) and macOS (Apple Silicon & Intel Mac). The speedups are AVX-512 only today: the fallbacks delegate to EF's `experimental_prover` and run at parity with it (see *Platform support* below), passing `cargo clippy --workspace --all-targets -- -D warnings` with zero warnings.
+- **Cross-platform CPU-only:** native AVX-512 fast paths, an aarch64 NEON port of the PCS/NTT/Merkle and Keccak GKR (Apple Silicon), and portable fallbacks for Intel AVX2 (`x86-64-v3`) and Intel Mac. The large speedups are AVX-512 only; on Apple Silicon Turbo runs at parity to `1.02×` (see *Platform support* below), passing `cargo clippy --workspace --all-targets -- -D warnings` with zero warnings.
 - **M16-Synced Verified FPGA/ASIC RTL (`leanvm-hdl/`):** deeply-embedded Lean 4 hardware RTL (`0` `sorry`) + cycle-accurate simulation + Z3 BMC & Unbounded $k$-Induction + CIRCT `firtool` + Verilator + Yosys XC7 synthesis.
 
 ---
@@ -61,7 +61,16 @@ A single `8→1` `leanXMSS` tree moves **`~82.5 GiB`** through DRAM (~50% memory
 
 ### Platform support (what runs where)
 
-`leanvm-cpu-turbo/build.rs` enables the Turbo kernels (`cfg(turbo_avx512)`) only on x86-64 with AVX-512F + AVX-512BW + GFNI + VPCLMULQDQ. On every other target (Intel AVX2, Apple Silicon) the PCS, NTT/Merkle, Keccak GKR, Keccak witness and two-round Bus GKR paths fall back to EF's `experimental_prover` code, so the optimizations above (except the pipeline and the execution fixups) do not apply there yet.
+`leanvm-cpu-turbo/build.rs` sets `cfg(turbo_avx512)` on x86-64 with AVX-512F + AVX-512BW + GFNI + VPCLMULQDQ, and `cfg(turbo_neon)` on aarch64 with AES (`PMULL`) + SHA3 (`EOR3`/`BCAX`/`XAR`).
+
+| Path | AVX-512 | Apple Silicon (NEON) | Other (AVX2, Intel Mac) |
+| :--- | :---: | :---: | :---: |
+| PCS commit/open, NTT, Merkle (`pcs_turbo`, `ntt_turbo`) | Turbo | Turbo, via `simd512` (AVX-512 subset on NEON) + two-way `XAR` Keccak leaf/node hasher | EF |
+| Keccak GKR prover | Turbo (`gkr_turbo`) | `gkr_neon` (byte-identical port of EF's, `1.05×` on GKR) | EF |
+| Keccak witness (`K=3` checkpoints), two-round Bus GKR | Turbo | EF (port pending) | EF |
+| Pipeline, execution fixups | all | all | all |
+
+On macOS the Turbo PCS keeps the whole codeword, as EF does there (`REBUILD_OVER_STORE` is false), instead of rebuilding queried rows.
 
 Measured 2026-11-29, warm 1,400-sig leaf, `0` byte differences on both machines:
 
@@ -69,9 +78,10 @@ Measured 2026-11-29, warm 1,400-sig leaf, `0` byte differences on both machines:
 | :--- | :---: | ---: | ---: | ---: | :---: |
 | Ryzen 9 9950X3D (AVX-512) | `1/2` | `1.111 s` | `0.565 s` | `0.494 s` | `1.14×` |
 | Ryzen 9 9950X3D (AVX-512) | `1/4` | `1.457 s` | `0.666 s` | `0.586 s` | `1.14×` |
-| Apple M5 Max (portable fallback) | `1/2` | `0.885 s` | `0.816 s` | `0.823 s` | `0.99×` (parity) |
+| Apple M5 Max (NEON) | `1/2` | `0.819 s` | `0.837 s` | `0.833 s` | `1.00×` (parity) |
+| Apple M5 Max (NEON) | `1/4` | `1.020 s` | `1.197 s` | `1.173 s` | `1.02×` |
 
-Porting the AVX-512 kernels to aarch64 NEON/PMULL/SHA3 is in progress.
+Apple Silicon: medians of 3 interleaved rounds × 8 warm runs (`PHASES=1`); EF `stable` from EF's `leanvm-bench` (one thread per physical core). The M5 Max varies ±5% run to run, so the NEON gain is within a few percent of noise; the remaining gap to AVX-512 is the unported witness and two-round Bus GKR.
 
 ---
 
@@ -133,7 +143,7 @@ lambda-leanvm/
 ├── CHANGELOG.md
 ├── LICENSE-MIT / LICENSE-APACHE
 ├── .github/workflows/ci.yml
-├── leanvm-cpu-turbo/       # Drop-in byte-identical leanVM CPU prover (M16: AVX-512 kernels; portable fallbacks delegate to EF)
+├── leanvm-cpu-turbo/       # Drop-in byte-identical leanVM CPU prover (M16: AVX-512 kernels, NEON PCS/GKR port; portable fallbacks delegate to EF)
 ├── leanvm-hdl/             # Formally verified Lean 4 / lambda-hdl FPGA & ASIC prover RTL (M16-synced)
 ├── upstream-prs/           # 5 dry-run verified surgical PR patches for leanEthereum/leanVM
 ├── scripts/                # setup.sh (fresh clone), bench.sh / compare.py, build_pgo.sh

@@ -2,7 +2,8 @@
 //!
 //! On `x86_64` targets with AVX-512F + AVX-512BW + GFNI + VPCLMULQDQ (e.g., AMD Zen 4/5, Intel Ice Lake+),
 //! `build.rs` enables `#[cfg(turbo_avx512)]` to compile the full AVX-512 + GFNI + VPCLMULQDQ Turbo kernels.
-//! On non-AVX-512 targets (`x86-64-v3` AVX2, baseline `x86-64`, `aarch64` / Apple Silicon, etc.),
+//! On `aarch64` with AES + SHA3 (`#[cfg(turbo_neon)]`) the PCS/NTT/Merkle kernels run on NEON through `simd512`.
+//! On other targets (`x86-64-v3` AVX2, baseline `x86-64`, etc.),
 //! transparently falls back to 100% byte-identical portable kernels while keeping THP buffer helpers and
 //! the full public API intact.
 
