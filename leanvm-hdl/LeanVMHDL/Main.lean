@@ -190,6 +190,46 @@ private def verifyHardwareSimulations : IO Unit := do
     throw <| IO.userError s!"KeccakK3WitnessCore mismatch! done={doneOut.lookup .bit "done"} taps={tapCount}"
   IO.println "  [SIM PASS] KeccakK3WitnessCore matches Ethereum Keccak-256(\"\") + exact 8 K=3 witness taps"
 
+  -- 8. MerkleLeafHashCore (M16 rw56_pad8 L0 & rw32_pad0 WHIR L1..L4 end-to-end hashing!)
+  let (w0, w1, w2, w3, w4, w5, w6) :=
+    (0x01090913877ED8ED#64, 0x66AB35AC2768468F#64, 0xA7715AE18F12A3B5#64, 0x05743059F43FA4F5#64,
+     0xBD3EFB4705E79DDD#64, 0x3AFF618604DE4AE0#64, 0x8A1D921CA352A3C3#64)
+  for modeRw32 in [false, true] do
+    let (d0, d1, d2, d3) := merkleLeafHashSpec modeRw32 w0 w1 w2 w3 w4 w5 w6
+    let mStart := HEnv.empty |>.setBit "start" true |>.setBit "mode_rw32" modeRw32
+      |>.setBV "w0" w0 |>.setBV "w1" w1 |>.setBV "w2" w2 |>.setBV "w3" w3
+      |>.setBV "w4" w4 |>.setBV "w5" w5 |>.setBV "w6" w6
+    let mOuts := runDesign merkleLeafHashCoreDesign (mStart :: List.replicate 25 HEnv.empty)
+    let mDone := mOuts[25]!
+    if !mDone.lookup .bit "done" ||
+        mDone.lookup (.bv 64) "digest0" != d0 || mDone.lookup (.bv 64) "digest1" != d1 ||
+        mDone.lookup (.bv 64) "digest2" != d2 || mDone.lookup (.bv 64) "digest3" != d3 then
+      throw <| IO.userError s!"MerkleLeafHashCore mismatch (modeRw32={modeRw32})!"
+  IO.println "  [SIM PASS] MerkleLeafHashCore matches Ethereum Keccak-256 on BOTH rw56_pad8 (L0) & rw32_pad0 (WHIR)"
+
+  -- 9. LeanVMHbmProverTop: autonomous 2-element streaming batch from planar syncBRAM -> Mode 1 FoldedStackL0 -> output syncBRAM!
+  let (wantFLo2, wantFHi2) := foldedStackL0Spec a2 a3 a0 a1 r1Lo r1Hi r2Lo r2Hi
+  let mkWr (bank addr : Nat) (lo hi : BitVec 64) : HEnv :=
+    HEnv.empty |>.setBit "in_wr_en" true
+      |>.setBV "in_wr_bank" (BitVec.ofNat 2 bank) |>.setBV "in_wr_addr" (BitVec.ofNat 8 addr)
+      |>.setBV "in_wr_lo" lo |>.setBV "in_wr_hi" hi
+  let mkRun (cmdV : Bool) (rdA : Nat) : HEnv :=
+    HEnv.empty |>.setBit "cmd_valid" cmdV |>.setBV "cmd_mode" 1#2 |>.setBV "cmd_len" 2#8
+      |>.setBV "c0_lo" r1Lo |>.setBV "c0_hi" r1Hi |>.setBV "c1_lo" r2Lo |>.setBV "c1_hi" r2Hi
+      |>.setBV "out_rd_addr" (BitVec.ofNat 8 rdA)
+  let topTrace : List HEnv :=
+    [ mkWr 0 0 a0 0#64, mkWr 1 0 a1 0#64, mkWr 2 0 a2 0#64, mkWr 3 0 a3 0#64,
+      mkWr 0 1 a2 0#64, mkWr 1 1 a3 0#64, mkWr 2 1 a0 0#64, mkWr 3 1 a1 0#64,
+      mkRun true 0 ] ++ List.replicate 10 (mkRun false 0) ++ [mkRun false 1, mkRun false 0]
+  let topOuts := runDesign leanVMHbmProverTopDesign topTrace
+  let outAt0 := topOuts[18]!
+  let outAt1 := topOuts[20]!
+  if outAt0.lookup (.bv 16) "batches_done" != 1#16 ||
+      outAt0.lookup (.bv 64) "out_rd_lo" != wantFLo || outAt0.lookup (.bv 64) "out_rd_hi" != wantFHi ||
+      outAt1.lookup (.bv 64) "out_rd_lo" != wantFLo2 || outAt1.lookup (.bv 64) "out_rd_hi" != wantFHi2 then
+    throw <| IO.userError s!"LeanVMHbmProverTop batch streaming mismatch! b={outAt0.lookup (.bv 16) "batches_done"} o0=({outAt0.lookup (.bv 64) "out_rd_lo"}, {outAt0.lookup (.bv 64) "out_rd_hi"}) o1=({outAt1.lookup (.bv 64) "out_rd_lo"}, {outAt1.lookup (.bv 64) "out_rd_hi"})"
+  IO.println "  [SIM PASS] LeanVMHbmProverTop autonomous 2-element syncBRAM -> FoldedStackL0 -> syncBRAM batch bit-exact"
+
 def main : IO Unit := do
   let outDir : System.FilePath := "gen"
   IO.FS.createDirAll outDir
@@ -207,15 +247,19 @@ def main : IO Unit := do
     gf2p8MulDesign,
     rmfePackProductDesign,
     cyclic5Quad3Design,
+    skipEvalGFNIDesign,
     keccakRoundStageDesign,
     keccakK3WitnessDesign,
     merkleLeafAbsorberDesign,
+    merkleLeafHashCoreDesign,
     foldedStackL0Design,
     busGridEvalXDesign,
     busFold4To1Design,
     additiveNTTButterflyDesign,
+    leanVMStreamCtrlDesign,
     leanVMProverTileDesign,
-    leanVMAxiHbmShellDesign
+    leanVMAxiHbmShellDesign,
+    leanVMHbmProverTopDesign
   ]
   for d in designs do
     emitAll outDir d
@@ -229,5 +273,9 @@ def main : IO Unit := do
     (LambdaHDL.Backend.SMT2.emitBMC keccakK3WitnessCoreMod 28)
   IO.FS.writeFile (outDir / "KeccakK3WitnessCore_kind.smt2")
     (LambdaHDL.Backend.SMT2.emitKInductionStep keccakK3WitnessCoreMod 2)
-  IO.println "  [EMIT] Z3 SMT2 BMC + Unbounded k-Induction proofs (LeanVMAxiHbmShell, KeccakK3WitnessCore)"
+  IO.FS.writeFile (outDir / "LeanVMStreamCtrl_bmc.smt2")
+    (LambdaHDL.Backend.SMT2.emitBMC leanVMStreamCtrlMod 16)
+  IO.FS.writeFile (outDir / "LeanVMStreamCtrl_kind.smt2")
+    (LambdaHDL.Backend.SMT2.emitKInductionStep leanVMStreamCtrlMod 2)
+  IO.println "  [EMIT] Z3 SMT2 BMC + Unbounded k-Induction proofs (Shell, KeccakK3, StreamCtrl)"
   IO.println "=== leanvm-hdl-gen COMPLETE ==="

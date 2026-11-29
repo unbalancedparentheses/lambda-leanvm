@@ -68,12 +68,12 @@ Clean-sheet, deeply-embedded Lean 4 hardware RTL built on **[`lambda-hdl`](https
 | Unit | File | Mirrors M16 CPU Stage | Verification Status |
 | :--- | :--- | :--- | :--- |
 | **Unit 1** | [`LeanVMHDL/FieldTower.lean`](leanvm-hdl/LeanVMHDL/FieldTower.lean) | `MulKPipe`, `MulEPipe`, M13 **`UnreducedEAccPipe`** (`-67%` reductions) | Lean kernel proofs (all EF `K_VECTORS`/`E_VECTORS`) + Lean sim + CIRCT `firtool` |
-| **Unit 2** | [`LeanVMHDL/AffineGFNI.lean`](leanvm-hdl/LeanVMHDL/AffineGFNI.lean) | `GF2P8Affine`, `GF2P8Mul`, `RMFEPackProduct`, M5–M13 **`Cyclic5Quad3`** (`-20%` `E`-muls) | Lean kernel proofs + Lean sim + CIRCT `firtool` |
-| **Unit 3** | [`LeanVMHDL/KeccakPipe.lean`](leanvm-hdl/LeanVMHDL/KeccakPipe.lean) | `KeccakRoundStage`, M5–M16 **`KeccakK3WitnessCore`** (`K=3` taps), M16 **`MerkleLeafAbsorber`** (`rw56_pad8`/`rw32_pad0`) | Lean Ethereum Keccak-256 proof + Z3 BMC & $k$-Induction `unsat` + Verilator |
-| **Unit 4** | [`LeanVMHDL/FoldedStackL0.lean`](leanvm-hdl/LeanVMHDL/FoldedStackL0.lean) | M13 **Zero-Write PCS L0 Round-1/Round-2 Fused Fold** (`F64` stack -> planar `E`, 0 Round-1 HBM writes) | Lean equivalence proof + Lean sim + CIRCT `firtool` |
-| **Unit 5** | [`LeanVMHDL/BusGkr2Round.lean`](leanvm-hdl/LeanVMHDL/BusGkr2Round.lean) | M12/M13 **Two-Rounds-Per-Pass `4→1` Bus GKR** (`BusGridEvalX` zero-CLMUL + `BusFold4To1`) | Lean equivalence proof + Lean sim + CIRCT `firtool` |
-| **Unit 6** | [`LeanVMHDL/AdditiveNTT.lean`](leanvm-hdl/LeanVMHDL/AdditiveNTT.lean) | `AdditiveNTTButterfly` (`1 butterfly/cycle` over `GF(2^64)`) | Lean proof + CIRCT `firtool` |
-| **Unit 7** | [`LeanVMHDL/ProverTile.lean`](leanvm-hdl/LeanVMHDL/ProverTile.lean) | Hierarchical **`LeanVMProverTile`** + **`LeanVMAxiHbmShell`** (`syncBRAM` + guarded FSM) | Z3 BMC & Unbounded $k$-Induction `unsat` + Verilator + Yosys XC7 synthesis |
+| **Unit 2** | [`LeanVMHDL/AffineGFNI.lean`](leanvm-hdl/LeanVMHDL/AffineGFNI.lean) | `GF2P8Affine`, `GF2P8Mul`, `RMFEPackProduct`, M5–M13 **`Cyclic5Quad3`** (`-20%` `E`-muls), **`SkipEvalGFNI`** | Lean kernel proofs + Yosys LEC (`Direct ≡ firtool`) + mutant rejected |
+| **Unit 3** | [`LeanVMHDL/KeccakPipe.lean`](leanvm-hdl/LeanVMHDL/KeccakPipe.lean) | `KeccakRoundStage`, M5–M16 **`KeccakK3WitnessCore`** (`K=3` taps), M16 **`MerkleLeafHashCore`** (`rw56_pad8`/`rw32_pad0`) | Lean Ethereum Keccak-256 proof + Z3 BMC & $k$-Induction `unsat` + 3-way Verilator cosim |
+| **Unit 4** | [`LeanVMHDL/FoldedStackL0.lean`](leanvm-hdl/LeanVMHDL/FoldedStackL0.lean) | M13 **Zero-Write PCS L0 Round-1/Round-2 Fused Fold** (`F64` stack -> planar `E`, 0 Round-1 HBM writes) | Lean equivalence proof + 3-way Verilator cosim |
+| **Unit 5** | [`LeanVMHDL/BusGkr2Round.lean`](leanvm-hdl/LeanVMHDL/BusGkr2Round.lean) | M12/M13 **Two-Rounds-Per-Pass `4→1` Bus GKR** (`BusGridEvalX` zero-CLMUL + `BusFold4To1`) | Lean equivalence proof + Yosys LEC + 3-way Verilator cosim |
+| **Unit 6** | [`LeanVMHDL/AdditiveNTT.lean`](leanvm-hdl/LeanVMHDL/AdditiveNTT.lean) | `AdditiveNTTButterfly` (`1 butterfly/cycle` over `GF(2^64)`) | Lean proof + 3-way Verilator cosim |
+| **Unit 7** | [`LeanVMHDL/ProverTile.lean`](leanvm-hdl/LeanVMHDL/ProverTile.lean) | Z3-verified **`LeanVMStreamCtrl`** + **`LeanVMProverTile`** + **`LeanVMAxiHbmShell`** (`2 × RAMB36E1`) + autonomous **`LeanVMHbmProverTop`** | **`17/17`** pure Lean axiom audit + **`6/6`** Z3 `unsat` + **`6/6`** Yosys LEC + 3-way Verilator batch cosim |
 
 See [`leanvm-hdl/README.md`](leanvm-hdl/README.md) and [`notes/fpga/`](notes/fpga/) for full details.
 

@@ -228,9 +228,79 @@ def merkleLeafAbsorberMod : HModule :=
       | _  => .litBV 0#64
     output "sponge_init" sponge
 
+/-- **Unit 3d (M16 Sync): `MerkleLeafHashCore`** — End-to-end branchless Merkle leaf hasher composing
+    `MerkleLeafAbsorber` (`mode_rw32=0`: L0 `rw56_pad8`; `mode_rw32=1`: WHIR `L1..L4` `rw32_pad0`)
+    directly into `KeccakK3WitnessCore` (24-round Ethereum Keccak-$f[1600]$ + `K=3` witness taps).
+    Accepts 7 `u64` input words + `mode_rw32` + `start`, outputs exact 256-bit digest (`digest0..3`)! -/
+def merkleLeafHashCoreMod : HModule :=
+  buildModule "MerkleLeafHashCore" do
+    let start    ← inputBit "start"
+    let modeRw32 ← inputBit "mode_rw32"
+    let w0 ← inputBV "w0" 64
+    let w1 ← inputBV "w1" 64
+    let w2 ← inputBV "w2" 64
+    let w3 ← inputBV "w3" 64
+    let w4 ← inputBV "w4" 64
+    let w5 ← inputBV "w5" 64
+    let w6 ← inputBV "w6" 64
+
+    let l4 ← wire "abs_l4" (.mux modeRw32 (.litBV 0x0000000000000001#64) w4)
+    let l5 ← wire "abs_l5" (.mux modeRw32 (.litBV 0#64) w5)
+    let l6 ← wire "abs_l6" (.mux modeRw32 (.litBV 0#64) w6)
+    let l7 ← wire "abs_l7" (.mux modeRw32 (.litBV 0#64) (.litBV 0x0000000000000001#64))
+
+    let spongeInit : HExpr (.vec 25 (.bv 64)) := .vecLit fun i =>
+      match i.val with
+      | 0  => w0
+      | 1  => w1
+      | 2  => w2
+      | 3  => w3
+      | 4  => l4
+      | 5  => l5
+      | 6  => l6
+      | 7  => l7
+      | 16 => .litBV 0x8000000000000000#64
+      | _  => .litBV 0#64
+
+    let uCore ← submod "u_k3_core" keccakK3WitnessCoreMod [
+      { portName := "start",    ty := .bit,              expr := start },
+      { portName := "state_in", ty := .vec 25 (.bv 64),  expr := spongeInit }
+    ]
+
+    let stOut := uCore.out "state_out" (.vec 25 (.bv 64))
+    output "busy"      (uCore.out "busy" .bit)
+    output "done"      (uCore.out "done" .bit)
+    output "tap_en"    (uCore.out "tap_en" .bit)
+    output "tap_round" (uCore.out "tap_round" (.bv 5))
+    output "digest0"   (.vecGet stOut ⟨0, by omega⟩)
+    output "digest1"   (.vecGet stOut ⟨1, by omega⟩)
+    output "digest2"   (.vecGet stOut ⟨2, by omega⟩)
+    output "digest3"   (.vecGet stOut ⟨3, by omega⟩)
+
 def keccakRoundStageDesign : HDesign := { top := "KeccakRoundStage", modules := [keccakRoundStageMod] }
 def keccakK3WitnessDesign : HDesign := { top := "KeccakK3WitnessCore", modules := [keccakK3WitnessCoreMod] }
 def merkleLeafAbsorberDesign : HDesign := { top := "MerkleLeafAbsorber", modules := [merkleLeafAbsorberMod] }
+def merkleLeafHashCoreDesign : HDesign :=
+  { top := "MerkleLeafHashCore", modules := [keccakK3WitnessCoreMod, merkleLeafHashCoreMod] }
+
+/-- Pure spec for `MerkleLeafHashCore`: computes exact 256-bit Ethereum Keccak-256 digest of
+    either 32 bytes (`modeRw32 = true`) or 56 bytes (`modeRw32 = false`). -/
+def merkleLeafHashSpec (modeRw32 : Bool) (w0 w1 w2 w3 w4 w5 w6 : BitVec 64) :
+    BitVec 64 × BitVec 64 × BitVec 64 × BitVec 64 :=
+  let sponge : Array (BitVec 64) := Array.ofFn (n := 25) fun i =>
+    match i.val with
+    | 0  => w0
+    | 1  => w1
+    | 2  => w2
+    | 3  => w3
+    | 4  => if modeRw32 then 0x0000000000000001#64 else w4
+    | 5  => if modeRw32 then 0#64 else w5
+    | 6  => if modeRw32 then 0#64 else w6
+    | 7  => if modeRw32 then 0#64 else 0x0000000000000001#64
+    | 16 => 0x8000000000000000#64
+    | _  => 0#64
+  let out := keccakF1600Spec sponge
+  (out[0]!, out[1]!, out[2]!, out[3]!)
 
 /-! ## Pure Lean Kernel-Checked Ethereum Keccak-256 Proof (`0` `sorry`) -/
 

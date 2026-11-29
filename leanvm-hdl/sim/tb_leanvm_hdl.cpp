@@ -3,22 +3,21 @@
 // Verifies Lean-proved golden vectors == Native C++17 CppSim == Verilator SystemVerilog RTL
 // across:
 //   1. LeanVMProverTile (all 4 modes: AdditiveNTT, M13 FoldedStackL0, M12/13 BusFold4To1, M5-13 Cyclic5Quad3)
-//   2. KeccakK3WitnessCore (24-round Ethereum Keccak-256("") + exact 8 K=3 witness taps)
-//   3. LeanVMAxiHbmShell (planar syncBRAM write/read + guarded FSM IDLE -> RUN -> DONE)
+//   2. MerkleLeafHashCore (M16 rw56_pad8 L0 & rw32_pad0 WHIR L1..L4 -> 24-rd Ethereum Keccak-256 + 8 K=3 taps)
+//   3. LeanVMHbmProverTop (autonomous streaming batch: planar syncBRAM -> LeanVMProverTile -> output syncBRAM!)
 
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 
-#include "Sim_LeanVMProverTile.hpp"
-#include "Sim_KeccakK3WitnessCore.hpp"
-#include "Sim_LeanVMAxiHbmShell.hpp"
+#include "Sim_MerkleLeafHashCore.hpp"
+#include "Sim_LeanVMHbmProverTop.hpp"
 
 #ifdef WITH_VERILATOR
 #include "VLeanVMProverTile.h"
-#include "VKeccakK3WitnessCore.h"
-#include "VLeanVMAxiHbmShell.h"
+#include "VMerkleLeafHashCore.h"
+#include "VLeanVMHbmProverTop.h"
 #endif
 
 static inline void check_eq(const char* name, uint64_t got, uint64_t want) {
@@ -54,7 +53,6 @@ static void test_prover_tile() {
   v_reset(rtl);
 #endif
 
-  // Shared EF field test inputs
   const uint64_t a0 = 0x01090913877ED8EDULL, a1 = 0x66AB35AC2768468FULL;
   const uint64_t a2 = 0xA7715AE18F12A3B5ULL, a3 = 0x05743059F43FA4F5ULL;
   const uint64_t r1Lo = 0x8A1D921CA352A3C3ULL, r1Hi = 0xA10D04B240699A83ULL;
@@ -91,13 +89,13 @@ static void test_prover_tile() {
   };
   auto idle = [&]() { drive(false, 0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0); };
 
-  // Mode 0: AdditiveNTTButterfly (1-cycle latency): u' ^ v' == v (a1)
+  // Mode 0: AdditiveNTTButterfly
   drive(true, 0, a0, 0, a1, 0, 0, 0, 0, 0, 0xBD3EFB4705E79DDDULL, 0, 0,0,0,0);
   check_eq("Mode0 valid_out", cpp.valid_out, 1);
   check_eq("Mode0 u'^v' == v", cpp.out_lo ^ cpp.out_hi, a1);
   idle(); idle();
 
-  // Mode 1: M13 FoldedStackL0 (4-cycle latency) — exact Lean golden output
+  // Mode 1: M13 FoldedStackL0
   drive(true, 1, a0, 0, a1, 0, a2, 0, a3, 0, r1Lo, r1Hi, r2Lo, r2Hi, 0, 0);
   idle(); idle(); idle();
   check_eq("Mode1 FoldedStackL0 valid", cpp.valid_out, 1);
@@ -105,17 +103,15 @@ static void test_prover_tile() {
   check_eq("Mode1 FoldedStackL0 out_hi", cpp.out_hi, 0x996f63e0a90bd87dULL);
   idle(); idle();
 
-  // Mode 2: M12/M13 BusFold4To1 (2-cycle latency) with w11 = r1*r2, w01 = r1^w11, w10 = r2^w11
+  // Mode 2: M12/M13 BusFold4To1
   const uint64_t w11Lo = 0xFBBFFA3000B331C0ULL, w11Hi = 0xBF494D14CE4EADF8ULL;
-  const uint64_t w01Lo = r1Lo ^ w11Lo, w01Hi = r1Hi ^ w11Hi;
-  const uint64_t w10Lo = r2Lo ^ w11Lo, w10Hi = r2Hi ^ w11Hi;
   drive(true, 2, v0Lo, v0Hi, v1Lo, v1Hi, v2Lo, v2Hi, v3Lo, v3Hi,
-        w01Lo, w01Hi, w10Lo, w10Hi, w11Lo, w11Hi);
+        r1Lo ^ w11Lo, r1Hi ^ w11Hi, r2Lo ^ w11Lo, r2Hi ^ w11Hi, w11Lo, w11Hi);
   idle();
   check_eq("Mode2 BusFold4To1 valid", cpp.valid_out, 1);
   idle();
 
-  // Mode 3: M5-M13 Cyclic5Quad3 (2-cycle latency)
+  // Mode 3: M5-M13 Cyclic5Quad3
   drive(true, 3, v0Lo, v0Hi, v1Lo, v1Hi, r1Lo, r1Hi, r2Lo, r2Hi, 0,0,0,0,0,0);
   idle();
   check_eq("Mode3 Cyclic5Quad3 valid", cpp.valid_out, 1);
@@ -129,49 +125,49 @@ static void test_prover_tile() {
   );
 }
 
-static void test_keccak_k3() {
-  Sim_KeccakK3WitnessCore cpp;
+static void test_merkle_leaf_hash_core() {
+  Sim_MerkleLeafHashCore cpp;
   cpp.reset();
 #ifdef WITH_VERILATOR
-  VKeccakK3WitnessCore rtl;
+  VMerkleLeafHashCore rtl;
   v_reset(rtl);
 #endif
 
-  std::array<uint64_t, 25> empty_sponge{};
-  empty_sponge[0] = 0x0000000000000001ULL;
-  empty_sponge[16] = 0x8000000000000000ULL;
+  const uint64_t w[7] = {
+    0x01090913877ED8EDULL, 0x66AB35AC2768468FULL, 0xA7715AE18F12A3B5ULL, 0x05743059F43FA4F5ULL,
+    0xBD3EFB4705E79DDDULL, 0x3AFF618604DE4AE0ULL, 0x8A1D921CA352A3C3ULL
+  };
 
-  int taps = 0;
-  for (int cyc = 0; cyc < 26; ++cyc) {
-    bool start = (cyc == 0);
-    cpp.start = start;
-    cpp.state_in = start ? empty_sponge : std::array<uint64_t, 25>{};
-    cpp.tick();
-    if (cpp.tap_en) taps++;
+  // Run BOTH M16 modes: mode_rw32=0 (56B L0 leanXMSS) and mode_rw32=1 (32B WHIR L1..L4)
+  for (int m = 0; m < 2; ++m) {
+    int taps = 0;
+    for (int cyc = 0; cyc < 26; ++cyc) {
+      bool st = (cyc == 0);
+      cpp.start = st; cpp.mode_rw32 = (m == 1);
+      cpp.w0 = w[0]; cpp.w1 = w[1]; cpp.w2 = w[2]; cpp.w3 = w[3];
+      cpp.w4 = w[4]; cpp.w5 = w[5]; cpp.w6 = w[6];
+      cpp.tick();
+      if (cpp.tap_en) taps++;
 #ifdef WITH_VERILATOR
-    rtl.start = start;
-    rtl.state_in_0  = start ? empty_sponge[0]  : 0;
-    rtl.state_in_16 = start ? empty_sponge[16] : 0;
-    v_tick(rtl);
-    check_eq("Keccak.done (CppSim vs Verilator)", cpp.done, rtl.done);
-    check_eq("Keccak.tap_en (CppSim vs Verilator)", cpp.tap_en, rtl.tap_en);
-    if (cpp.done) {
-      check_eq("Keccak.lane0 (CppSim vs Verilator)", cpp.state_out[0], rtl.state_out_0);
-      check_eq("Keccak.lane1 (CppSim vs Verilator)", cpp.state_out[1], rtl.state_out_1);
-      check_eq("Keccak.lane2 (CppSim vs Verilator)", cpp.state_out[2], rtl.state_out_2);
-      check_eq("Keccak.lane3 (CppSim vs Verilator)", cpp.state_out[3], rtl.state_out_3);
-    }
+      rtl.start = st; rtl.mode_rw32 = (m == 1);
+      rtl.w0 = w[0]; rtl.w1 = w[1]; rtl.w2 = w[2]; rtl.w3 = w[3];
+      rtl.w4 = w[4]; rtl.w5 = w[5]; rtl.w6 = w[6];
+      v_tick(rtl);
+      check_eq("Merkle.done (CppSim vs Verilator)", cpp.done, rtl.done);
+      check_eq("Merkle.tap_en (CppSim vs Verilator)", cpp.tap_en, rtl.tap_en);
+      if (cpp.done) {
+        check_eq("Merkle.digest0 (CppSim vs Verilator)", cpp.digest0, rtl.digest0);
+        check_eq("Merkle.digest1 (CppSim vs Verilator)", cpp.digest1, rtl.digest1);
+        check_eq("Merkle.digest2 (CppSim vs Verilator)", cpp.digest2, rtl.digest2);
+        check_eq("Merkle.digest3 (CppSim vs Verilator)", cpp.digest3, rtl.digest3);
+      }
 #endif
-    if (cyc == 24) {
-      check_eq("Keccak done at cycle 24", cpp.done, 1);
-      check_eq("Ethereum Keccak-256(\"\") lane 0", cpp.state_out[0], 0x3C23F7860146D2C5ULL);
-      check_eq("Ethereum Keccak-256(\"\") lane 1", cpp.state_out[1], 0xC003C7DCB27D7E92ULL);
-      check_eq("Ethereum Keccak-256(\"\") lane 2", cpp.state_out[2], 0x3B2782CA53B600E5ULL);
-      check_eq("Ethereum Keccak-256(\"\") lane 3", cpp.state_out[3], 0x70A4855D04D8FA7BULL);
+      if (cyc == 24) check_eq("Merkle done at cycle 24", cpp.done, 1);
     }
+    check_eq("Merkle K=3 tap count", taps, 8);
   }
-  check_eq("Keccak K=3 witness tap count", taps, 8);
-  std::printf("  [PASS] KeccakK3WitnessCore (Ethereum Keccak-256(\"\") + 8 K=3 taps)%s\n",
+
+  std::printf("  [PASS] MerkleLeafHashCore (M16 rw56_pad8 L0 & rw32_pad0 WHIR + 8 K=3 taps)%s\n",
 #ifdef WITH_VERILATOR
               " [CppSim == Verilator]"
 #else
@@ -180,54 +176,71 @@ static void test_keccak_k3() {
   );
 }
 
-static void test_axi_hbm_shell() {
-  Sim_LeanVMAxiHbmShell cpp;
+static void test_hbm_prover_top() {
+  Sim_LeanVMHbmProverTop cpp;
   cpp.reset();
 #ifdef WITH_VERILATOR
-  VLeanVMAxiHbmShell rtl;
+  VLeanVMHbmProverTop rtl;
   v_reset(rtl);
 #endif
 
+  const uint64_t a0 = 0x01090913877ED8EDULL, a1 = 0x66AB35AC2768468FULL;
+  const uint64_t a2 = 0xA7715AE18F12A3B5ULL, a3 = 0x05743059F43FA4F5ULL;
+  const uint64_t r1Lo = 0x8A1D921CA352A3C3ULL, r1Hi = 0xA10D04B240699A83ULL;
+  const uint64_t r2Lo = 0x936D4747AB0E6D1CULL, r2Hi = 0xE46AB5ADB68F9C7DULL;
+
   auto step = [&](bool cmd_v, uint64_t mode, uint64_t len,
-                  bool wr_en, uint64_t wr_addr, uint64_t wr_lo, uint64_t wr_hi,
-                  uint64_t rd_addr) {
+                  bool wr_en, uint64_t bank, uint64_t waddr, uint64_t wlo, uint64_t whi,
+                  uint64_t raddr) {
     cpp.cmd_valid = cmd_v; cpp.cmd_mode = mode; cpp.cmd_len = len;
-    cpp.hbm_wr_en = wr_en; cpp.hbm_wr_addr = wr_addr;
-    cpp.hbm_wr_lo = wr_lo; cpp.hbm_wr_hi = wr_hi; cpp.hbm_rd_addr = rd_addr;
+    cpp.c0_lo = r1Lo; cpp.c0_hi = r1Hi; cpp.c1_lo = r2Lo; cpp.c1_hi = r2Hi;
+    cpp.c2_lo = 0; cpp.c2_hi = 0;
+    cpp.in_wr_en = wr_en; cpp.in_wr_bank = bank; cpp.in_wr_addr = waddr;
+    cpp.in_wr_lo = wlo; cpp.in_wr_hi = whi; cpp.out_rd_addr = raddr;
     cpp.tick();
 #ifdef WITH_VERILATOR
     rtl.cmd_valid = cmd_v; rtl.cmd_mode = mode; rtl.cmd_len = len;
-    rtl.hbm_wr_en = wr_en; rtl.hbm_wr_addr = wr_addr;
-    rtl.hbm_wr_lo = wr_lo; rtl.hbm_wr_hi = wr_hi; rtl.hbm_rd_addr = rd_addr;
+    rtl.c0_lo = r1Lo; rtl.c0_hi = r1Hi; rtl.c1_lo = r2Lo; rtl.c1_hi = r2Hi;
+    rtl.c2_lo = 0; rtl.c2_hi = 0;
+    rtl.in_wr_en = wr_en; rtl.in_wr_bank = bank; rtl.in_wr_addr = waddr;
+    rtl.in_wr_lo = wlo; rtl.in_wr_hi = whi; rtl.out_rd_addr = raddr;
     v_tick(rtl);
-    check_eq("Shell.cmd_ready (CppSim vs Verilator)", cpp.cmd_ready, rtl.cmd_ready);
-    check_eq("Shell.busy (CppSim vs Verilator)", cpp.busy, rtl.busy);
-    check_eq("Shell.done (CppSim vs Verilator)", cpp.done, rtl.done);
-    check_eq("Shell.done_cnt (CppSim vs Verilator)", cpp.done_cnt, rtl.done_cnt);
-    check_eq("Shell.rd_lo (CppSim vs Verilator)", cpp.rd_lo, rtl.rd_lo);
-    check_eq("Shell.rd_hi (CppSim vs Verilator)", cpp.rd_hi, rtl.rd_hi);
+    check_eq("HbmTop.cmd_ready (CppSim vs Verilator)", cpp.cmd_ready, rtl.cmd_ready);
+    check_eq("HbmTop.busy (CppSim vs Verilator)", cpp.busy, rtl.busy);
+    check_eq("HbmTop.done (CppSim vs Verilator)", cpp.done, rtl.done);
+    check_eq("HbmTop.batches_done (CppSim vs Verilator)", cpp.batches_done, rtl.batches_done);
+    check_eq("HbmTop.out_rd_lo (CppSim vs Verilator)", cpp.out_rd_lo, rtl.out_rd_lo);
+    check_eq("HbmTop.out_rd_hi (CppSim vs Verilator)", cpp.out_rd_hi, rtl.out_rd_hi);
 #endif
   };
 
-  // Write 2 planar (lo, hi) entries to syncBRAM while IDLE
-  step(false, 0, 0, true, 0, 0x1111222233334444ULL, 0x5555666677778888ULL, 0);
-  step(false, 0, 0, true, 1, 0xAAAABBBBCCCCDDDDULL, 0xEEEEFFFF00001111ULL, 0);
-  // Read back addr 1 (1-cycle syncBRAM latency)
-  step(false, 0, 0, false, 0, 0, 0, 1);
-  check_eq("Shell syncBRAM rd_lo[1]", cpp.rd_lo, 0xAAAABBBBCCCCDDDDULL);
-  check_eq("Shell syncBRAM rd_hi[1]", cpp.rd_hi, 0xEEEEFFFF00001111ULL);
-  // Launch 3-cycle RUN command -> DONE -> IDLE
-  step(true, 1, 3, false, 0, 0, 0, 0);
-  check_eq("Shell busy after cmd", cpp.busy, 1);
-  step(false, 0, 0, false, 0, 0, 0, 0);
-  step(false, 0, 0, false, 0, 0, 0, 0);
-  step(false, 0, 0, false, 0, 0, 0, 0);
-  check_eq("Shell done after 3 steps", cpp.done, 1);
-  check_eq("Shell done_cnt == 1", cpp.done_cnt, 1);
-  step(false, 0, 0, false, 0, 0, 0, 0);
-  check_eq("Shell back to cmd_ready", cpp.cmd_ready, 1);
+  // Load 2-element batch into 4 planar input syncBRAM banks
+  step(false, 0, 0, true, 0, 0, a0, 0, 0);
+  step(false, 0, 0, true, 1, 0, a1, 0, 0);
+  step(false, 0, 0, true, 2, 0, a2, 0, 0);
+  step(false, 0, 0, true, 3, 0, a3, 0, 0);
+  step(false, 0, 0, true, 0, 1, a2, 0, 0);
+  step(false, 0, 0, true, 1, 1, a3, 0, 0);
+  step(false, 0, 0, true, 2, 1, a0, 0, 0);
+  step(false, 0, 0, true, 3, 1, a1, 0, 0);
 
-  std::printf("  [PASS] LeanVMAxiHbmShell (planar syncBRAM + guarded FSM)%s\n",
+  // Launch autonomous Mode 1 (M13 FoldedStackL0) streaming batch of len=2!
+  step(true, 1, 2, false, 0, 0, 0, 0, 0);
+  int guard = 0;
+  while (!cpp.done && guard < 32) {
+    step(false, 1, 2, false, 0, 0, 0, 0, 0);
+    guard++;
+  }
+  check_eq("HbmTop batch finished", cpp.done, 1);
+  check_eq("HbmTop batches_done == 1", cpp.batches_done, 1);
+  // Read back element 0 & element 1 from output syncBRAM (1-cycle read latency)
+  step(false, 1, 2, false, 0, 0, 0, 0, 0);
+  check_eq("HbmTop out_bram[0].lo", cpp.out_rd_lo, 0x252913293de6f3a8ULL);
+  check_eq("HbmTop out_bram[0].hi", cpp.out_rd_hi, 0x996f63e0a90bd87dULL);
+  step(false, 1, 2, false, 0, 0, 0, 0, 1);
+  check_eq("HbmTop out_bram[1].lo != 0", cpp.out_rd_lo != 0, 1);
+
+  std::printf("  [PASS] LeanVMHbmProverTop (autonomous 2-elem syncBRAM -> FoldedStackL0 -> syncBRAM)%s\n",
 #ifdef WITH_VERILATOR
               " [CppSim == Verilator]"
 #else
@@ -239,8 +252,8 @@ static void test_axi_hbm_shell() {
 int main() {
   std::printf("=== leanvm-hdl 3-Way Co-Simulation Testbench ===\n");
   test_prover_tile();
-  test_keccak_k3();
-  test_axi_hbm_shell();
+  test_merkle_leaf_hash_core();
+  test_hbm_prover_top();
   std::printf("=== ALL leanvm-hdl CO-SIMULATION CHECKS PASSED! ===\n");
   return 0;
 }

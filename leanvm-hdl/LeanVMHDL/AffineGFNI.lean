@@ -240,10 +240,45 @@ def cyclic5Quad3Mod : HModule :=
     output "cross_lo" crossLo
     output "cross_hi" crossHi
 
+/-- **Unit 2e (M6–M13 Sync): `SkipEvalGFNI`** — Zero-spill streaming GFNI byte-folding engine
+    mirroring `leanvm-cpu-turbo/src/gkr_skip.rs`: applies 8 parallel `8×8` $\mathbb{F}_2$ affine maps
+    to a 64-bit state word and XOR-accumulates directly into a 64-bit register (0 BRAM/stack spills!). -/
+def skipEvalGFNIMod : HModule :=
+  buildModule "SkipEvalGFNI" do
+    let clear  ← inputBit "clear"
+    let accEn  ← inputBit "acc_en"
+    let wordIn ← inputBV "word_in" 64
+    let mat    ← inputBV "mat" 64
+
+    let mut mapped : Array (HExpr (.bv 8)) := #[]
+    for lane in [:8] do
+      let bIn ← wire s!"lane_in_{lane}" (HExpr.bvSlice wordIn (lane * 8) 8)
+      let bOut ← gf2p8AffineDAG s!"sk_{lane}" bIn mat (.litBV 0#8)
+      mapped := mapped.push bOut
+
+    let m01 ← wire "m01" (mapped[1]! ++ mapped[0]!)
+    let m23 ← wire "m23" (mapped[3]! ++ mapped[2]!)
+    let m45 ← wire "m45" (mapped[5]! ++ mapped[4]!)
+    let m67 ← wire "m67" (mapped[7]! ++ mapped[6]!)
+    let m03 ← wire "m03" (m23 ++ m01)
+    let m47 ← wire "m47" (m67 ++ m45)
+    let mappedWord ← wire "mapped_word" (m47 ++ m03)
+
+    let accR ← reg (ty := .bv 64) "acc_r" 0#64
+    whenRule "rule_clear_and_acc" (clear &&& accEn) do
+      accR <== mappedWord
+    whenRule "rule_clear_only" (clear &&& ~~~accEn) do
+      accR <== .litBV 0#64
+    whenRule "rule_acc_only" (~~~clear &&& accEn) do
+      accR <== (accR.val ^^^ mappedWord)
+
+    output "acc_out" accR.val
+
 def gf2p8AffineDesign : HDesign := { top := "GF2P8Affine", modules := [gf2p8AffineMod] }
 def gf2p8MulDesign : HDesign := { top := "GF2P8Mul", modules := [gf2p8MulMod] }
 def rmfePackProductDesign : HDesign := { top := "RMFEPackProduct", modules := [rmfePackProductMod] }
 def cyclic5Quad3Design : HDesign := { top := "Cyclic5Quad3", modules := [mulEPipeMod, cyclic5Quad3Mod] }
+def skipEvalGFNIDesign : HDesign := { top := "SkipEvalGFNI", modules := [skipEvalGFNIMod] }
 
 /-! ## Pure Lean Kernel-Checked Theorems (`0` `sorry`) -/
 
