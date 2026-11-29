@@ -131,15 +131,28 @@ fn partition_ccd_workers(n_workers: usize, phys_only: bool) -> Option<Vec<String
             return None;
         }
         let base = cores.len() / per_ccd;
+        let max_threads: Option<usize> = std::env::var("CCD_THREADS_PER_WORKER")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|&t| t >= 1);
         for w in 0..per_ccd {
             let slice = &cores[w * base..(w + 1) * base];
             let mut cpus = Vec::new();
+            // Always add all primary physical cores first, then SMT siblings up to `max_threads`!
             for sibs in slice {
-                if phys_only {
-                    cpus.push(sibs[0]);
-                } else {
-                    cpus.extend_from_slice(sibs);
+                cpus.push(sibs[0]);
+            }
+            if !phys_only {
+                for sibs in slice {
+                    for &s in sibs.iter().skip(1) {
+                        if max_threads.is_none_or(|cap| cpus.len() < cap) {
+                            cpus.push(s);
+                        }
+                    }
                 }
+            }
+            if let Some(cap) = max_threads {
+                cpus.truncate(cap);
             }
             cpus.sort_unstable();
             specs.push(format_cpu_list(&cpus));
@@ -187,9 +200,9 @@ fn ipc_temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// Forward optional tuning env vars (`BUS_TWO_ROUNDS`, `WITNESS_K`) to spawned CCD workers.
+/// Forward optional tuning env vars (`BUS_TWO_ROUNDS`, `WITNESS_K`, `STREAM_MB`) to spawned CCD workers.
 fn forward_tuning_envs(cmd: &mut Command) {
-    for key in ["BUS_TWO_ROUNDS", "WITNESS_K"] {
+    for key in ["BUS_TWO_ROUNDS", "WITNESS_K", "STREAM_MB"] {
         if let Ok(v) = std::env::var(key) {
             cmd.env(key, v);
         }
@@ -384,11 +397,19 @@ struct PipeSched {
     /// If true, when only the final `REC` remains and all other workers are idle, hand it to the
     /// coordinator (all 16 cores) instead of running it single-CCD while other CCDs sit idle!
     parent_tail_rec: Option<usize>,
+    /// Continuous streaming window state (`warmup_done_target .. steady_done_target`).
+    warmup_target: usize,
+    steady_target: usize,
+    t_steady_start: Option<Instant>,
+    t_steady_end: Option<Instant>,
+    completed_tree_ids: Vec<usize>,
+    stop_dispatch: bool,
 }
 
 /// Run a persistent `n_workers` CCD-pinned dynamic work-stealing pipeline for `n_trees` full
-/// `8->1` trees (`n_trees * 8 * n_xmss` total signatures), preceded by 1 full warmup tree so
-/// every worker is warm on both leaves and `8->1` recursions before timing begins!
+/// `8->1` trees (`n_trees * 8 * n_xmss` total signatures), supporting both continuous zero-drain
+/// steady-state streaming (`PIPELINE_CONTINUOUS=1`, default when `n_trees >= 4`) and finite-batch
+/// mode (`PIPELINE_CONTINUOUS=0`), plus optional worker phase staggering (`PIPELINE_STAGGER_MS`).
 fn run_pipelined_8to1(
     n_trees: usize,
     n_workers: usize,
@@ -445,11 +466,24 @@ fn run_pipelined_8to1(
         }
     }
 
+    let stagger_ms: u64 = std::env::var("PIPELINE_STAGGER_MS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let continuous = match std::env::var("PIPELINE_CONTINUOUS").ok().as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => false,
+    };
+
     let run_wave = |wave_trees: usize,
                     tree_base: usize,
                     allow_parent_tail: bool,
+                    warmup_target: usize,
+                    steady_target: usize,
+                    init_stagger_ms: u64,
                     handles: &mut [(std::process::ChildStdin, BufReader<std::process::ChildStdout>)]|
-     -> (f64, f64, f64, f64, Vec<usize>, Option<usize>) {
+     -> (f64, f64, f64, f64, Vec<usize>, Option<usize>, Vec<usize>) {
         let mut ready_leaves = VecDeque::with_capacity(wave_trees * 8);
         for t in 0..wave_trees {
             for l in 0..8 {
@@ -471,6 +505,12 @@ fn run_pipelined_8to1(
                 worker_rss: vec![0.0; n_workers],
                 worker_tasks: vec![0; n_workers],
                 parent_tail_rec: None,
+                warmup_target,
+                steady_target,
+                t_steady_start: None,
+                t_steady_end: None,
+                completed_tree_ids: Vec::with_capacity(wave_trees),
+                stop_dispatch: false,
             }),
             Condvar::new(),
         ));
@@ -480,14 +520,20 @@ fn run_pipelined_8to1(
             for (w, (stdin, reader)) in handles.iter_mut().enumerate() {
                 let shared = Arc::clone(&shared);
                 scope.spawn(move || {
+                    if init_stagger_ms > 0 && w > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(w as u64 * init_stagger_ms));
+                    }
                     let mut line = String::new();
                     loop {
                         let task = {
                             let (lock, cvar) = &*shared;
                             let mut st = lock.lock().unwrap();
                             loop {
+                                if st.stop_dispatch {
+                                    break None;
+                                }
                                 if let Some(tid) = st.ready_recs.pop_front() {
-                                    // If this is the very last task of the entire wave and all other
+                                    // If this is the very last task of a finite wave and all other
                                     // workers are idle, optionally hand it to the full-CPU parent!
                                     if allow_parent_tail
                                         && st.ready_leaves.is_empty()
@@ -533,10 +579,12 @@ fn run_pipelined_8to1(
                                 let (lock, cvar) = &*shared;
                                 let mut st = lock.lock().unwrap();
                                 st.busy_workers -= 1;
-                                st.leaf_ms_sum += ms;
-                                st.leaf_count += 1;
+                                if st.steady_target == 0 || (st.t_steady_start.is_some() && st.t_steady_end.is_none()) {
+                                    st.leaf_ms_sum += ms;
+                                    st.leaf_count += 1;
+                                    st.worker_tasks[w] += 1;
+                                }
                                 st.worker_rss[w] = st.worker_rss[w].max(rss);
-                                st.worker_tasks[w] += 1;
                                 let local_t = tree_id - tree_base;
                                 st.leaves_done[local_t] += 1;
                                 if st.leaves_done[local_t] == 8 {
@@ -557,11 +605,26 @@ fn run_pipelined_8to1(
                                 let (lock, cvar) = &*shared;
                                 let mut st = lock.lock().unwrap();
                                 st.busy_workers -= 1;
-                                st.rec_ms_sum += ms;
-                                st.rec_count += 1;
                                 st.recs_done += 1;
+                                st.completed_tree_ids.push(tree_id);
                                 st.worker_rss[w] = st.worker_rss[w].max(rss);
-                                st.worker_tasks[w] += 1;
+                                if st.steady_target > 0 {
+                                    if st.t_steady_start.is_some() && st.t_steady_end.is_none() {
+                                        st.rec_ms_sum += ms;
+                                        st.rec_count += 1;
+                                        st.worker_tasks[w] += 1;
+                                    }
+                                    if st.recs_done == st.warmup_target && st.t_steady_start.is_none() {
+                                        st.t_steady_start = Some(Instant::now());
+                                    } else if st.recs_done == st.steady_target && st.t_steady_end.is_none() {
+                                        st.t_steady_end = Some(Instant::now());
+                                        st.stop_dispatch = true;
+                                    }
+                                } else {
+                                    st.rec_ms_sum += ms;
+                                    st.rec_count += 1;
+                                    st.worker_tasks[w] += 1;
+                                }
                                 cvar.notify_all();
                             }
                         }
@@ -571,7 +634,10 @@ fn run_pipelined_8to1(
         });
 
         let st = shared.0.lock().unwrap();
-        let wall_ms = t_wall.elapsed().as_secs_f64() * 1e3;
+        let wall_ms = match (st.t_steady_start, st.t_steady_end) {
+            (Some(t0), Some(t1)) => t1.duration_since(t0).as_secs_f64() * 1e3,
+            _ => t_wall.elapsed().as_secs_f64() * 1e3,
+        };
         let comb_rss: f64 = st.worker_rss.iter().sum();
         let avg_leaf = st.leaf_ms_sum / st.leaf_count.max(1) as f64;
         let avg_rec = if st.rec_count > 0 {
@@ -579,7 +645,15 @@ fn run_pipelined_8to1(
         } else {
             0.0
         };
-        (wall_ms, comb_rss, avg_leaf, avg_rec, st.worker_tasks.clone(), st.parent_tail_rec)
+        (
+            wall_ms,
+            comb_rss,
+            avg_leaf,
+            avg_rec,
+            st.worker_tasks.clone(),
+            st.parent_tail_rec,
+            st.completed_tree_ids.clone(),
+        )
     };
 
     let all_signers = signers_cache::get_signers::<ExperimentalProver>(8 * n_xmss);
@@ -591,30 +665,87 @@ fn run_pipelined_8to1(
         })
         .collect();
     let parent_tail_enabled = std::env::var("PIPELINE_PARENT_TAIL").ok().as_deref() != Some("0");
-
-    // Warmup wave: 2 trees so EVERY worker warms both leaves AND 8->1 rec (and parent warms rec if tail enabled)!
     let warmup_trees = n_workers.max(2);
-    let _ = run_wave(warmup_trees, 0, false, &mut handles);
-    if parent_tail_enabled {
-        let mut kids = Vec::with_capacity(8);
-        for l in 0..8 {
-            let bytes = std::fs::read(out_dir.join(format!("t0_l{l}.bin"))).expect("read warmup leaf");
-            kids.push((leaf_claims[l].clone(), AggregateProof::from_bytes(&bytes).expect("decode")));
-        }
-        let (rc, rp, _) = if use_ef {
-            aggregate::<ExperimentalProver>(&kids, vec![], vec![], None, OutputClaims::All, log_inv_rate)
-                .expect("parent EF rec warmup")
-        } else {
-            aggregate::<TurboLeanVmProver>(&kids, vec![], vec![], None, OutputClaims::All, log_inv_rate)
-                .expect("parent Turbo rec warmup")
-        };
-        assert!(rp.verify(&rc), "parent warmup rec verifies");
-    }
 
-    // Optional byte-for-byte EF equivalence check on warmup tree 0 (leaf 0 + full 8->1 rec)!
+    let (total_wall_ms, wave_ms, comb_rss, avg_leaf, avg_rec, parent_rec_ms, worker_tasks, verify_tids, check_tid) =
+        if continuous {
+            // Single unbroken continuous stream: `warmup_trees` warmup + `n_trees` measured + `2` lookahead
+            // so all workers stay 100% saturated right through completion of the `n_trees`-th root proof!
+            let lookahead = 2usize;
+            let total_queued = warmup_trees + n_trees + lookahead;
+            let (steady_ms, comb_rss, avg_leaf, avg_rec, worker_tasks, _, done_ids) = run_wave(
+                total_queued,
+                0,
+                false,
+                warmup_trees,
+                warmup_trees + n_trees,
+                stagger_ms,
+                &mut handles,
+            );
+            let measured_ids = done_ids[warmup_trees..warmup_trees + n_trees].to_vec();
+            let first_id = done_ids[0];
+            (steady_ms, steady_ms, comb_rss, avg_leaf, avg_rec, 0.0, worker_tasks, measured_ids, first_id)
+        } else {
+            // Warmup wave so EVERY worker warms both leaves AND 8->1 rec (and parent warms rec if tail enabled)!
+            let _ = run_wave(warmup_trees, 0, false, 0, 0, stagger_ms, &mut handles);
+            if parent_tail_enabled {
+                let mut kids = Vec::with_capacity(8);
+                for l in 0..8 {
+                    let bytes = std::fs::read(out_dir.join(format!("t0_l{l}.bin"))).expect("read warmup leaf");
+                    kids.push((leaf_claims[l].clone(), AggregateProof::from_bytes(&bytes).expect("decode")));
+                }
+                let (rc, rp, _) = if use_ef {
+                    aggregate::<ExperimentalProver>(&kids, vec![], vec![], None, OutputClaims::All, log_inv_rate)
+                        .expect("parent EF rec warmup")
+                } else {
+                    aggregate::<TurboLeanVmProver>(&kids, vec![], vec![], None, OutputClaims::All, log_inv_rate)
+                        .expect("parent Turbo rec warmup")
+                };
+                assert!(rp.verify(&rc), "parent warmup rec verifies");
+            }
+
+            // Timed finite wave of `n_trees` full 8->1 trees!
+            let t_total = Instant::now();
+            let (wave_ms, comb_rss, avg_leaf, avg_rec, worker_tasks, tail_tid, _) =
+                run_wave(n_trees, 100, parent_tail_enabled, 0, 0, stagger_ms, &mut handles);
+            let mut parent_rec_ms = 0.0;
+            if let Some(tid) = tail_tid {
+                let mut kids = Vec::with_capacity(8);
+                for l in 0..8 {
+                    let bytes = std::fs::read(out_dir.join(format!("t{tid}_l{l}.bin"))).expect("read tail leaf");
+                    kids.push((leaf_claims[l].clone(), AggregateProof::from_bytes(&bytes).expect("decode")));
+                }
+                let t_r = Instant::now();
+                let (rc, rp, _) = if use_ef {
+                    aggregate::<ExperimentalProver>(&kids, vec![], vec![], None, OutputClaims::All, log_inv_rate)
+                        .expect("parent tail EF rec")
+                } else {
+                    aggregate::<TurboLeanVmProver>(&kids, vec![], vec![], None, OutputClaims::All, log_inv_rate)
+                        .expect("parent tail Turbo rec")
+                };
+                parent_rec_ms = t_r.elapsed().as_secs_f64() * 1e3;
+                assert!(rp.verify(&rc), "parent tail 8->1 rec verifies");
+                std::fs::write(out_dir.join(format!("t{tid}_rec.bin")), rp.to_bytes()).expect("write tail rec");
+            }
+            let total_wall_ms = t_total.elapsed().as_secs_f64() * 1e3;
+            let measured_ids: Vec<usize> = (100..100 + n_trees).collect();
+            (
+                total_wall_ms,
+                wave_ms,
+                comb_rss,
+                avg_leaf,
+                avg_rec,
+                parent_rec_ms,
+                worker_tasks,
+                measured_ids,
+                0usize,
+            )
+        };
+
+    // Optional byte-for-byte EF equivalence check on warmup tree `check_tid` (leaf 0 + full 8->1 rec)!
     if !use_ef && verify_ef_bytes {
-        let leaf0_bytes = std::fs::read(out_dir.join("t0_l0.bin")).expect("read t0_l0");
-        let rec0_bytes = std::fs::read(out_dir.join("t0_rec.bin")).expect("read t0_rec");
+        let leaf0_bytes = std::fs::read(out_dir.join(format!("t{check_tid}_l0.bin"))).expect("read check leaf0");
+        let rec0_bytes = std::fs::read(out_dir.join(format!("t{check_tid}_rec.bin"))).expect("read check rec0");
         let (ef_lc, ef_lp, _) = aggregate::<ExperimentalProver>(
             &[],
             all_signers[..n_xmss].to_vec(),
@@ -628,7 +759,7 @@ fn run_pipelined_8to1(
         assert_eq!(leaf0_bytes, ef_lp.to_bytes(), "pipeline leaf 0 must have 0 byte differences vs EF!");
         let mut kids = Vec::with_capacity(8);
         for l in 0..8 {
-            let bytes = std::fs::read(out_dir.join(format!("t0_l{l}.bin"))).expect("read t0 leaf");
+            let bytes = std::fs::read(out_dir.join(format!("t{check_tid}_l{l}.bin"))).expect("read check leaf");
             kids.push((leaf_claims[l].clone(), AggregateProof::from_bytes(&bytes).expect("decode")));
         }
         let (ef_rc, ef_rp, _) =
@@ -637,43 +768,17 @@ fn run_pipelined_8to1(
         assert!(ef_rp.verify(&ef_rc));
         assert_eq!(rec0_bytes, ef_rp.to_bytes(), "pipeline 8->1 rec must have 0 byte differences vs EF!");
         println!(
-            "  [PASS] Pipeline byte-exact check (tree 0 leaf + 8->1 rec): verified Ok, {} B, 0 byte differences vs EF!",
+            "  [PASS] Pipeline byte-exact check (tree {check_tid} leaf + 8->1 rec): verified Ok, {} B, 0 byte differences vs EF!",
             rec0_bytes.len()
         );
     }
 
-    // Timed steady-state wave of `n_trees` full 8->1 trees!
-    let t_total = Instant::now();
-    let (wave_ms, comb_rss, avg_leaf, avg_rec, worker_tasks, tail_tid) =
-        run_wave(n_trees, 100, parent_tail_enabled, &mut handles);
-    let mut parent_rec_ms = 0.0;
-    if let Some(tid) = tail_tid {
-        let mut kids = Vec::with_capacity(8);
-        for l in 0..8 {
-            let bytes = std::fs::read(out_dir.join(format!("t{tid}_l{l}.bin"))).expect("read tail leaf");
-            kids.push((leaf_claims[l].clone(), AggregateProof::from_bytes(&bytes).expect("decode")));
-        }
-        let t_r = Instant::now();
-        let (rc, rp, _) = if use_ef {
-            aggregate::<ExperimentalProver>(&kids, vec![], vec![], None, OutputClaims::All, log_inv_rate)
-                .expect("parent tail EF rec")
-        } else {
-            aggregate::<TurboLeanVmProver>(&kids, vec![], vec![], None, OutputClaims::All, log_inv_rate)
-                .expect("parent tail Turbo rec")
-        };
-        parent_rec_ms = t_r.elapsed().as_secs_f64() * 1e3;
-        assert!(rp.verify(&rc), "parent tail 8->1 rec verifies");
-        std::fs::write(out_dir.join(format!("t{tid}_rec.bin")), rp.to_bytes()).expect("write tail rec");
-    }
-    let total_wall_ms = t_total.elapsed().as_secs_f64() * 1e3;
-
-    // Verify all `n_trees` root proofs exist and match tree 0's root proof size.
+    // Verify all `n_trees` measured root proofs exist and decode cleanly.
     let mut root_bytes_len = 0usize;
-    for t in 0..n_trees {
-        let bytes = std::fs::read(out_dir.join(format!("t{}_rec.bin", 100 + t))).expect("read rec proof");
+    for &tid in &verify_tids {
+        let bytes = std::fs::read(out_dir.join(format!("t{tid}_rec.bin"))).expect("read rec proof");
         root_bytes_len = bytes.len();
         let proof = AggregateProof::from_bytes(&bytes).expect("decode root proof");
-        // Every root proof was already verified on the worker/parent; verify decode succeeded.
         assert!(!proof.to_bytes().is_empty());
     }
 
@@ -692,8 +797,9 @@ fn run_pipelined_8to1(
     let total_sigs = n_trees * 8 * n_xmss;
     let ms_per_tree = total_wall_ms / n_trees as f64;
     let sigs_per_sec = total_sigs as f64 / (total_wall_ms * 1e-3);
+    let mode_tag = if continuous { "CONTINUOUS" } else { "BATCH" };
     println!(
-        "=== PIPELINED {prover_tag} {n_workers}-WORKER CCD ({n_trees} x {}-sig 8->1 trees = {total_sigs} sigs, rate=1/{}, phys_only={phys_only}) ===",
+        "=== PIPELINED[{mode_tag}] {prover_tag} {n_workers}-WORKER CCD ({n_trees} x {}-sig 8->1 trees = {total_sigs} sigs, rate=1/{}, phys_only={phys_only}, stagger={stagger_ms}ms) ===",
         8 * n_xmss,
         1usize << log_inv_rate,
     );

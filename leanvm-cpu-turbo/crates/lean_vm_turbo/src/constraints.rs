@@ -40,6 +40,29 @@ type Lin = Vec<(usize, F128)>;
 
 const TASK_BLOCKS: usize = 8;
 const FOLD_BLOCKS: usize = 32;
+const AIR_STREAM_CUTOFF_BYTES: usize = 8 << 20;
+
+#[inline(always)]
+unsafe fn write_stream_or_norm<T: Copy>(
+    dst: &mut MaybeUninit<T>,
+    val: T,
+    stream: Option<&primitives::stream::Stream>,
+) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512f"))]
+    if stream.is_some() && const { align_of::<T>() >= 64 && size_of::<T>().is_multiple_of(64) } {
+        use core::arch::x86_64::{_mm512_loadu_si512, _mm512_stream_si512};
+        let p_dst = dst.as_mut_ptr().cast::<u8>();
+        let p_src = core::ptr::from_ref(&val).cast::<u8>();
+        let mut off = 0;
+        while off < size_of::<T>() {
+            unsafe { _mm512_stream_si512(p_dst.add(off).cast(), _mm512_loadu_si512(p_src.add(off).cast())) };
+            off += 64;
+        }
+        return;
+    }
+    let _ = stream;
+    dst.write(val);
+}
 
 struct Form {
     constant: F128,
@@ -202,10 +225,13 @@ fn expand(form: &Form, cols: &[&[F64]], eqr: &[F128], half: usize) -> (State, [F
     let zero = F64x8::from_array(&[F64::ZERO; 8]);
     let n_groups = form.groups.len();
     if half >= 16 && n_groups > 0 {
-        // Hot path: store `lefts` in compact `F64x8` (half the bytes + `mul_base_unreduced` in Round-0 fold!).
+        // Hot path: store `lefts` in compact `F64x8` (half the bytes + `mul_base_unreduced` in Round-0 fold!)
+        // and use NT streaming stores when buffers exceed `AIR_STREAM_CUTOFF_BYTES` (zero RFO DRAM reads!).
         let v_width = 1 + n_groups;
         let mut state_v = leanvm_cpu_turbo::huge::uninit_huge_vec::<F128x8>(2 * blocks * v_width);
         let mut state_l = leanvm_cpu_turbo::huge::uninit_huge_vec::<F64x8>(2 * blocks * n_groups);
+        let stream_v = state_v.len() * size_of::<F128x8>() > AIR_STREAM_CUTOFF_BYTES;
+        let stream_l = state_l.len() * size_of::<F64x8>() > AIR_STREAM_CUTOFF_BYTES;
         let acc = {
             let (v_lo, v_hi) = state_v.split_at_mut(blocks * v_width);
             let (l_lo, l_hi) = state_l.split_at_mut(blocks * n_groups);
@@ -215,6 +241,8 @@ fn expand(form: &Form, cols: &[&[F64]], eqr: &[F128], half: usize) -> (State, [F
                 || vec![zero; 2 * n * TASK_BLOCKS],
                 || [Prod8::ZERO; 3],
                 |vals, acc, t, [lows_v, highs_v]| {
+                    let st_v = stream_v.then(primitives::stream::Stream::new);
+                    let st_l = stream_l.then(primitives::stream::Stream::new);
                     let b_range = task_blocks(t, blocks, TASK_BLOCKS);
                     let l_lo_ptr = parallel::SendPtr(l_lo.as_ptr() as *mut MaybeUninit<F64x8>);
                     let l_hi_ptr = parallel::SendPtr(l_hi.as_ptr() as *mut MaybeUninit<F64x8>);
@@ -233,8 +261,10 @@ fn expand(form: &Form, cols: &[&[F64]], eqr: &[F128], half: usize) -> (State, [F
                         let (lo_k, hi_k) = v.split_at(n);
                         let lo0 = dot(&lin, lo_k);
                         let hi0 = dot(&lin, hi_k);
-                        lo_v[0].write(lo0);
-                        hi_v[0].write(hi0);
+                        unsafe {
+                            write_stream_or_norm(&mut lo_v[0], lo0, st_v.as_ref());
+                            write_stream_or_norm(&mut hi_v[0], hi0, st_v.as_ref());
+                        }
                         let lo_l = unsafe { l_lo_ptr.slice(b * n_groups, n_groups) };
                         let hi_l = unsafe { l_hi_ptr.slice(b * n_groups, n_groups) };
                         let (mut p0, mut p1, mut slope) = (Prod8::ZERO, Prod8::ZERO, Prod8::ZERO);
@@ -243,10 +273,12 @@ fn expand(form: &Form, cols: &[&[F64]], eqr: &[F128], half: usize) -> (State, [F
                             let hk = hi_k[*left];
                             let lr = dot(right, lo_k);
                             let hr = dot(right, hi_k);
-                            lo_l[g].write(lk);
-                            hi_l[g].write(hk);
-                            lo_v[1 + g].write(lr);
-                            hi_v[1 + g].write(hr);
+                            unsafe {
+                                write_stream_or_norm(&mut lo_l[g], lk, st_l.as_ref());
+                                write_stream_or_norm(&mut hi_l[g], hk, st_l.as_ref());
+                                write_stream_or_norm(&mut lo_v[1 + g], lr, st_v.as_ref());
+                                write_stream_or_norm(&mut hi_v[1 + g], hr, st_v.as_ref());
+                            }
                             p0 ^= lr.mul_base_unreduced(lk);
                             p1 ^= hr.mul_base_unreduced(hk);
                             slope ^= (lr + hr).mul_base_unreduced(lk + hk);
@@ -397,22 +429,27 @@ fn fused_fold_base_left_and_block_msg<const AT_ONE: bool>(
     r8: F128x8,
     eq: F128x8,
     acc: &mut [Prod8; 2],
+    stream: Option<&primitives::stream::Stream>,
 ) {
     let n_groups = lo_l.len();
     let l0 = lo_v[0] + (lo_v[0] + upper_lo_v[0]) * r8;
-    out_lo[0].write(l0);
     let h0 = hi_v[0] + (hi_v[0] + upper_hi_v[0]) * r8;
-    out_hi[0].write(h0);
+    unsafe {
+        write_stream_or_norm(&mut out_lo[0], l0, stream);
+        write_stream_or_norm(&mut out_hi[0], h0, stream);
+    }
     let (mut endpoint, mut slope) = (Prod8::ZERO, Prod8::ZERO);
     for g in 0..n_groups {
         let la = F128x8::from(lo_l[g]) + r8.mul_base_unreduced(lo_l[g] + upper_lo_l[g]).reduce_lanes();
         let lb = lo_v[1 + g] + (lo_v[1 + g] + upper_lo_v[1 + g]) * r8;
-        out_lo[1 + 2 * g].write(la);
-        out_lo[2 + 2 * g].write(lb);
         let ha = F128x8::from(hi_l[g]) + r8.mul_base_unreduced(hi_l[g] + upper_hi_l[g]).reduce_lanes();
         let hb = hi_v[1 + g] + (hi_v[1 + g] + upper_hi_v[1 + g]) * r8;
-        out_hi[1 + 2 * g].write(ha);
-        out_hi[2 + 2 * g].write(hb);
+        unsafe {
+            write_stream_or_norm(&mut out_lo[1 + 2 * g], la, stream);
+            write_stream_or_norm(&mut out_lo[2 + 2 * g], lb, stream);
+            write_stream_or_norm(&mut out_hi[1 + 2 * g], ha, stream);
+            write_stream_or_norm(&mut out_hi[2 + 2 * g], hb, stream);
+        }
         if AT_ONE {
             endpoint ^= ha.mul_unreduced(hb);
         } else {
@@ -445,6 +482,7 @@ fn fold_base_left_and_message_inner<const AT_ONE: bool>(
     let (lq0, lq1) = l_left.split_at(blocks * n_groups);
     let (lq2, lq3) = l_right.split_at(blocks * n_groups);
     let mut out = leanvm_cpu_turbo::huge::uninit_huge_vec::<F128x8>(2 * blocks * width);
+    let stream_out = out.len() * size_of::<F128x8>() > AIR_STREAM_CUTOFF_BYTES;
     let acc = {
         let (o_lo, o_hi) = out.split_at_mut(blocks * width);
         if blocks < 32 {
@@ -464,6 +502,7 @@ fn fold_base_left_and_message_inner<const AT_ONE: bool>(
                     r8,
                     load_e(eqr, 8 * k),
                     &mut acc,
+                    None,
                 );
             }
             acc
@@ -474,6 +513,7 @@ fn fold_base_left_and_message_inner<const AT_ONE: bool>(
                 || (),
                 || [Prod8::ZERO; 2],
                 |(), acc, t, [o_lo_c, o_hi_c]| {
+                    let st = stream_out.then(primitives::stream::Stream::new);
                     for (idx, k) in task_blocks(t, blocks, FOLD_BLOCKS).enumerate() {
                         fused_fold_base_left_and_block_msg::<AT_ONE>(
                             &mut o_lo_c[idx * width..(idx + 1) * width],
@@ -489,6 +529,7 @@ fn fold_base_left_and_message_inner<const AT_ONE: bool>(
                             r8,
                             load_e(eqr, 8 * k),
                             acc,
+                            st.as_ref(),
                         );
                     }
                 },

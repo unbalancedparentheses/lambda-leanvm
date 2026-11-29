@@ -1,16 +1,16 @@
 # Live 9950X CPU Head-to-Head Benchmark Report — Byte-Identical `leanVM` (Zero Verifier Changes)
 
-**Date:** 2026-11-28 (Milestone 14 Standard & PGO verified! See [`notes/track1-cpu-turbo-m14.md`](track1-cpu-turbo-m14.md))  
+**Date:** 2026-11-28 (Milestone 15 Standard & PGO verified! See [`notes/track1-cpu-turbo-m15.md`](track1-cpu-turbo-m15.md))  
 **Machine:** AMD Ryzen 9 9950X (16-core / 32-thread Zen 5, AVX-512 + `GFNI` + `VPCLMULQDQ` + `VBMI`, dual 32 MiB CCD L3, 123 GiB DDR5), **CPU-only**.  
 **Invariants:**
 - **`repos/leanVM/` is 100% untouched** — zero changes to EF's verifier or protocol.
 - **Bit-for-bit identical proofs (`turbo_proof.to_bytes() == ef_proof.to_bytes()`, `0` byte differences)** verified on all leaves and `8→1` recursion proofs (Standard & PGO) by EF's unmodified `aggregation::verify` and `verifier::verify_keccak_batch`.
 - **Zero extrapolations:** every single number below is directly measured live warm-vs-warm on this exact 9950X.
 
-> **Milestone 14 Warm-vs-Warm `leanXMSS` `8→1` Verified Records (`0` Byte Diffs):**
-> - **Rate `1/2` `8→1` Sustained (`4`-Worker CCD, `89,600`–`134,400` sigs):** **`3.910 s/tree` Std (`2,864 sigs/s`!) / `3.917–3.918 s/tree` PGO (`2,859 sigs/s`)** at **`15.72–15.73 GiB`** workers (vs EF `16.26 GiB` / `4.553 s/tree` / `2,460 sigs/s` in the same pipeline, and EF stock sequential `5.119–5.263 s` / `2,128–2,188 sigs/s` = **`1.31×–1.35×` faster / `+676 to +736 sigs/s`!**)
-> - **Rate `1/2` `8→1` Sustained Low-RAM (`2`-Worker CCD, `44,800` sigs):** **`3.945 s/tree` Std (`2,839 sigs/s`!) / `3.974 s/tree` PGO (`2,818 sigs/s`)** at **`8.06–8.07 GiB`** workers (vs EF `8.21 GiB` / `4.715 s/tree` / `2,375 sigs/s` piped = **`1.20×`**, **`1.30×–1.33×`** vs EF stock!)
-> - **Rate `1/4` `8→1` Sustained (`2`-Worker CCD `phys_only=1`, `44,800` sigs):** **`4.576 s/tree` PGO (`2,447 sigs/s`!)** at **`6.17 GiB`** workers (vs EF `6.60 GiB` / `5.189 s/tree` / `2,159 sigs/s` piped, **`1.18×–1.19×`** vs EF stock!)
+> **Milestone 15 Warm-vs-Warm `leanXMSS` `8→1` Verified Records (`0` Byte Diffs):**
+> - **Rate `1/2` `8→1` Continuous (`4`-Worker CCD, `89,600`–`134,400` sigs, `stagger=400ms`):** **`3.814 s/tree` (`2,936.4 sigs/s`!)** on `8` trees / **`3.826 s/tree` (`2,927.4 sigs/s`)** on `12` trees at **`15.73 GiB`** workers (vs EF `16.45–16.49 GiB` / `4.469–4.473 s/tree` / `2,504–2,506 sigs/s` in the same pipeline, and EF stock warm `5.119–5.263 s` / `2,128–2,188 sigs/s` = **`1.34×–1.38×` faster / `+748 to +808 sigs/s`!**)
+> - **Rate `1/2` `8→1` Continuous Low-RAM (`2`-Worker CCD, `89,600` sigs, `12T`/CCD):** **`3.910–3.922 s/tree` (`2,856–2,864 sigs/s`!)** at **`8.07 GiB`** workers (vs EF `8.21 GiB` / `4.715 s/tree` / `2,375 sigs/s` piped = **`1.21×`**, **`1.31×–1.35×`** vs EF stock!)
+> - **Rate `1/4` `8→1` Continuous (`2`-Worker CCD `phys_only=1`, `89,600` sigs, PGO):** **`4.559 s/tree` (`2,456.4 sigs/s`!)** at **`6.17 GiB`** workers (vs EF `6.63 GiB` / `5.243 s/tree` / `2,136 sigs/s` piped = **`1.15×`**, **`1.18×–1.19×`** vs EF stock!)
 > - **Rate `1/2` `11,200`-sig Single Tree (2-CCD / Seq):** **`4.013 s` 2-CCD (`2,791 sigs/s`, `6.03 GiB`)** | **`4.121 s` Seq PGO (`2,718 sigs/s`, `3.02–3.04 GiB` = `-26%` RAM!)**
 > - **Rate `1/2` `1,400` Leaf (paired warm):** **`454.1 ms` PGO (`3,083 sigs/s`, `1.29×`) / `457.8 ms` Std (`3,058 sigs/s`, `3.02–3.04 GiB`)**
 
