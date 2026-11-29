@@ -249,6 +249,11 @@ def leanVMStreamCtrlMod : HModule :=
     assertProp "ctrl_states_mutex" (~~~(isIdle &&& isStream) &&& ~~~(isIdle &&& isDrain) &&& ~~~(isStream &&& isDrain))
       "IDLE, STREAM, DRAIN are mutually exclusive"
 
+    -- Reachability covers (Z3 proves `sat` -> safety proofs are non-vacuous!)
+    coverProp "cover_ctrl_stream" isStream "FSM reaches STREAM state"
+    coverProp "cover_ctrl_drain"  isDrain  "FSM reaches DRAIN state"
+    coverProp "cover_ctrl_done"   doneR.val "FSM completes an entire autonomous batch"
+
     output "is_idle"      isIdle
     output "is_stream"    isStream
     output "mode_out"     modeR.val

@@ -60,4 +60,29 @@ Verified hardware architecture report for [`leanvm-hdl/`](../../leanvm-hdl/), bu
     - **`MerkleTreeReducer` (autonomous 64-leaf streaming reducer):** exact 256-bit EF Merkle root in `1,829` cycles.
     - **`FiatShamirSponge` (exact EF `transcript::Sponge`):** `INIT + 6×OBSERVE (auto-duplex rollover) + SAMPLE + 2×OBSERVE + SAMPLE` bit-exact vs. EF `FiatShamirState`.
     - **`MerkleLeafHashCore`:** `64/64` leaves bit-exact (`32` `rw56_pad8` L0 + `32` `rw32_pad0` WHIR `L1..L4`, `8` `K=3` witness taps/leaf).
-- **Zero-Toolchain Python Golden Suite (`scripts/verify_models.py`)**: ALL UNITS PASS.
+---
+
+## 4. Open-Source SkyWater `sky130` 130 nm ASIC Synthesis & Gate-Level Equivalence (`make asic_sky130`)
+
+Measured live with Yosys + ABC against SkyWater `sky130_fd_sc_hd__tt_025C_1v80.lib` (`200 MHz` / `5.0 ns` target):
+
+| Module | Std Cells | Flip-Flops | Die Area (`µm²`) | Die Area (`mm²`) | `RTL ≡ sky130` Gate LEC |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| `GF2P8Affine` | `144` | `8` | `990.95` | `0.00099` | **Unbounded Proved** |
+| `GF2P8Mul` | `156` | `8` | `1,084.79` | `0.00108` | **Unbounded Proved** |
+| `SkipEvalGFNI` (8-lane) | `1,280` | `64` | `8,571.97` | `0.00857` | **Unbounded Proved** |
+| `BusGridEvalX` (0 CLMULs) | `1,159` | `384` | `12,858.58` | `0.01286` | **Unbounded Proved** |
+| `MulKPipe` (`64×64` Karatsuba) | `4,637` | `128` | `32,771.43` | `0.03277` | Synthesized (`check -assert`) |
+| `LeanVMStreamCtrl` | `247` | `47` | `2,029.45` | `0.00203` | **Proved (8-cyc Miter)** |
+| `LeanVMHbmBurstDMA` (4-beat 64B AXI4) | `253` | `61` | `2,173.33` | `0.00217` | **Unbounded Proved** |
+| `SumcheckQuadAcc` (4-lane `GF(2^128)`) | `1,689` | `160` | `11,544.82` | `0.01154` | **Unbounded Proved** |
+| `CantorNTTStageGen` (`log_n ≤ 24`) | `706` | `55` | `4,789.59` | `0.00479` | **Unbounded Proved** |
+| `WhirQueryGather` (EF `MerklePath`) | `324` | `36` | `2,282.19` | `0.00228` | **Unbounded Proved** |
+| `LeanVMAxiLiteCSR` (30-reg BAR0 Slave) | `2,587` | `629` | `24,358.36` | `0.02436` | **Unbounded Proved** |
+
+## 5. Unbounded PDR Equivalence, Non-Vacuity Covers & End-to-End Rust Offload
+
+- **Unbounded Sequential Equivalence (`make lec_unbounded`, ABC `dprove`/PDR, $\forall t \ge 0$):** **`10/10` RTL LEC (`Direct ≡ CIRCT firtool`)** AND **`10/10` Post-Synthesis ECP5 Gate-Level LEC (`RTL ≡ synth_ecp5`)** proved unconditionally for all time!
+- **Z3 Non-Vacuity Reachability Covers (`make z3`):** **`10/10` `sat`** across `LeanVMStreamCtrl` (`STREAM`, `DRAIN`, `done`), `KeccakK3WitnessCore` (`K=3 tap`, `done`), `SumcheckQuadAcc` (`accum`), `CantorNTTStageGen` (`busy`, `done`), and `WhirQueryGather` (`busy`, `done`).
+- **Live End-to-End Rust ↔ Verilator/FPGA RTL Offload (`make rtl_offload`):** `prove_with_rtl` proves a live `leanXMSS` leaf (`64` sigs, `243,700 B`, `0` byte diffs vs. EF) while offloading a full `256`-leaf Merkle tree (`255` parent hashes in `463` cycles on `KeccakPipe24`), `512` Mode `0..3` ops via `512 × 64B` AXI4-Burst HBM2 DMA + AXI4-Lite CSR sumcheck (`529` active cycles on `LeanVMFpgaTop`), and EF `FiatShamirSponge` duplex transcripting (`8` cmds in `83` cycles) directly onto our RTL (`0` bit diffs).
+- **Turnkey AWS F2 VU47P Deployment:** [`fpga/aws-f2/run_aws_f2.sh`](../../leanvm-hdl/fpga/aws-f2/run_aws_f2.sh) packages all VU47P SV/XDC/Vivado TCL/driver files (`--package`) and runs Vivado P&R (`--vivado-local`) the moment AWS F2 credentials are configured.

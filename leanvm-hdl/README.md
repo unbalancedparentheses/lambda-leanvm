@@ -25,14 +25,18 @@ Clean-sheet formally verified Lean 4 hardware RTL built on **[`lambda-hdl`](http
 # Zero-toolchain golden check (Python only)
 python3 scripts/verify_models.py
 
-# Full formal + EDA + P&R + AWS F2 lint + live EF leanXMSS co-verification
+# Full formal + EDA + P&R + Xilinx VU47P + Unbounded PDR LEC + SkyWater sky130 ASIC + Live Rust RTL Offload
 nix develop ../repos/lambda-hdl --command bash -lc \
-  'make all live_crosscheck full_soc_crosscheck'
+  'make all lec_unbounded asic_sky130 live_crosscheck full_soc_crosscheck rtl_offload'
 ```
 
 ## Latest Verified Results
 
 - **Pure Lean 4.32.1 Kernel Axiom Audit (`make audit`):** **`21/21` theorems** depend ONLY on `[propext, Quot.sound]` (`0` `sorryAx`, `0` `bv_decide`, `0` `trustCompiler`), with kernel-checked `submodTyped` (`decide +kernel`) on wide wire-DAG `MulEPipe`/`MulKPipe` children (`FoldedStackL0`, `BusFold4To1`).
+- **Z3 5.4.1 Formal Safety & Non-Vacuity (`make z3`):** **`16/16` safety proofs (`unsat`, BMC + Unbounded $k$-Induction)** + **`10/10` reachability covers (`sat`)** proving every FSM state (`STREAM`, `DRAIN`, `done`, `K=3 tap`, `accum`, `NTT/WHIR busy/done`) is reachable!
+- **Unbounded Sequential Equivalence (`make lec_unbounded`, ABC `dprove`/PDR, $\forall t \ge 0$):** **`10/10` Unbounded RTL LEC (`Direct ≡ CIRCT firtool`)** + **`10/10` Unbounded ECP5 Gate-Level LEC (`RTL ≡ synth_ecp5`)** + `1/1` mutant rejected!
+- **SkyWater `sky130` 130 nm ASIC Synthesis & Gate-Level LEC (`make asic_sky130`):** `11/11` hardware kernels synthesized to `sky130_fd_sc_hd` (`GF2P8Affine` `991 µm²`, `SkipEvalGFNI` `8,572 µm²`, `BusGridEvalX` `12,859 µm²`, `MulKPipe` `32,771 µm²`, `LeanVMHbmBurstDMA` `2,173 µm²`, `SumcheckQuadAcc` `11,545 µm²`, `LeanVMAxiLiteCSR` `24,358 µm²`) with **`10/10` formal `RTL ≡ sky130` gate-level LEC PASS** (`9` unbounded + `1` 8-cycle miter)!
+- **End-to-End Live Rust ↔ Verilator/FPGA RTL Offload (`make rtl_offload`):** `prove_with_rtl` proves a live `leanXMSS` leaf (`64` sigs, `243,700 B`, `0` byte diffs vs. EF) while offloading a full `256`-leaf Merkle tree (`255` parent hashes in `463` cycles on `KeccakPipe24`), `512` Mode `0..3` ops via `512 × 64B` AXI4-Burst HBM2 DMA + AXI4-Lite CSR sumcheck (`529` active cycles on `LeanVMFpgaTop`), and EF `FiatShamirSponge` duplex transcripting (`8` cmds in `83` cycles) directly onto our RTL (`0` bit diffs)!
 - **Xilinx UltraScale+ VU47P Primitives & XDC (`make xilinx`):**
   - `LeanVMUramPlanarBank` (`2 × URAM288`, `0` LUTs, both Direct & CIRCT `firtool` SV verified via `synth_xilinx -family xcup`), `4,096/4,096` words + UG573 read-first hazard verified against `URAM288_stub.v` in Verilator!
   - `LeanVMHbmAxi3Channel` (`1 × PG276 hbm_0`, 256-bit `AXI_00`, 3 clock domains: `450/100/100 MHz`) elaborated cleanly under `synth_xilinx -family xcup`!

@@ -5,7 +5,7 @@ Drop-in CPU prover optimizations and clean-sheet Lean 4–verified FPGA/ASIC har
 - **`repos/leanVM/` is 100% untouched** (read-only reference).
 - **100% bit-for-bit identical proofs (`turbo_proof.to_bytes() == ef_proof.to_bytes()`, `0` byte differences)** verified by EF's unmodified `aggregation::verify` and `verifier::verify_keccak_batch` on both cold and warm runs.
 - **Cross-platform CPU-only:** native AVX-512 fast paths, an aarch64 NEON port of the PCS/NTT/Merkle and Keccak GKR (Apple Silicon), and portable fallbacks for Intel AVX2 (`x86-64-v3`) and Intel Mac. The large speedups are AVX-512 only; on Apple Silicon Turbo runs `1.10×`–`1.14×` over EF `experimental` (see *Platform support* below), passing `cargo clippy --workspace --all-targets -- -D warnings` with zero warnings.
-- **M16-Synced Verified FPGA/ASIC RTL (`leanvm-hdl/`):** deeply-embedded Lean 4 hardware RTL (`0` `sorry`) + cycle-accurate simulation + Z3 BMC & Unbounded $k$-Induction + CIRCT `firtool` + Verilator + Yosys XC7 synthesis.
+- **M16-Synced Verified FPGA/ASIC RTL (`leanvm-hdl/`, 33 Designs on `lambda-hdl v0.18.0`):** Pure Lean 4 kernel theorems (`21/21`, `[propext, Quot.sound]` ONLY) + `16/16` Z3 safety proofs (`unsat`) + `10/10` Z3 reachability covers (`sat`) + `20/20` **unbounded** ($\forall t \ge 0$) ABC `dprove`/PDR RTL & ECP5 Gate-Level LECs + real Lattice ECP5-85F post-route Fmax (`363 MHz` `SkipEvalGFNI`, `266 MHz` AXI4-Burst HBM2 DMA) + Xilinx UltraScale+ VU47P `2 × URAM288` (`64 KiB`, `0` LUTs) & PG276 HBM2 IP + SkyWater `sky130` 130 nm ASIC synthesis & formal LEC + live Rust ↔ Verilator/FPGA AXI4/HBM2 proof offload (`0` bit diffs).
 
 ---
 
@@ -86,21 +86,26 @@ Apple Silicon: medians of 3 interleaved rounds × 8 warm runs (`PHASES=1`); EF `
 
 ---
 
-## 3. Formally Verified FPGA/ASIC Prover RTL ([`leanvm-hdl/`](leanvm-hdl/), Built on `lambda-hdl`)
+## 3. Formally Verified FPGA & 130 nm ASIC Prover RTL ([`leanvm-hdl/`](leanvm-hdl/), Built on `lambda-hdl v0.18.0`)
 
-Clean-sheet, deeply-embedded Lean 4 hardware RTL built on **[`lambda-hdl`](https://github.com/unbalancedparentheses/lambda-hdl)** (`0` `sorry`) and **synced directly to our M16 CPU prover architecture**:
+Clean-sheet, deeply-embedded Lean 4 hardware RTL (**33 verified designs**, `0` `sorry`, built on **[`lambda-hdl v0.18.0`](https://github.com/unbalancedparentheses/lambda-hdl)**) synced 1:1 with our M16 CPU prover and verified end-to-end against live EF `leanXMSS` proofs:
 
-| Unit | File | Mirrors M16 CPU Stage | Verification Status |
+| Subsystem | Lean 4 Module | Key Hardware Units & Throughput | Verification & Measured Silicon/FPGA Metrics |
 | :--- | :--- | :--- | :--- |
-| **Unit 1** | [`LeanVMHDL/FieldTower.lean`](leanvm-hdl/LeanVMHDL/FieldTower.lean) | `MulKPipe`, `MulEPipe`, M13 **`UnreducedEAccPipe`** (`-67%` reductions) | Lean kernel proofs (all EF `K_VECTORS`/`E_VECTORS`) + Lean sim + CIRCT `firtool` |
-| **Unit 2** | [`LeanVMHDL/AffineGFNI.lean`](leanvm-hdl/LeanVMHDL/AffineGFNI.lean) | `GF2P8Affine`, `GF2P8Mul`, `RMFEPackProduct`, M5–M13 **`Cyclic5Quad3`** (`-20%` `E`-muls), **`SkipEvalGFNI`** | Lean kernel proofs + Yosys LEC (`Direct ≡ firtool`) + mutant rejected |
-| **Unit 3** | [`LeanVMHDL/KeccakPipe.lean`](leanvm-hdl/LeanVMHDL/KeccakPipe.lean) | `KeccakRoundStage`, M5–M16 **`KeccakK3WitnessCore`** (`K=3` taps), M16 **`MerkleLeafHashCore`** (`rw56_pad8`/`rw32_pad0`) | Lean Ethereum Keccak-256 proof + Z3 BMC & $k$-Induction `unsat` + 3-way Verilator cosim |
-| **Unit 4** | [`LeanVMHDL/FoldedStackL0.lean`](leanvm-hdl/LeanVMHDL/FoldedStackL0.lean) | M13 **Zero-Write PCS L0 Round-1/Round-2 Fused Fold** (`F64` stack -> planar `E`, 0 Round-1 HBM writes) | Lean equivalence proof + 3-way Verilator cosim |
-| **Unit 5** | [`LeanVMHDL/BusGkr2Round.lean`](leanvm-hdl/LeanVMHDL/BusGkr2Round.lean) | M12/M13 **Two-Rounds-Per-Pass `4→1` Bus GKR** (`BusGridEvalX` zero-CLMUL + `BusFold4To1`) | Lean equivalence proof + Yosys LEC + 3-way Verilator cosim |
-| **Unit 6** | [`LeanVMHDL/AdditiveNTT.lean`](leanvm-hdl/LeanVMHDL/AdditiveNTT.lean) | `AdditiveNTTButterfly` (`1 butterfly/cycle` over `GF(2^64)`) | Lean proof + 3-way Verilator cosim |
-| **Unit 7** | [`LeanVMHDL/ProverTile.lean`](leanvm-hdl/LeanVMHDL/ProverTile.lean) | Z3-verified **`LeanVMStreamCtrl`** + **`LeanVMProverTile`** + **`LeanVMAxiHbmShell`** (`2 × RAMB36E1`) + autonomous **`LeanVMHbmProverTop`** | **`17/17`** pure Lean axiom audit + **`6/6`** Z3 `unsat` + **`6/6`** Yosys LEC + 3-way Verilator batch cosim |
+| **Field Tower** | [`FieldTower.lean`](leanvm-hdl/LeanVMHDL/FieldTower.lean) | `MulKPipe`, `MulEPipe`, M13 **`UnreducedEAccPipe`** (`-67%` reductions, `1 mul/cyc`) | Lean kernel EF `K`/`E` proofs + `sky130` ASIC: `4,637` cells (`0.0328 mm²`) |
+| **Affine / GFNI** | [`AffineGFNI.lean`](leanvm-hdl/LeanVMHDL/AffineGFNI.lean) | `GF2P8Affine`, `GF2P8Mul`, M5–M13 **`Cyclic5Quad3`**, **`SkipEvalGFNI`** | Unbounded PDR RTL & Gate LEC + ECP5 **`363.37 MHz`** + `sky130` `8,572 µm²` (`UNB-PROVED`) |
+| **Keccak `K=3` & `Pipe24`** | [`KeccakPipe.lean`](leanvm-hdl/LeanVMHDL/KeccakPipe.lean), [`KeccakPipe24.lean`](leanvm-hdl/LeanVMHDL/KeccakPipe24.lean) | **`KeccakPipe24`** (`1 perm/cyc`, 24-stage unrolled), **`MerkleNodeHashPipe`** (`1 parent/cyc`), **`MerkleTreeReducer`**, bit-exact EF **`FiatShamirSponge`** | Z3 `unsat` + `sat` covers + `256`-leaf live Merkle tree & EF duplex transcript on RTL (`0` bit diffs) |
+| **PCS / Bus / NTT** | [`FoldedStackL0.lean`](leanvm-hdl/LeanVMHDL/FoldedStackL0.lean), [`BusGkr2Round.lean`](leanvm-hdl/LeanVMHDL/BusGkr2Round.lean), [`AdditiveNTT.lean`](leanvm-hdl/LeanVMHDL/AdditiveNTT.lean) | M13 Zero-Write `FoldedStackL0`, M12/13 2-rd `BusFold4To1` + `BusGridEvalX`, `AdditiveNTTButterfly` | Kernel-checked `submodTyped` (`decide +kernel`) + `sky130` `BusGridEvalX` `12,859 µm²` (`UNB-PROVED`) |
+| **4-Lane Cluster & Addr Gens** | [`ProverTile.lean`](leanvm-hdl/LeanVMHDL/ProverTile.lean), [`ProverArray.lean`](leanvm-hdl/LeanVMHDL/ProverArray.lean) | **`LeanVMProverCluster4`** (`4 ops/cyc` = `1.0B ops/s` @ `250 MHz`), `SumcheckQuadAcc`, `CantorNTTStageGen`, `WhirQueryGather` | Unbounded PDR RTL & Gate LEC + ECP5 **`219.88 / 176.06 / 152.46 MHz`** + `sky130` `UNB-PROVED` |
+| **AXI4 / HBM2 SoC & AWS F2** | [`AxiHbmTop.lean`](leanvm-hdl/LeanVMHDL/AxiHbmTop.lean), [`UltraScaleVU47P.lean`](leanvm-hdl/LeanVMHDL/UltraScaleVU47P.lean), [`fpga/aws-f2/`](leanvm-hdl/fpga/aws-f2/) | Z3-verified ARM **AXI4-Lite CSR** (+ zero-drift `leanvm_csr_regs.h`), **64B AXI4-Burst HBM2 DMA**, **`2 × URAM288`** (`64 KiB`, `0` LUTs), **PG276 `hbm_0`** (`AXI_00`), AWS F2 `cl_leanvm_top.sv` (`4` clusters + `8` `KeccakPipe24`) | ECP5 DMA **`266.03 MHz`** + VU47P `xcup` **`2 × URAM288`** (`4,096/4,096` Verilator sim) + `4/4` fail-closed Vivado `.xdc`s + live Rust ↔ Verilator AXI4/HBM2 offload (`prove_with_rtl`, `0` bit diffs) |
 
-See [`leanvm-hdl/README.md`](leanvm-hdl/README.md) and [`notes/fpga/`](notes/fpga/) for full details.
+> **Verification Summary (`make -C leanvm-hdl all lec_unbounded asic_sky130 rtl_offload`):**
+> - **Lean 4.32.1 Kernel Axiom Audit:** **`21/21` theorems** verified with `[propext, Quot.sound]` ONLY (`0` `sorryAx`, `0` `ofReduceBool`, `0` `trustCompiler`).
+> - **Z3 5.4.1 Formal Proofs:** **`16/16` safety proofs (`unsat`, BMC + Unbounded $k$-Induction)** + **`10/10` reachability covers (`sat`)** proving non-vacuity.
+> - **Unbounded Sequential Equivalence ($\forall t \ge 0$, ABC `dprove`/PDR):** **`10/10` RTL LEC (`Direct ≡ CIRCT firtool`)** + **`10/10` ECP5 Gate-Level LEC (`RTL ≡ synth_ecp5`)** + **`10/10` SkyWater `sky130` 130 nm ASIC Gate-Level LEC** + mutant rejected.
+> - **Live End-to-End Rust ↔ Verilator/FPGA RTL Offload:** `prove_with_rtl` proves a live `leanXMSS` leaf (`243,700 B`, `0` byte diffs vs. EF) while offloading a full `256`-leaf Merkle tree (`255` parent hashes on `KeccakPipe24`), `512` Mode `0..3` ops over `512 × 64B` AXI4-Burst HBM2 DMA + AXI4-Lite CSR sumcheck (`LeanVMFpgaTop`), and EF `FiatShamirSponge` duplex transcripting directly onto our RTL (`0` bit diffs).
+
+See [`leanvm-hdl/README.md`](leanvm-hdl/README.md) and [`notes/fpga/leanvm-hdl-architecture.md`](notes/fpga/leanvm-hdl-architecture.md) for the complete tables and AWS F2 VU47P build instructions (`fpga/aws-f2/run_aws_f2.sh`).
 
 ---
 

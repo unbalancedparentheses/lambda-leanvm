@@ -185,6 +185,8 @@ def keccakK3WitnessCoreMod : HModule :=
 
     -- Formal safety invariant: round index is always < 24!
     assertProp "round_in_bounds" (HExpr.bvUlt rnd.val (.litBV 24#5)) "Keccak round index must stay < 24"
+    coverProp "cover_k3_tap"  isK3Tap   "K=3 witness tap fires during permutation"
+    coverProp "cover_k3_done" doneR.val "24-round Keccak permutation reaches done"
 
     output "busy" busy.val
     output "done" doneR.val

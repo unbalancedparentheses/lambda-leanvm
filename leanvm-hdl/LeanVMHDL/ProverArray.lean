@@ -123,6 +123,7 @@ def sumcheckQuadAccMod : HModule :=
       "SumcheckQuadAcc violation: acc_hi non-zero immediately after clear"
     assertProp "sumcheck_clear_zeroes_cnt" (~~~prevClr.val ||| (cntR.val === .litBV 0#32))
       "SumcheckQuadAcc violation: cnt non-zero immediately after clear"
+    coverProp "cover_sumcheck_accum" (cntR.val === .litBV 2#32) "Accumulator reaches >= 2 rounds"
 
     output "acc_lo" accLoR.val
     output "acc_hi" accHiR.val
@@ -192,6 +193,8 @@ def cantorNTTStageGenMod : HModule :=
       "CantorNTTStageGen violation: idx_u >= idx_v"
     assertProp "ntt_busy_done_mutex" (~~~(busyR.val &&& doneR.val))
       "CantorNTTStageGen violation: busy and done simultaneously high"
+    coverProp "cover_ntt_busy" busyR.val "CantorNTTStageGen reaches busy streaming state"
+    coverProp "cover_ntt_done" doneR.val "CantorNTTStageGen completes a stage sweep"
 
     output "valid_out" busyR.val
     output "busy"      busyR.val
@@ -252,6 +255,8 @@ def whirQueryGatherMod : HModule :=
       "WhirQueryGather violation: sibling != node ^ 1"
     assertProp "whir_busy_done_mutex" (~~~(busyR.val &&& doneR.val))
       "WhirQueryGather violation: busy and done simultaneously high"
+    coverProp "cover_whir_busy" busyR.val "WhirQueryGather reaches busy streaming state"
+    coverProp "cover_whir_done" doneR.val "WhirQueryGather completes a Merkle path sweep"
 
     output "valid_out"   busyR.val
     output "busy"        busyR.val

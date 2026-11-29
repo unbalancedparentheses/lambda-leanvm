@@ -1,4 +1,4 @@
-.PHONY: all pycheck build audit gen z3 firtool lec cppsim cosim yosys pnr xilinx live_crosscheck full_soc_crosscheck lint_f2 clean
+.PHONY: all pycheck build audit gen z3 firtool lec lec_unbounded cppsim cosim yosys pnr xilinx asic_sky130 rtl_offload live_crosscheck full_soc_crosscheck lint_f2 clean
 
 DESIGNS := MulKPipe MulEPipe UnreducedEAccPipe GF2P8Affine GF2P8Mul RMFEPackProduct \
            Cyclic5Quad3 SkipEvalGFNI KeccakRoundStage KeccakK3WitnessCore MerkleLeafAbsorber \
@@ -37,10 +37,15 @@ gen: build
 	lake exe leanvm-hdl-gen
 
 z3: gen
-	@set -e; for f in gen/*.smt2; do \
+	@set -e; for f in gen/*_bmc.smt2 gen/*_kind.smt2; do \
 	  res=$$(z3 "$$f"); \
-	  echo "  [Z3] $$f -> $$res"; \
+	  echo "  [Z3 SAFETY] $$f -> $$res"; \
 	  test "$$res" = "unsat"; \
+	done
+	@set -e; for f in gen/cover_*.smt2; do \
+	  res=$$(z3 "$$f" | head -n 1); \
+	  echo "  [Z3 COVER ] $$f -> $$res"; \
+	  test "$$res" = "sat"; \
 	done
 
 firtool: gen
@@ -64,6 +69,15 @@ lec: firtool
 	else \
 	  echo "  [LEC NEG PASS] Mutant GF2P8Mul_mutant.sv REJECTED by Yosys miter SAT!"; \
 	fi
+
+lec_unbounded: firtool pnr
+	@echo "=== Unbounded Sequential LEC (Yosys -> AIGER -> ABC dprove/PDR, all t >= 0!) ==="
+	@set -e; for d in GF2P8Affine GF2P8Mul BusGridEvalX SkipEvalGFNI LeanVMStreamCtrl SumcheckQuadAcc CantorNTTStageGen WhirQueryGather LeanVMAxiLiteCSR LeanVMHbmBurstDMA; do \
+	  python3 ../repos/lambda-hdl/scripts/lec.py $$d gen/$$d.sv gen/$${d}_firtool.sv --workdir gen/lec_unb_rtl_$$d --timeout 60; \
+	  echo "  [UNBOUNDED RTL LEC PASS] Direct gen/$$d.sv === CIRCT gen/$${d}_firtool.sv (forall t >= 0!)"; \
+	  python3 ../repos/lambda-hdl/scripts/lec.py $$d gen/$$d.sv gen/$${d}_ecp5_gates.v --cand-cells ecp5 --workdir gen/lec_unb_gate_$$d --timeout 60; \
+	  echo "  [UNBOUNDED GATE LEC PASS] RTL gen/$$d.sv === ECP5 Gate Netlist (forall t >= 0!)"; \
+	done
 
 cppsim: gen
 	mkdir -p sim/obj_cppsim
@@ -160,7 +174,7 @@ live_crosscheck: cosim gen/live_leanvm_vectors.txt
 full_soc_crosscheck: gen gen/live_leanvm_vectors.txt lint_f2
 	@echo "=== Full-SoC AXI4-Lite + AXI4-Burst HBM2 + Cluster4 + KeccakPipe24 + MerkleTree + EF Sponge Co-Verification ==="
 	@set -e; for d in LeanVMFpgaTop LeanVMProverCluster4 MerkleNodeHashPipe MerkleTreeReducer FiatShamirSponge; do \
-	  verilator --cc --build -j 0 --top-module $$d --prefix V$$d \
+	  verilator --cc --build -j 0 --top-module $$d --prefix V$$d -CFLAGS "-fPIC" \
 	    --Mdir sim/obj_verilator_$$d gen/$$d.sv -Wno-WIDTH -Wno-UNUSED; \
 	done
 	c++ -O2 -std=c++17 -Igen -Ifpga/aws-f2 \
@@ -178,6 +192,24 @@ full_soc_crosscheck: gen gen/live_leanvm_vectors.txt lint_f2
 	  sim/obj_verilator_FiatShamirSponge/VFiatShamirSponge__ALL.a \
 	  -pthread -o sim/obj_verilator_LeanVMFpgaTop/run_full_soc
 	./sim/obj_verilator_LeanVMFpgaTop/run_full_soc gen/live_leanvm_vectors.txt
+
+asic_sky130: gen
+	./scripts/asic_sky130.sh
+
+rtl_offload: full_soc_crosscheck
+	@echo "=== Building C-ABI Verilator/FPGA RTL Offload Library & Running Live Rust Offload Proof ==="
+	c++ -O2 -shared -fPIC -std=c++17 -Igen -Ifpga/aws-f2 \
+	  -I$$(verilator -getenv VERILATOR_ROOT)/include -I$$(verilator -getenv VERILATOR_ROOT)/include/vltstd \
+	  -Isim/obj_verilator_LeanVMFpgaTop -Isim/obj_verilator_MerkleNodeHashPipe -Isim/obj_verilator_FiatShamirSponge \
+	  sim/lib_leanvm_rtl_offload.cpp \
+	  $$(verilator -getenv VERILATOR_ROOT)/include/verilated.cpp \
+	  $$(verilator -getenv VERILATOR_ROOT)/include/verilated_threads.cpp \
+	  -Wl,--whole-archive \
+	  sim/obj_verilator_LeanVMFpgaTop/VLeanVMFpgaTop__ALL.a \
+	  sim/obj_verilator_MerkleNodeHashPipe/VMerkleNodeHashPipe__ALL.a \
+	  sim/obj_verilator_FiatShamirSponge/VFiatShamirSponge__ALL.a \
+	  -Wl,--no-whole-archive -pthread -o sim/lib_leanvm_rtl_offload.so
+	(cd ../leanvm-cpu-turbo && cargo run --release -p lean_vm_turbo --bin prove_with_rtl -- ../leanvm-hdl/sim/lib_leanvm_rtl_offload.so)
 
 clean:
 	rm -rf gen .lake/build sim/obj_*

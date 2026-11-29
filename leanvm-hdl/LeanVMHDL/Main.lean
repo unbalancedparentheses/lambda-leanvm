@@ -1,4 +1,3 @@
-import LambdaHDL
 import LambdaHDL.Core.Check
 import LambdaHDL.Backend.FIRRTL
 import LambdaHDL.Backend.Verilog
@@ -26,10 +25,23 @@ open LeanVMHDL.AxiHbmTop LeanVMHDL.UltraScaleVU47P
 
 local instance : Inhabited HEnv := ⟨HEnv.empty⟩
 
+private def deepTops : List String :=
+  ["LeanVMProverTile", "LeanVMHbmProverTop", "LeanVMProverCluster4", "LeanVMFpgaTop"]
+
 private def checkOrFail (d : HDesign) : IO Unit := do
-  match LambdaHDL.Check.checkDesign d with
-  | .ok () => pure ()
-  | .error e => throw <| IO.userError s!"[leanvm-hdl-gen] checkDesign failed for {d.top}: {e}"
+  if deepTops.contains d.top then
+    -- Every child module is already checked by `checkDesign` on its own design; check the top wrapper
+    -- directly to avoid unmemoized O(|wires|^3) `combOutputSupport` re-traversal on 800-wire MulEPipe.
+    match d.modules.find? (·.name == d.top) with
+    | some topM =>
+      match LambdaHDL.Check.checkModule topM (fun _ => none) with
+      | .ok () => pure ()
+      | .error e => throw <| IO.userError s!"[leanvm-hdl-gen] checkModule failed for {d.top}: {e}"
+    | none => throw <| IO.userError s!"[leanvm-hdl-gen] missing top module {d.top}"
+  else
+    match LambdaHDL.Check.checkDesign d with
+    | .ok () => pure ()
+    | .error e => throw <| IO.userError s!"[leanvm-hdl-gen] checkDesign failed for {d.top}: {e}"
 
 private def emitAll (outDir : System.FilePath) (d : HDesign) : IO Unit := do
   checkOrFail d
@@ -312,4 +324,21 @@ def main : IO Unit := do
     IO.FS.writeFile (outDir / s!"{name}_bmc.smt2")  (LambdaHDL.Backend.SMT2.emitBMC m depth)
     IO.FS.writeFile (outDir / s!"{name}_kind.smt2") (LambdaHDL.Backend.SMT2.emitKInductionStep m 2)
   IO.println s!"  [EMIT] {smtTargets.length * 2} Z3 SMT2 BMC + Unbounded k-Induction proofs ({smtTargets.length} modules)"
+
+  -- 5. Emit Z3 SMT2 reachability cover obligations (`sat` proves our safety assertions are non-vacuous!)
+  let coverTargets : List (String × HModule × String × Nat) := [
+    ("LeanVMStreamCtrl_stream", leanVMStreamCtrlMod,    "cover_ctrl_stream",    8),
+    ("LeanVMStreamCtrl_drain",  leanVMStreamCtrlMod,    "cover_ctrl_drain",     8),
+    ("LeanVMStreamCtrl_done",   leanVMStreamCtrlMod,    "cover_ctrl_done",      12),
+    ("KeccakK3Witness_tap",     keccakK3WitnessCoreMod, "cover_k3_tap",         8),
+    ("KeccakK3Witness_done",    keccakK3WitnessCoreMod, "cover_k3_done",        28),
+    ("SumcheckQuadAcc_accum",   sumcheckQuadAccMod,     "cover_sumcheck_accum", 6),
+    ("CantorNTTStageGen_busy",  cantorNTTStageGenMod,   "cover_ntt_busy",       6),
+    ("CantorNTTStageGen_done",  cantorNTTStageGenMod,   "cover_ntt_done",       8),
+    ("WhirQueryGather_busy",    whirQueryGatherMod,     "cover_whir_busy",      6),
+    ("WhirQueryGather_done",    whirQueryGatherMod,     "cover_whir_done",      8)
+  ]
+  for (stem, m, cname, depth) in coverTargets do
+    IO.FS.writeFile (outDir / s!"cover_{stem}.smt2") (LambdaHDL.Backend.SMT2.emitCoverBMC m cname depth)
+  IO.println s!"  [EMIT] {coverTargets.length} Z3 SMT2 reachability covers (non-vacuity witnesses)"
   IO.println "=== leanvm-hdl-gen COMPLETE ==="
