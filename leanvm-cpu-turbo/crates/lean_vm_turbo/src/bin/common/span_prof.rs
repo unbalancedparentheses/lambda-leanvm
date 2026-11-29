@@ -153,6 +153,8 @@ pub fn phases_report() {
         v.sort_by(f64::total_cmp);
         (v[0], v[v.len() / 2])
     };
+    let order: Vec<String> = runs.iter().map(|r| format!("{:.0}", r[0])).collect();
+    println!("    [PHASE]   runs: {} ms (in order)", order.join(" "));
     for (i, name) in ["total", "bus", "pcs_open", "commit"].iter().enumerate() {
         let (min, med) = stat(i);
         if med == 0.0 {

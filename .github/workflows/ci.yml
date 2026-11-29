@@ -4,52 +4,141 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  MANIFEST: leanvm-cpu-turbo/Cargo.toml
 
 jobs:
+  # Build, lint and test the prover on every platform it supports.
+  # `path` is the code path build.rs selects: avx512 (Turbo x86), neon (Turbo ARM) or portable (EF fallback).
   cpu-prover:
+    name: Test ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: Linux x86-64-v3 (portable)
+          - name: Linux x86-64 AVX-512
+            os: ubuntu-latest
+            rustflags: "-C target-cpu=znver4"
+            path: avx512
+          - name: Linux x86-64 AVX2 (portable)
             os: ubuntu-latest
             rustflags: "-C target-cpu=x86-64-v3"
-          - name: macOS Apple Silicon (aarch64)
+            path: portable
+          - name: Linux aarch64 NEON
+            os: ubuntu-24.04-arm
+            rustflags: "-C target-cpu=native"
+            path: neon
+          - name: macOS Apple Silicon NEON
             os: macos-latest
             rustflags: "-C target-cpu=native"
-    name: ${{ matrix.name }}
+            path: neon
+          - name: macOS Intel (portable)
+            os: macos-15-intel
+            rustflags: "-C target-cpu=native"
+            path: portable
     runs-on: ${{ matrix.os }}
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
     steps:
       - uses: actions/checkout@v4
-      - name: Bootstrap read-only repos/leanVM
+      - name: Bootstrap read-only repos/leanVM (pinned)
         run: ./scripts/setup.sh
-      - name: Install Rust nightly (edition 2024 / portable_simd)
-        uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@nightly
         with:
-          components: clippy, rustfmt
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: leanvm-cpu-turbo
+          key: ${{ matrix.name }}
+      # With an explicit --target, RUSTFLAGS reach only the target and not build scripts or proc macros,
+      # which must still run on runners without AVX-512.
+      - name: Keep the AVX-512 flags off host build scripts
+        if: matrix.path == 'avx512'
+        run: echo "CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu" >> "$GITHUB_ENV"
+      - name: Show CPU and selected code path
+        run: |
+          rustc --print cfg $RUSTFLAGS | grep target_feature | tr '\n' ' '; echo
+          if [ "$(uname)" = Darwin ]; then sysctl -n machdep.cpu.brand_string; else grep -m1 "model name" /proc/cpuinfo; fi
+          echo "expected path: ${{ matrix.path }}"
       - name: Check upstream-prs patches apply cleanly
+        run: for p in upstream-prs/*.patch; do git -C repos/leanVM apply --check "../../$p"; done
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets --manifest-path $MANIFEST -- -D warnings
+      # The AVX-512 build targets Zen 4; hosted runners don't always have AVX-512, so its tests
+      # only run when the runner's CPU can execute them (the build and clippy above always run).
+      - name: Can this runner execute the build?
+        id: cpu
         run: |
-          for p in upstream-prs/*.patch; do
-            git -C repos/leanVM apply --check "../../$p"
+          ok=true
+          if [ "${{ matrix.path }}" = avx512 ]; then
+            for f in avx512f avx512bw avx512vl gfni vpclmulqdq avx512vbmi; do
+              grep -qw $f /proc/cpuinfo || ok=false
+            done
+          fi
+          echo "run=$ok" >> "$GITHUB_OUTPUT"
+          [ $ok = true ] || echo "::warning::runner CPU lacks AVX-512/GFNI/VPCLMULQDQ; AVX-512 tests skipped (build and clippy passed)"
+      - name: Tests (byte-identical to EF)
+        if: steps.cpu.outputs.run == 'true'
+        run: cargo test --release --workspace --manifest-path $MANIFEST
+
+  # End-to-end benchmark: EF's real aggregation::aggregate on 1,400 leanXMSS signatures, EF experimental vs
+  # Turbo, both proofs verified by EF's verifier and required to be byte-identical (the binary asserts it).
+  # Hosted runners are shared VMs, so these timings are noisy and only indicative; the README numbers come
+  # from dedicated machines. The job fails if the proofs differ, never because of timing.
+  benchmark:
+    name: Benchmark ${{ matrix.name }}
+    needs: cpu-prover
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86-64
+            os: ubuntu-latest
+          - name: Linux aarch64
+            os: ubuntu-24.04-arm
+          - name: macOS Apple Silicon
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    env:
+      RUSTFLAGS: "-C target-cpu=native"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bootstrap read-only repos/leanVM (pinned)
+        run: ./scripts/setup.sh
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: leanvm-cpu-turbo
+          key: bench-${{ matrix.name }}
+      - name: Build benchmark
+        run: cargo build --release --manifest-path $MANIFEST -p lean_vm_turbo --bin leanvm_xmss_turbo
+      - name: Run EF vs Turbo (rate 1/2 and 1/4)
+        run: |
+          B=leanvm-cpu-turbo/target/release/leanvm_xmss_turbo
+          if [ "$(uname)" = Darwin ]; then cpu=$(sysctl -n machdep.cpu.brand_string); else cpu=$(grep -m1 "model name" /proc/cpuinfo | cut -d: -f2); fi
+          {
+            echo "### ${{ matrix.name }}: $cpu ($(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu) threads)"
+            echo
+            echo "Shared CI runner: timings are noisy and only indicative. Every run asserts 0 byte differences vs EF."
+            echo
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          for r in 1 2; do
+            RATE=$r REPEAT=3 $B 2>&1 | tee run.log
+            grep -E "PASS|WARM" run.log >> "$GITHUB_STEP_SUMMARY"
+            grep -q "0 byte differences" run.log
           done
-      - name: Check clippy (-D warnings)
-        env:
-          RUSTFLAGS: ${{ matrix.rustflags }}
-        run: cargo clippy --workspace --all-targets --manifest-path leanvm-cpu-turbo/Cargo.toml -- -D warnings
-      - name: Run unit tests (0-byte-diff & portability)
-        env:
-          RUSTFLAGS: ${{ matrix.rustflags }}
-        run: cargo test --release --workspace --manifest-path leanvm-cpu-turbo/Cargo.toml
-      - name: Live Apple Silicon macOS proving benchmark (EF vs Turbo, 0 byte diffs)
-        if: matrix.os == 'macos-latest'
-        env:
-          RUSTFLAGS: ${{ matrix.rustflags }}
-        run: |
-          cargo build --release --workspace --manifest-path leanvm-cpu-turbo/Cargo.toml
-          ./scripts/bench.sh --quick --skip-build --repeat 1 --verbose
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
 
   hdl-golden:
-    name: Hardware Golden Models (leanvm-hdl)
+    name: Hardware golden models (leanvm-hdl)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

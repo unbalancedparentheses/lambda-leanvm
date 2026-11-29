@@ -13,9 +13,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPOS_DIR="$ROOT_DIR/repos"
 LEANVM_URL="https://github.com/leanEthereum/leanVM.git"
-LEANVM_SHA="0884f60"
+LEANVM_SHA="0884f6060a46944e86cfb39f75171e2c98213b65"  # full SHA: GitHub only fetches by full hash
 LAMBDA_HDL_URL="https://github.com/unbalancedparentheses/lambda-hdl.git"
-LAMBDA_HDL_SHA="ae8051b"
+LAMBDA_HDL_SHA="ae8051b6c4b57b4d702e0ca98d6d988d161f15cb"
 
 WITH_HDL=0
 for arg in "$@"; do
@@ -39,11 +39,10 @@ if [ ! -d "$REPOS_DIR/leanVM/.git" ]; then
   git clone --depth 1 "$LEANVM_URL" "$REPOS_DIR/leanVM"
   # Fetch pinned commit if HEAD moved ahead
   if ! git -C "$REPOS_DIR/leanVM" rev-parse --verify "${LEANVM_SHA}^{commit}" >/dev/null 2>&1; then
-    git -C "$REPOS_DIR/leanVM" fetch --depth 1 origin "$LEANVM_SHA" || true
+    git -C "$REPOS_DIR/leanVM" fetch --depth 1 origin "$LEANVM_SHA"
   fi
-  if git -C "$REPOS_DIR/leanVM" rev-parse --verify "${LEANVM_SHA}^{commit}" >/dev/null 2>&1; then
-    git -C "$REPOS_DIR/leanVM" checkout --detach "$LEANVM_SHA"
-  fi
+  # Fail rather than silently build against another upstream revision.
+  git -C "$REPOS_DIR/leanVM" checkout --detach "$LEANVM_SHA"
 else
   echo "==> repos/leanVM already present ($(git -C "$REPOS_DIR/leanVM" rev-parse --short HEAD))."
 fi
@@ -53,11 +52,10 @@ if [ "$WITH_HDL" -eq 1 ]; then
     echo "==> Cloning lambda-hdl into $REPOS_DIR/lambda-hdl ..."
     git clone --depth 1 "$LAMBDA_HDL_URL" "$REPOS_DIR/lambda-hdl"
     if ! git -C "$REPOS_DIR/lambda-hdl" rev-parse --verify "${LAMBDA_HDL_SHA}^{commit}" >/dev/null 2>&1; then
-      git -C "$REPOS_DIR/lambda-hdl" fetch --depth 1 origin "$LAMBDA_HDL_SHA" || true
+      git -C "$REPOS_DIR/lambda-hdl" fetch --depth 1 origin "$LAMBDA_HDL_SHA"
     fi
-    if git -C "$REPOS_DIR/lambda-hdl" rev-parse --verify "${LAMBDA_HDL_SHA}^{commit}" >/dev/null 2>&1; then
-      git -C "$REPOS_DIR/lambda-hdl" checkout --detach "$LAMBDA_HDL_SHA"
-    fi
+    # Fail rather than silently build against another upstream revision.
+    git -C "$REPOS_DIR/lambda-hdl" checkout --detach "$LAMBDA_HDL_SHA"
   else
     echo "==> repos/lambda-hdl already present ($(git -C "$REPOS_DIR/lambda-hdl" rev-parse --short HEAD))."
   fi
