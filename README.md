@@ -4,7 +4,7 @@ Drop-in CPU prover optimizations and clean-sheet Lean 4–verified FPGA/ASIC har
 
 - **`repos/leanVM/` is 100% untouched** (read-only reference).
 - **100% bit-for-bit identical proofs (`turbo_proof.to_bytes() == ef_proof.to_bytes()`, `0` byte differences)** verified by EF's unmodified `aggregation::verify` and `verifier::verify_keccak_batch` on both cold and warm runs.
-- **Cross-platform CPU-only:** native AVX-512 fast paths, an aarch64 NEON port of the PCS/NTT/Merkle and Keccak GKR (Apple Silicon), and portable fallbacks for Intel AVX2 (`x86-64-v3`) and Intel Mac. The large speedups are AVX-512 only; on Apple Silicon Turbo runs at parity to `1.02×` (see *Platform support* below), passing `cargo clippy --workspace --all-targets -- -D warnings` with zero warnings.
+- **Cross-platform CPU-only:** native AVX-512 fast paths, an aarch64 NEON port of the PCS/NTT/Merkle and Keccak GKR (Apple Silicon), and portable fallbacks for Intel AVX2 (`x86-64-v3`) and Intel Mac. The large speedups are AVX-512 only; on Apple Silicon Turbo runs `1.10×`–`1.14×` over EF `experimental` (see *Platform support* below), passing `cargo clippy --workspace --all-targets -- -D warnings` with zero warnings.
 - **M16-Synced Verified FPGA/ASIC RTL (`leanvm-hdl/`):** deeply-embedded Lean 4 hardware RTL (`0` `sorry`) + cycle-accurate simulation + Z3 BMC & Unbounded $k$-Induction + CIRCT `firtool` + Verilator + Yosys XC7 synthesis.
 
 ---
@@ -65,8 +65,9 @@ A single `8→1` `leanXMSS` tree moves **`~82.5 GiB`** through DRAM (~50% memory
 
 | Path | AVX-512 | Apple Silicon (NEON) | Other (AVX2, Intel Mac) |
 | :--- | :---: | :---: | :---: |
-| PCS commit/open, NTT, Merkle (`pcs_turbo`, `ntt_turbo`) | Turbo | Turbo, via `simd512` (AVX-512 subset on NEON) + two-way `XAR` Keccak leaf/node hasher | EF |
-| Keccak GKR prover | Turbo (`gkr_turbo`) | `gkr_neon` (byte-identical port of EF's, `1.05×` on GKR) | EF |
+| PCS commit/open, Merkle (`pcs_turbo`, `ntt_turbo`) | Turbo | Turbo, via `simd512` (AVX-512 subset on NEON); Merkle hashing three states a permutation on performance cores (two-way `XAR` NEON + one scalar), two-way on efficiency cores | EF |
+| NTT | Turbo (fused with Merkle hashing) | EF's in-place NTT, rows hashed after it (Turbo's fused AVX-512-shaped NTT ran at `0.67–0.78×` EF's on NEON) | EF |
+| Keccak GKR prover | Turbo (`gkr_turbo`) | `gkr_neon` (byte-identical port of EF's, `EOR3` digit-bucket sums) | EF |
 | Keccak witness (`K=3` checkpoints), two-round Bus GKR | Turbo | EF (port pending) | EF |
 | Pipeline, execution fixups | all | all | all |
 
@@ -78,10 +79,10 @@ Measured 2026-11-29, warm 1,400-sig leaf, `0` byte differences on both machines:
 | :--- | :---: | ---: | ---: | ---: | :---: |
 | Ryzen 9 9950X3D (AVX-512) | `1/2` | `1.111 s` | `0.565 s` | `0.494 s` | `1.14×` |
 | Ryzen 9 9950X3D (AVX-512) | `1/4` | `1.457 s` | `0.666 s` | `0.586 s` | `1.14×` |
-| Apple M5 Max (NEON) | `1/2` | `0.819 s` | `0.837 s` | `0.833 s` | `1.00×` (parity) |
-| Apple M5 Max (NEON) | `1/4` | `1.020 s` | `1.197 s` | `1.173 s` | `1.02×` |
+| Apple M5 Max (NEON) | `1/2` | `0.819 s` | `0.801 s` | `0.725 s` | `1.10×` |
+| Apple M5 Max (NEON) | `1/4` | `1.020 s` | `1.122 s` | `0.982 s` | `1.14×` |
 
-Apple Silicon: medians of 3 interleaved rounds × 8 warm runs (`PHASES=1`); EF `stable` from EF's `leanvm-bench` (one thread per physical core). The M5 Max varies ±5% run to run, so the NEON gain is within a few percent of noise; the remaining gap to AVX-512 is the unported witness and two-round Bus GKR.
+Apple Silicon: medians of 3 interleaved rounds × 8 warm runs (`PHASES=1`); EF `stable` from EF's `leanvm-bench` (one thread per physical core). 8→1 recursion: `1.21×`. `WORKER_THREADS=18` (every core; EF reserves one) speeds both provers ~5% more. Turbo's x86 lead comes from memory-bound phases (witness 103 ms, Bus GKR 83 ms on EF x86) that EF already runs fast on the Mac (17 ms, ~35 ms), so porting those gains little there.
 
 ---
 
