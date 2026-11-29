@@ -67,6 +67,35 @@ impl Part {
         Self(out)
     }
 
+    /// The sum of `payloads` at `positions`, in registers, two payloads an `EOR3`: half the dependent XORs
+    /// of adding them one by one.
+    #[inline(always)]
+    fn sum(payloads: &[Part; BITS], positions: &[u16]) -> Self {
+        const VECTORS: usize = PART_WORDS / 2;
+        // SAFETY: parts are `PART_WORDS` words, `positions` are positions, and the NEON GKR is built with sha3.
+        unsafe {
+            use core::arch::aarch64::*;
+            let at = |p: u16, i: usize| vld1q_u64(payloads.get_unchecked(p as usize).0.as_ptr().add(2 * i));
+            let mut acc = [vdupq_n_u64(0); VECTORS];
+            let (pairs, rest) = positions.as_chunks::<2>();
+            for &[p, q] in pairs {
+                for (i, acc) in acc.iter_mut().enumerate() {
+                    *acc = veor3q_u64(*acc, at(p, i), at(q, i));
+                }
+            }
+            for &p in rest {
+                for (i, acc) in acc.iter_mut().enumerate() {
+                    *acc = veorq_u64(*acc, at(p, i));
+                }
+            }
+            let mut out = Self::ZERO;
+            for (i, acc) in acc.iter().enumerate() {
+                vst1q_u64(out.0.as_mut_ptr().add(2 * i), *acc);
+            }
+            out
+        }
+    }
+
     #[inline(always)]
     fn add(&mut self, other: &Self) {
         // Left to itself, the compiler XORs the words in general registers.
@@ -133,11 +162,7 @@ impl Groups {
                 let mut nibble = Part::ZERO;
                 for (l, low) in low.iter_mut().enumerate() {
                     let v = 16 * h + l;
-                    let mut acc = Part::ZERO;
-                    for &p in &order[starts[v] as usize..starts[v + 1] as usize] {
-                        // SAFETY: `order` holds positions.
-                        acc.add(unsafe { payloads.get_unchecked(p as usize) });
-                    }
+                    let acc = Part::sum(payloads, &order[starts[v] as usize..starts[v + 1] as usize]);
                     nibble.add(&acc);
                     low.add(&acc);
                 }
