@@ -4,7 +4,7 @@ Drop-in CPU prover optimizations and clean-sheet Lean 4–verified FPGA/ASIC har
 
 - **`repos/leanVM/` is 100% untouched** (read-only reference).
 - **100% bit-for-bit identical proofs (`turbo_proof.to_bytes() == ef_proof.to_bytes()`, `0` byte differences)** verified by EF's unmodified `aggregation::verify` and `verifier::verify_keccak_batch` on both cold and warm runs.
-- **Cross-platform CPU-only:** native AVX-512 fast paths + clean portable fallbacks for Intel AVX2 (`x86-64-v3`) and macOS (Apple Silicon & Intel Mac), passing `cargo clippy --workspace --all-targets -- -D warnings` with zero warnings.
+- **Cross-platform CPU-only:** native AVX-512 fast paths + portable fallbacks for Intel AVX2 (`x86-64-v3`) and macOS (Apple Silicon & Intel Mac). The speedups are AVX-512 only today: the fallbacks delegate to EF's `experimental_prover` and run at parity with it (see *Platform support* below), passing `cargo clippy --workspace --all-targets -- -D warnings` with zero warnings.
 - **M16-Synced Verified FPGA/ASIC RTL (`leanvm-hdl/`):** deeply-embedded Lean 4 hardware RTL (`0` `sorry`) + cycle-accurate simulation + Z3 BMC & Unbounded $k$-Induction + CIRCT `firtool` + Verilator + Yosys XC7 synthesis.
 
 ---
@@ -40,24 +40,38 @@ All numbers below are **measured live warm-vs-warm on an AMD Ryzen 9 9950X (16C/
 
 A single `8→1` `leanXMSS` tree moves **`~82.5 GiB`** through DRAM (~50% memory-bandwidth-bound on dual-channel DDR5). See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the exact file-by-file map to `repos/leanVM/`.
 
-1. **DRAM & Peak-RAM Reduction (`-26%` to `-28%` RSS) — *Universal***
+1. **DRAM & Peak-RAM Reduction (`-26%` to `-28%` RSS) — *AVX-512 only (algorithm is portable, port pending)***
    - **Zero-Write PCS L0 Round 1 (`Pairs::FoldedStack`):** fuses Rounds 1 and 2 in L1d directly from the compact `F64` stack, eliminating the `208–416 MiB` Round-1 DRAM write/read (`r1` ~`2×` faster).
    - **Sparse `K=3` Keccak Witness Checkpointing:** stores every 3rd Keccak round (`~3×` less Keccak witness RAM) and recomputes intermediate rounds in-register on the fly.
    - **Warm-Page Buffer Recycling & Planar `(lo, hi)` `F128` Layout:** eliminates cold page-fault spikes and `F128` deinterleave shuffles.
 
-2. **Two-Rounds-Per-Pass Unreduced Bus GKR (`-20%` to `-28%` on Bus) — *Universal***
+2. **Two-Rounds-Per-Pass Unreduced Bus GKR (`-20%` to `-28%` on Bus) — *AVX-512 only (algorithm is portable, port pending)***
    - Fuses **two sumcheck rounds per DRAM pass (`4→1` fold)** over `{0, 1, x, x+1, ∞}` (`t = x = F64(2)`, zero-CLMUL grid eval, `9`-mul 2D Karatsuba) with **unreduced bilinear accumulators** (`-67%` field reductions, `38 → 12` base CLMULs) and `MaybeUninit` identity padding-skip.
 
-3. **Keccak GKR Register-Spill & L1d Redesign — *Universal + AVX-512/GFNI/VBMI***
+3. **Keccak GKR Register-Spill & L1d Redesign — *AVX-512 + GFNI/VBMI only (port pending)***
    - **Zero-spill `SkipScratch` (`1.53×` faster on `skip`):** pair-by-pair `extend8`, **`2.75 KiB` L1d-hot `GFNI` `SkipEval`**, fused `Eval_s ∘ CRT`, and `thread_local!` scratch.
    - **Exact char-2 3-product Cyclic-5 identity** (`-20%` multiplications in `quad_sums`), **zero-`s.acc` single-pass `ProductSums`** (`-980 KiB/blk` L1d churn), **quad-row `RowMapsF128`**, and VBMI `vpermb` staging.
 
-4. **Specialized Merkle Hashers, Pre-Decoded Keccak Fill & NT-Streamed AIR — *Universal + AVX-512***
+4. **Specialized Merkle Hashers, Pre-Decoded Keccak Fill & NT-Streamed AIR — *AVX-512 (execution fixups: all platforms)***
    - Branchless specialized 8-way Merkle leaf hashers (`rw56_pad8` for L0 `leanXMSS`, `rw32_pad0` for WHIR `L1..L4`) + **zero-spill in-place 8-way AVX-512 Keccak-$f[1600]$** (`<= 31` live ZMMs).
-   - Universal per-PC **pre-decoded Keccak column fill**, fused execution fixups, paired 2-row `PackedEq` in PCS OOD/opening, and **non-temporal streaming stores (`_mm512_stream_si512`)** in `> 8 MiB` AIR buffers.
+   - Per-PC **pre-decoded Keccak column fill**, fused execution fixups (all platforms), paired 2-row `PackedEq` in PCS OOD/opening, and **non-temporal streaming stores (`_mm512_stream_si512`)** in `> 8 MiB` AIR buffers.
 
-5. **Topology-Aware Phase-Staggered Continuous `8→1` Pipeline (`+10%` to `+15%` sustained throughput) — *Universal (AMD / Intel / macOS)***
+5. **Topology-Aware Phase-Staggered Continuous `8→1` Pipeline (`+10%` to `+15%` sustained throughput) — *All platforms (AMD / Intel / macOS)***
    - Runs `2–4` persistent, cache-domain-pinned workers (multi-CCD AMD, disjoint physical cores on Intel Linux, `parallel::set_num_threads` on macOS Apple Silicon) with **priority `REC`-first work-stealing** and **`~400 ms` phase staggering** (`99.93%` scheduling efficiency).
+
+### Platform support (what runs where)
+
+`leanvm-cpu-turbo/build.rs` enables the Turbo kernels (`cfg(turbo_avx512)`) only on x86-64 with AVX-512F + AVX-512BW + GFNI + VPCLMULQDQ. On every other target (Intel AVX2, Apple Silicon) the PCS, NTT/Merkle, Keccak GKR, Keccak witness and two-round Bus GKR paths fall back to EF's `experimental_prover` code, so the optimizations above (except the pipeline and the execution fixups) do not apply there yet.
+
+Measured 2026-11-29, warm 1,400-sig leaf, `0` byte differences on both machines:
+
+| Machine | Rate | EF `stable` | EF `experimental` | Turbo | Turbo vs `experimental` |
+| :--- | :---: | ---: | ---: | ---: | :---: |
+| Ryzen 9 9950X3D (AVX-512) | `1/2` | `1.111 s` | `0.565 s` | `0.494 s` | `1.14×` |
+| Ryzen 9 9950X3D (AVX-512) | `1/4` | `1.457 s` | `0.666 s` | `0.586 s` | `1.14×` |
+| Apple M5 Max (portable fallback) | `1/2` | `0.885 s` | `0.816 s` | `0.823 s` | `0.99×` (parity) |
+
+Porting the AVX-512 kernels to aarch64 NEON/PMULL/SHA3 is in progress.
 
 ---
 
@@ -119,7 +133,7 @@ lambda-leanvm/
 ├── CHANGELOG.md
 ├── LICENSE-MIT / LICENSE-APACHE
 ├── .github/workflows/ci.yml
-├── leanvm-cpu-turbo/       # Drop-in byte-identical leanVM CPU prover (M16: AVX-512 + portable Intel/macOS)
+├── leanvm-cpu-turbo/       # Drop-in byte-identical leanVM CPU prover (M16: AVX-512 kernels; portable fallbacks delegate to EF)
 ├── leanvm-hdl/             # Formally verified Lean 4 / lambda-hdl FPGA & ASIC prover RTL (M16-synced)
 ├── upstream-prs/           # 5 dry-run verified surgical PR patches for leanEthereum/leanVM
 ├── scripts/                # setup.sh (fresh clone), bench.sh / compare.py, build_pgo.sh
