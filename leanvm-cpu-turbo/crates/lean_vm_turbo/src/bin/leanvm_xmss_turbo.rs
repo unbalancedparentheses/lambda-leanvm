@@ -1233,8 +1233,10 @@ fn main() {
             let (c, p, _) = aggregate::<ExperimentalProver>(&[], leaf0.clone(), vec![], None, OutputClaims::All, log_inv_rate)
                 .expect("EF aggregate");
             warm += t.elapsed().as_secs_f64() * 1e3;
+            span_prof::total(t.elapsed().as_secs_f64() * 1e3);
             last = Some((c, p));
         }
+        span_prof::phases_report();
         if let Some((c, p)) = last {
             assert!(p.verify(&c), "EF warm leaf verifies");
         }

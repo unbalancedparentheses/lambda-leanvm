@@ -128,7 +128,14 @@ pub fn phases(total_ms: f64, b: &lean_vm_turbo::VmBreakdown) {
     }
 }
 
-/// Print the recorded runs' min and median per phase.
+/// `PHASES=1`: record one warm run's total only (a prover without a phase breakdown).
+pub fn total(total_ms: f64) {
+    if std::env::var("PHASES").ok().as_deref() == Some("1") {
+        PHASES.lock().unwrap().push([total_ms, 0.0, 0.0, 0.0]);
+    }
+}
+
+/// Print the recorded runs' min and median per phase, skipping phases never recorded.
 pub fn phases_report() {
     let runs = std::mem::take(&mut *PHASES.lock().unwrap());
     if runs.is_empty() {
@@ -141,6 +148,9 @@ pub fn phases_report() {
     };
     for (i, name) in ["total", "bus", "pcs_open", "commit"].iter().enumerate() {
         let (min, med) = stat(i);
+        if med == 0.0 {
+            continue;
+        }
         println!("    [PHASE] {name:>8}: min={min:7.1} med={med:7.1} ms (n={})", runs.len());
     }
 }
