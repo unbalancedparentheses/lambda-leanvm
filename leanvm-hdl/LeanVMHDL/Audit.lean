@@ -27,3 +27,4 @@ that NONE of `sorryAx`, `bv_decide`, `ofReduceBool`, or `trustCompiler` appear a
 #print axioms LeanVMHDL.KeccakPipe24.merkleHashPair_zero_exact
 #print axioms LeanVMHDL.ProverArray.cantorButterfly_xor_stride
 #print axioms LeanVMHDL.ProverArray.whirSibling_ef_exact
+#print axioms LeanVMHDL.UltraScaleVU47P.vu47p_prims_pin_exact

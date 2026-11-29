@@ -8,3 +8,4 @@ import LeanVMHDL.ProverTile
 import LeanVMHDL.KeccakPipe24
 import LeanVMHDL.ProverArray
 import LeanVMHDL.AxiHbmTop
+import LeanVMHDL.UltraScaleVU47P

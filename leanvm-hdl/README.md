@@ -1,8 +1,8 @@
-# `leanvm-hdl` — Formally Verified `lambda-hdl` FPGA/ASIC Accelerator for `leanVM` (31 Designs)
+# `leanvm-hdl` — Formally Verified `lambda-hdl` FPGA/ASIC Accelerator for `leanVM` (33 Designs)
 
 Clean-sheet formally verified Lean 4 hardware RTL built on **[`lambda-hdl`](https://github.com/unbalancedparentheses/lambda-hdl)** (synced 1:1 with our M16 CPU prover [`../leanvm-cpu-turbo/`](../leanvm-cpu-turbo/)) targeting standard 24-round Ethereum Keccak-$f[1600]$ and untouched EF `repos/leanVM/`.
 
-## Hardware Architecture (31 Verified `lambda-hdl` Designs)
+## Hardware Architecture (33 Verified `lambda-hdl` Designs)
 
 | File | Modules | Role & Throughput |
 |---|---|---|
@@ -16,6 +16,7 @@ Clean-sheet formally verified Lean 4 hardware RTL built on **[`lambda-hdl`](http
 | [`LeanVMHDL/ProverTile.lean`](LeanVMHDL/ProverTile.lean) | `LeanVMStreamCtrl`, `LeanVMProverTile`, `LeanVMAxiHbmShell`, `LeanVMHbmProverTop` | Z3-verified streaming FSM + 4-mode prover tile + autonomous planar `syncBRAM` batch accelerator |
 | [`LeanVMHDL/ProverArray.lean`](LeanVMHDL/ProverArray.lean) | `SumcheckQuadAcc`, `CantorNTTStageGen`, `WhirQueryGather`, `LeanVMProverCluster4` | **4-lane parallel prover cluster (`4 ops/cycle`)** + `GF(2^128)` XOR sumcheck accumulator + Cantor NTT stage/twiddle generator + EF WHIR `MerklePath` sibling gather |
 | [`LeanVMHDL/AxiHbmTop.lean`](LeanVMHDL/AxiHbmTop.lean) | `LeanVMAxiLiteCSR`, `LeanVMHbmBurstDMA`, `LeanVMFpgaTop` | Z3-verified ARM AMBA **AXI4-Lite 32-bit CSR Slave** (+ auto-generated `gen/leanvm_csr_regs.h`) + **4-beat 64B AXI4-Burst HBM2 DMA Master** + complete FPGA SoC top |
+| [`LeanVMHDL/UltraScaleVU47P.lean`](LeanVMHDL/UltraScaleVU47P.lean) | `LeanVMUramPlanarBank`, `LeanVMHbmAxi3Channel` + 4 Vivado `.xdc`s | Xilinx UltraScale+ **`2 × URAM288`** (`4096 × 128b` = `64 KiB` planar scratchpad, `0` LUTs) + PG276 **HBM2 IP (`hbm_0`, `AXI_00` 256-bit, 3 clock domains)** + `Backend.XDC.emitXDCTiming` |
 | [`fpga/aws-f2/`](fpga/aws-f2/) | `cl_leanvm_top.sv`, `leanvm_vu47p.xdc`, `build_vivado.tcl`, `host_driver.hpp` | AWS F2 Xilinx Virtex UltraScale+ VU47P HBM2 custom logic shell (`4 × LeanVMFpgaTop` + `8 × MerkleNodeHashPipe`), `250 MHz` 3-SLR XDC, Vivado P&R script & zero-drift C++ host driver |
 
 ## Quick Verification Commands
@@ -31,7 +32,11 @@ nix develop ../repos/lambda-hdl --command bash -lc \
 
 ## Latest Verified Results
 
-- **Pure Lean 4.32.1 Kernel Axiom Audit (`make audit`):** **`20/20` theorems** depend ONLY on `[propext, Quot.sound]` (`0` `sorryAx`, `0` `bv_decide`, `0` `trustCompiler`).
+- **Pure Lean 4.32.1 Kernel Axiom Audit (`make audit`):** **`21/21` theorems** depend ONLY on `[propext, Quot.sound]` (`0` `sorryAx`, `0` `bv_decide`, `0` `trustCompiler`), with kernel-checked `submodTyped` (`decide +kernel`) on wide wire-DAG `MulEPipe`/`MulKPipe` children (`FoldedStackL0`, `BusFold4To1`).
+- **Xilinx UltraScale+ VU47P Primitives & XDC (`make xilinx`):**
+  - `LeanVMUramPlanarBank` (`2 × URAM288`, `0` LUTs, both Direct & CIRCT `firtool` SV verified via `synth_xilinx -family xcup`), `4,096/4,096` words + UG573 read-first hazard verified against `URAM288_stub.v` in Verilator!
+  - `LeanVMHbmAxi3Channel` (`1 × PG276 hbm_0`, 256-bit `AXI_00`, 3 clock domains: `450/100/100 MHz`) elaborated cleanly under `synth_xilinx -family xcup`!
+  - All 4 auto-generated Vivado `.xdc` files (`LeanVMFpgaTop`, `MerkleNodeHashPipe`, `LeanVMUramPlanarBank`, `LeanVMHbmAxi3Channel`) passed fail-closed `check_xdc.py`.
 - **Lean Cycle-Accurate Simulations (`make gen`):** **`12/12` PASS**, **`31/31` `checkDesign OK`**, **`31/31` CIRCT `firtool 1.163.0` lowerings OK**.
 - **Z3 5.4.1 Formal Proofs (`make z3`):** **`16/16` `unsat`** (BMC + Unbounded $k$-Induction across `KeccakK3WitnessCore`, `LeanVMAxiHbmShell`, `LeanVMStreamCtrl`, `SumcheckQuadAcc`, `CantorNTTStageGen`, `WhirQueryGather`, `LeanVMAxiLiteCSR`, `LeanVMHbmBurstDMA`).
 - **Yosys Formal LEC (`make lec` & `make pnr`):** **`11/11` RTL LEC PASS** (`Direct SV ≡ CIRCT firtool SV`) + `1/1` mutant rejected + **`10/10` Post-Synthesis Gate-Level SAT LEC PASS** (`RTL SV ≡ Yosys synth_ecp5 Gate Netlist`).

@@ -129,26 +129,26 @@ def busFold4To1Mod : HModule :=
     let d10Lo ← wire "d10_lo" (v0Lo ^^^ v2Lo); let d10Hi ← wire "d10_hi" (v0Hi ^^^ v2Hi)
     let d11Lo ← wire "d11_lo" (v0Lo ^^^ v3Lo); let d11Hi ← wire "d11_hi" (v0Hi ^^^ v3Hi)
 
-    let u01 ← submod "u_m01" mulEPipeMod [
-      { portName := "valid_in", ty := .bit,   expr := validIn },
-      { portName := "a_lo",     ty := .bv 64, expr := d01Lo },
-      { portName := "a_hi",     ty := .bv 64, expr := d01Hi },
-      { portName := "b_lo",     ty := .bv 64, expr := w01Lo },
-      { portName := "b_hi",     ty := .bv 64, expr := w01Hi }
+    let u01 ← submodTyped "u_m01" mulEPipeMod [
+      SubInputWire.bind mulEPipeMod "valid_in" validIn,
+      SubInputWire.bind mulEPipeMod "a_lo"     d01Lo,
+      SubInputWire.bind mulEPipeMod "a_hi"     d01Hi,
+      SubInputWire.bind mulEPipeMod "b_lo"     w01Lo,
+      SubInputWire.bind mulEPipeMod "b_hi"     w01Hi
     ]
-    let u10 ← submod "u_m10" mulEPipeMod [
-      { portName := "valid_in", ty := .bit,   expr := validIn },
-      { portName := "a_lo",     ty := .bv 64, expr := d10Lo },
-      { portName := "a_hi",     ty := .bv 64, expr := d10Hi },
-      { portName := "b_lo",     ty := .bv 64, expr := w10Lo },
-      { portName := "b_hi",     ty := .bv 64, expr := w10Hi }
+    let u10 ← submodTyped "u_m10" mulEPipeMod [
+      SubInputWire.bind mulEPipeMod "valid_in" validIn,
+      SubInputWire.bind mulEPipeMod "a_lo"     d10Lo,
+      SubInputWire.bind mulEPipeMod "a_hi"     d10Hi,
+      SubInputWire.bind mulEPipeMod "b_lo"     w10Lo,
+      SubInputWire.bind mulEPipeMod "b_hi"     w10Hi
     ]
-    let u11 ← submod "u_m11" mulEPipeMod [
-      { portName := "valid_in", ty := .bit,   expr := validIn },
-      { portName := "a_lo",     ty := .bv 64, expr := d11Lo },
-      { portName := "a_hi",     ty := .bv 64, expr := d11Hi },
-      { portName := "b_lo",     ty := .bv 64, expr := w11Lo },
-      { portName := "b_hi",     ty := .bv 64, expr := w11Hi }
+    let u11 ← submodTyped "u_m11" mulEPipeMod [
+      SubInputWire.bind mulEPipeMod "valid_in" validIn,
+      SubInputWire.bind mulEPipeMod "a_lo"     d11Lo,
+      SubInputWire.bind mulEPipeMod "a_hi"     d11Hi,
+      SubInputWire.bind mulEPipeMod "b_lo"     w11Lo,
+      SubInputWire.bind mulEPipeMod "b_hi"     w11Hi
     ]
 
     -- Delay `v0` by 2 cycles to align with `MulEPipe` output

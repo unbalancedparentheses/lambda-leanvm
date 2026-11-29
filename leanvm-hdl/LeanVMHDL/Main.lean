@@ -21,7 +21,8 @@ test vectors, and emits:
 open LambdaHDL
 open LeanVMHDL.FieldTower LeanVMHDL.AffineGFNI LeanVMHDL.KeccakPipe
 open LeanVMHDL.FoldedStackL0 LeanVMHDL.BusGkr2Round LeanVMHDL.AdditiveNTT
-open LeanVMHDL.ProverTile LeanVMHDL.KeccakPipe24 LeanVMHDL.ProverArray LeanVMHDL.AxiHbmTop
+open LeanVMHDL.ProverTile LeanVMHDL.KeccakPipe24 LeanVMHDL.ProverArray
+open LeanVMHDL.AxiHbmTop LeanVMHDL.UltraScaleVU47P
 
 local instance : Inhabited HEnv := ⟨HEnv.empty⟩
 
@@ -207,50 +208,7 @@ private def verifyHardwareSimulations : IO Unit := do
       throw <| IO.userError s!"MerkleLeafHashCore mismatch (modeRw32={modeRw32})!"
   IO.println "  [SIM PASS] MerkleLeafHashCore matches Ethereum Keccak-256 on BOTH rw56_pad8 (L0) & rw32_pad0 (WHIR)"
 
-  -- 9. LeanVMHbmProverTop: autonomous 2-element streaming batch from planar syncBRAM -> Mode 1 FoldedStackL0 -> output syncBRAM!
-  let (wantFLo2, wantFHi2) := foldedStackL0Spec a2 a3 a0 a1 r1Lo r1Hi r2Lo r2Hi
-  let mkWr (bank addr : Nat) (lo hi : BitVec 64) : HEnv :=
-    HEnv.empty |>.setBit "in_wr_en" true
-      |>.setBV "in_wr_bank" (BitVec.ofNat 2 bank) |>.setBV "in_wr_addr" (BitVec.ofNat 8 addr)
-      |>.setBV "in_wr_lo" lo |>.setBV "in_wr_hi" hi
-  let mkRun (cmdV : Bool) (rdA : Nat) : HEnv :=
-    HEnv.empty |>.setBit "cmd_valid" cmdV |>.setBV "cmd_mode" 1#2 |>.setBV "cmd_len" 2#8
-      |>.setBV "c0_lo" r1Lo |>.setBV "c0_hi" r1Hi |>.setBV "c1_lo" r2Lo |>.setBV "c1_hi" r2Hi
-      |>.setBV "out_rd_addr" (BitVec.ofNat 8 rdA)
-  let topTrace : List HEnv :=
-    [ mkWr 0 0 a0 0#64, mkWr 1 0 a1 0#64, mkWr 2 0 a2 0#64, mkWr 3 0 a3 0#64,
-      mkWr 0 1 a2 0#64, mkWr 1 1 a3 0#64, mkWr 2 1 a0 0#64, mkWr 3 1 a1 0#64,
-      mkRun true 0 ] ++ List.replicate 10 (mkRun false 0) ++ [mkRun false 1, mkRun false 0]
-  let topOuts := runDesign leanVMHbmProverTopDesign topTrace
-  let outAt0 := topOuts[18]!
-  let outAt1 := topOuts[20]!
-  if outAt0.lookup (.bv 16) "batches_done" != 1#16 ||
-      outAt0.lookup (.bv 64) "out_rd_lo" != wantFLo || outAt0.lookup (.bv 64) "out_rd_hi" != wantFHi ||
-      outAt1.lookup (.bv 64) "out_rd_lo" != wantFLo2 || outAt1.lookup (.bv 64) "out_rd_hi" != wantFHi2 then
-    throw <| IO.userError s!"LeanVMHbmProverTop batch streaming mismatch! b={outAt0.lookup (.bv 16) "batches_done"} o0=({outAt0.lookup (.bv 64) "out_rd_lo"}, {outAt0.lookup (.bv 64) "out_rd_hi"}) o1=({outAt1.lookup (.bv 64) "out_rd_lo"}, {outAt1.lookup (.bv 64) "out_rd_hi"})"
-  IO.println "  [SIM PASS] LeanVMHbmProverTop autonomous 2-element syncBRAM -> FoldedStackL0 -> syncBRAM batch bit-exact"
-
-  -- 10. MerkleNodeHashPipe (unrolled 24-stage KeccakPipe24 @ 1 parent/cycle!)
-  let mkZ := #[0#64, 0#64, 0#64, 0#64]
-  let mkL := #[0x01090913877ED8ED#64, 0x66AB35AC2768468F#64, 0xA7715AE18F12A3B5#64, 0x05743059F43FA4F5#64]
-  let mkR := #[0xBD3EFB4705E79DDD#64, 0x3AFF618604DE4AE0#64, 0x8A1D921CA352A3C3#64, 0xA10D04B240699A83#64]
-  let wantP0 := merkleHashPairSpec mkZ mkZ
-  let wantP1 := merkleHashPairSpec mkL mkR
-  let mkPipeIn (l r : Array (BitVec 64)) : HEnv :=
-    HEnv.empty |>.setBit "valid_in" true
-      |>.setBV "left0" l[0]! |>.setBV "left1" l[1]! |>.setBV "left2" l[2]! |>.setBV "left3" l[3]!
-      |>.setBV "right0" r[0]! |>.setBV "right1" r[1]! |>.setBV "right2" r[2]! |>.setBV "right3" r[3]!
-  let pipeOuts := runDesign merkleNodeHashPipeDesign
-    ([mkPipeIn mkZ mkZ, mkPipeIn mkL mkR] ++ List.replicate 25 HEnv.empty)
-  let pOut0 := pipeOuts[24]!
-  let pOut1 := pipeOuts[25]!
-  if !pOut0.lookup .bit "valid_out" || !pOut1.lookup .bit "valid_out" ||
-      pOut0.lookup (.bv 64) "parent0" != wantP0[0]! || pOut0.lookup (.bv 64) "parent3" != wantP0[3]! ||
-      pOut1.lookup (.bv 64) "parent0" != wantP1[0]! || pOut1.lookup (.bv 64) "parent3" != wantP1[3]! then
-    throw <| IO.userError "MerkleNodeHashPipe (KeccakPipe24) 1-parent/cycle simulation mismatch!"
-  IO.println "  [SIM PASS] MerkleNodeHashPipe (24-stage unrolled KeccakPipe24) 2 back-to-back hashes @ 1/cycle bit-exact"
-
-  -- 11. CantorNTTStageGen (log_n = 3, stage = 1 -> 4 butterfly pairs in 4 cycles)
+  -- 9. CantorNTTStageGen (log_n = 3, stage = 1 -> 4 butterfly pairs in 4 cycles)
   let nttGenIn := (HEnv.empty |>.setBit "start" true |>.setBV "log_n" 3#5 |>.setBV "stage" 1#5)
     :: List.replicate 6 HEnv.empty
   let nttGenOuts := runDesign cantorNTTStageGenDesign nttGenIn
@@ -263,7 +221,7 @@ private def verifyHardwareSimulations : IO Unit := do
       throw <| IO.userError s!"CantorNTTStageGen mismatch at k={k}!"
   IO.println "  [SIM PASS] CantorNTTStageGen (log_n=3, stage=1) 4/4 butterfly addresses bit-exact"
 
-  -- 12. WhirQueryGather (query_idx = 13, tree_depth = 4 -> 4 sibling levels bit-exact with EF MerklePath)
+  -- 10. WhirQueryGather (query_idx = 13, tree_depth = 4 -> 4 sibling levels bit-exact with EF MerklePath)
   let whirIn := (HEnv.empty |>.setBit "start" true |>.setBV "query_idx" 13#24 |>.setBV "tree_depth" 4#5)
     :: List.replicate 6 HEnv.empty
   let whirOuts := runDesign whirQueryGatherDesign whirIn
@@ -274,6 +232,8 @@ private def verifyHardwareSimulations : IO Unit := do
         o.lookup (.bv 24) "sibling_idx" != eSib || o.lookup .bit "is_right" != eRight then
       throw <| IO.userError s!"WhirQueryGather mismatch at level={lvl}!"
   IO.println "  [SIM PASS] WhirQueryGather (query=13, depth=4) 4/4 EF MerklePath siblings bit-exact"
+  -- Note: deep 3-level tops (`LeanVMHbmProverTop`, `MerkleNodeHashPipe`, `LeanVMFpgaTop`) are
+  -- co-verified at native speed in `make cppsim cosim live_crosscheck full_soc_crosscheck`!
 
 def main : IO Unit := do
   let outDir : System.FilePath := "gen"
@@ -315,12 +275,25 @@ def main : IO Unit := do
     leanVMProverCluster4Design,
     leanVMAxiLiteCSRDesign,
     leanVMHbmBurstDMADesign,
-    leanVMFpgaTopDesign
+    leanVMFpgaTopDesign,
+    leanVMUramPlanarBankDesign,
+    leanVMHbmAxi3ChannelDesign
   ]
   for d in designs do
     emitAll outDir d
+    for m in d.modules do
+      match LambdaHDL.Protocols.Xilinx.checkPrimInstances vu47pPrimSpecs m with
+      | .ok () => pure ()
+      | .error e => throw <| IO.userError s!"[leanvm-hdl-gen] Xilinx prim check failed for {m.name}: {e}"
 
-  -- 3. Auto-generate zero-drift C/C++ CSR header directly from Lean `leanVMCSRs`
+  -- 3. Emit CDC-aware Vivado .xdc timing constraints (Backend.XDC.emitXDCTiming) & PG276 HBM2 IP stub
+  for (stem, xdc) in leanVMXdcFiles do
+    IO.FS.writeFile (outDir / s!"{stem}.xdc") xdc
+    IO.println s!"  [EMIT] gen/{stem}.xdc (Vivado XDC timing constraints)"
+  IO.FS.writeFile (outDir / "hbm_0_stub.v") leanVMHbm0Spec.emitStubVerilog
+  IO.println "  [EMIT] gen/hbm_0_stub.v (PG276 VU47P HBM2 AXI3 IP blackbox stub)"
+
+  -- 4. Auto-generate zero-drift C/C++ CSR header directly from Lean `leanVMCSRs`
   IO.FS.writeFile (outDir / "leanvm_csr_regs.h") emitLeanVMCSRHeader
   IO.println "  [EMIT] gen/leanvm_csr_regs.h (zero-drift AXI4-Lite CSR C/C++ header)"
 

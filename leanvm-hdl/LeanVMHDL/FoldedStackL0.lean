@@ -69,25 +69,25 @@ def foldedStackL0Mod : HModule :=
     let d23 ← wire "d23" (a2 ^^^ a3)
 
     -- Stage 0..1 (1-cycle latency): 4 parallel `MulKPipe`s for Round 1 (no `E`-mul needed!)
-    let u0Lo ← submod "u_r1_0_lo" mulKPipeMod [
-      { portName := "valid_in", ty := .bit,   expr := validIn },
-      { portName := "a",        ty := .bv 64, expr := d01 },
-      { portName := "b",        ty := .bv 64, expr := r1Lo }
+    let u0Lo ← submodTyped "u_r1_0_lo" mulKPipeMod [
+      SubInputWire.bind mulKPipeMod "valid_in" validIn,
+      SubInputWire.bind mulKPipeMod "a"        d01,
+      SubInputWire.bind mulKPipeMod "b"        r1Lo
     ]
-    let u0Hi ← submod "u_r1_0_hi" mulKPipeMod [
-      { portName := "valid_in", ty := .bit,   expr := validIn },
-      { portName := "a",        ty := .bv 64, expr := d01 },
-      { portName := "b",        ty := .bv 64, expr := r1Hi }
+    let u0Hi ← submodTyped "u_r1_0_hi" mulKPipeMod [
+      SubInputWire.bind mulKPipeMod "valid_in" validIn,
+      SubInputWire.bind mulKPipeMod "a"        d01,
+      SubInputWire.bind mulKPipeMod "b"        r1Hi
     ]
-    let u1Lo ← submod "u_r1_1_lo" mulKPipeMod [
-      { portName := "valid_in", ty := .bit,   expr := validIn },
-      { portName := "a",        ty := .bv 64, expr := d23 },
-      { portName := "b",        ty := .bv 64, expr := r1Lo }
+    let u1Lo ← submodTyped "u_r1_1_lo" mulKPipeMod [
+      SubInputWire.bind mulKPipeMod "valid_in" validIn,
+      SubInputWire.bind mulKPipeMod "a"        d23,
+      SubInputWire.bind mulKPipeMod "b"        r1Lo
     ]
-    let u1Hi ← submod "u_r1_1_hi" mulKPipeMod [
-      { portName := "valid_in", ty := .bit,   expr := validIn },
-      { portName := "a",        ty := .bv 64, expr := d23 },
-      { portName := "b",        ty := .bv 64, expr := r1Hi }
+    let u1Hi ← submodTyped "u_r1_1_hi" mulKPipeMod [
+      SubInputWire.bind mulKPipeMod "valid_in" validIn,
+      SubInputWire.bind mulKPipeMod "a"        d23,
+      SubInputWire.bind mulKPipeMod "b"        r1Hi
     ]
 
     -- Delay `a0`, `a2`, `r2_lo`, `r2_hi` by 1 cycle to align with `MulKPipe` outputs
@@ -126,13 +126,13 @@ def foldedStackL0Mod : HModule :=
       r2LoR <== r2LoD1.val
       r2HiR <== r2HiD1.val
 
-    -- Stage 2..4 (2-cycle latency): `MulEPipe` computes `r2 * (f0 ^ f1)`
-    let uR2 ← submod "u_r2_mul" mulEPipeMod [
-      { portName := "valid_in", ty := .bit,   expr := r1VR.val },
-      { portName := "a_lo",     ty := .bv 64, expr := dfLoR.val },
-      { portName := "a_hi",     ty := .bv 64, expr := dfHiR.val },
-      { portName := "b_lo",     ty := .bv 64, expr := r2LoR.val },
-      { portName := "b_hi",     ty := .bv 64, expr := r2HiR.val }
+    -- Stage 2..4 (2-cycle latency): kernel-checked `submodTyped` on wide wire-DAG `MulEPipe`!
+    let uR2 ← submodTyped "u_r2_mul" mulEPipeMod [
+      SubInputWire.bind mulEPipeMod "valid_in" r1VR.val,
+      SubInputWire.bind mulEPipeMod "a_lo"     dfLoR.val,
+      SubInputWire.bind mulEPipeMod "a_hi"     dfHiR.val,
+      SubInputWire.bind mulEPipeMod "b_lo"     r2LoR.val,
+      SubInputWire.bind mulEPipeMod "b_hi"     r2HiR.val
     ]
 
     -- Delay `f0` by 2 cycles to align with `MulEPipe` output
