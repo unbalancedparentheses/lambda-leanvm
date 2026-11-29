@@ -1101,6 +1101,7 @@ fn main() {
         return;
     }
 
+    configure_worker_parallelism();
     ExperimentalProver::init();
     TurboLeanVmProver::init();
 
