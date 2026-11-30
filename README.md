@@ -63,7 +63,7 @@ A proof spends most of its time in a few phases. Turbo rewrites the inner loops 
 
 ## Platform support
 
-| Part of the prover | x86 with AVX-512 | x86 AVX2 + GFNI (Intel 12th gen+) | x86 AVX2 + PCLMULQDQ (Haswell+, Zen 1–3, Intel Macs) | Apple Silicon | Other CPUs |
+| Part of the prover | x86 AVX-512 + GFNI + VPCLMULQDQ (Zen 4+, Ice Lake+) | x86 AVX2 + GFNI (Intel 12th gen+) | x86 AVX2 + PCLMULQDQ (Haswell+, Skylake-SP/Cascade Lake, Zen 1–3, Intel Macs) | Apple Silicon | Other CPUs |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | PCS commit/open and Merkle hashing | Turbo | Turbo (EF's 4-way Keccak) | Turbo (EF's 4-way Keccak) | Turbo | EF's code |
 | NTT | Turbo | EF's code | EF's code | EF's code, fused with Turbo's hashing | EF's code |
@@ -74,7 +74,7 @@ A proof spends most of its time in a few phases. Turbo rewrites the inner loops 
 - **How the AVX2 paths work:** Turbo's AVX-512 kernels are compiled for AVX2 against [`src/simd512.rs`](leanvm-cpu-turbo/src/simd512.rs), which provides each AVX-512 instruction they use, with the same semantics, over two 256-bit registers. Carry-less multiply uses 256-bit VPCLMULQDQ where the CPU has it, otherwise four 128-bit PCLMULQDQs.
 - **AVX2 safety:** the AVX2 path provides only named AVX2/PCLMULQDQ/GFNI instructions, so no AVX-512 instruction can reach a CPU without it. A disassembly of the AVX2 binaries finds AVX-512 instructions only in EF's Keccak, which checks the CPU at run time before using them.
 - **Any CPU:** where a column says "EF's code", Turbo calls EF's implementation, so it runs and is byte-identical everywhere.
-- **How it's chosen:** `leanvm-cpu-turbo/build.rs` picks the path at build time. AVX-512 needs AVX-512F/BW, GFNI and VPCLMULQDQ. The AVX2 path needs AVX2 and PCLMULQDQ, and with GFNI also takes the Keccak GKR and witness. Apple Silicon needs the AES and SHA3 extensions.
+- **How it's chosen:** `leanvm-cpu-turbo/build.rs` picks the path at build time. AVX-512 needs AVX-512F/BW, GFNI and VPCLMULQDQ; AVX-512 CPUs without them (Skylake-SP, Cascade Lake) take the AVX2 path. The AVX2 path needs AVX2 and PCLMULQDQ, and with GFNI also takes the Keccak GKR and witness. Apple Silicon needs the AES and SHA3 extensions.
 
 ## Run it
 
