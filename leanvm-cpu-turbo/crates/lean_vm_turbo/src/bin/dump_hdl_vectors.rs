@@ -1,6 +1,6 @@
 //! Export 576 live Ethereum Foundation `leanVM` vectors (derived from a live bit-exact
 //! `leanXMSS` proof!) for 3-way Rust <-> C++17 CppSim <-> Verilator RTL co-verification
-//! in `leanvm-hdl/sim/tb_live_crosscheck.cpp`.
+//! in `hardware-wip/sim/tb_live_crosscheck.cpp`.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -46,7 +46,7 @@ impl ProofWordStream {
 fn main() {
     let out_path = std::env::args()
         .nth(1)
-        .unwrap_or_else(|| "../leanvm-hdl/gen/live_leanvm_vectors.txt".to_string());
+        .unwrap_or_else(|| "../hardware-wip/gen/live_leanvm_vectors.txt".to_string());
 
     ExperimentalProver::init();
     TurboLeanVmProver::init();

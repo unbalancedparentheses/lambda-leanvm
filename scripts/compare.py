@@ -22,6 +22,7 @@ import json
 import os
 import platform
 import re
+import statistics
 import subprocess
 import sys
 from pathlib import Path
@@ -107,6 +108,36 @@ def check_upstream_patches() -> bool:
     return True
 
 
+def parse_samples(out: str, label: str) -> list[float]:
+    """Per-run warm timings printed by the binary as `SAMPLES <label>: a,b,c`."""
+    m = re.search(rf"SAMPLES {re.escape(label)}:\s*([\d.,]+)", out)
+    return [float(x) for x in m.group(1).split(",") if x] if m else []
+
+
+def apply_samples(row: dict[str, Any], ef: list[float], tb: list[float], paired: bool) -> dict[str, Any]:
+    """Replace mean timings with medians and attach a speedup range.
+
+    Paired runs alternate EF and Turbo each iteration, so the range is over per-pair
+    ratios. Isolated runs are not paired, so the range is the conservative
+    min(EF)/max(Turbo) .. max(EF)/min(Turbo).
+    """
+    if not ef or not tb:
+        return row
+    row["ef_ms"] = statistics.median(ef)
+    row["turbo_ms"] = statistics.median(tb)
+    row["n"] = min(len(ef), len(tb))
+    row["ef_samples_ms"] = ef
+    row["turbo_samples_ms"] = tb
+    if paired and len(ef) == len(tb):
+        ratios = [e / t for e, t in zip(ef, tb)]
+        row["speedup"] = statistics.median(ratios)
+        row["speedup_min"], row["speedup_max"] = min(ratios), max(ratios)
+    else:
+        row["speedup"] = row["ef_ms"] / row["turbo_ms"]
+        row["speedup_min"], row["speedup_max"] = min(ef) / max(tb), max(ef) / min(tb)
+    return row
+
+
 def parse_keccak_paired(out: str, n_log: int) -> dict[str, Any]:
     ef_m = re.search(r"EF\s*:\s*total=\s*([\d.]+)\s*ms", out)
     tb_m = re.search(r"TURBO\s*:\s*total=\s*([\d.]+)\s*ms", out)
@@ -163,7 +194,7 @@ def parse_xmss_paired(out: str, rate_label: str, include_tree: bool, concurrent:
         })
     if warm_m and not concurrent:
         ef_w, tb_w = float(warm_m.group(1)), float(warm_m.group(2))
-        rows.append({
+        rows.append(apply_samples({
             "workload": f"`leanXMSS` 1,400 leaf ({rate_label}, warm paired)",
             "ef_ms": ef_w,
             "turbo_ms": tb_w,
@@ -172,7 +203,7 @@ def parse_xmss_paired(out: str, rate_label: str, include_tree: bool, concurrent:
             "turbo_rss_gib": None,
             "proof_bytes": int(leaf_pass.group(1)) if leaf_pass else None,
             "zero_diffs": bool(leaf_pass),
-        })
+        }, parse_samples(out, "LEAF EF"), parse_samples(out, "LEAF TURBO"), paired=True))
     if include_tree:
         rec_pass = re.search(r"\[PASS\] 8->1 Recursion .*?verified Ok,\s*(\d+) bytes, 0 byte differences!", out)
         rec_m = re.search(r"8->1 Rec WARM \(\d+x\):\s*EF=\s*([\d.]+)\s*ms\s*\|\s*TURBO=\s*([\d.]+)\s*ms", out)
@@ -184,7 +215,7 @@ def parse_xmss_paired(out: str, rate_label: str, include_tree: bool, concurrent:
         ccd_rss_m = re.search(r"Combined PeakRSS=([\d.]+)\s*GiB", out)
         if rec_m and not concurrent:
             ef_r, tb_r = float(rec_m.group(1)), float(rec_m.group(2))
-            rows.append({
+            rows.append(apply_samples({
                 "workload": f"`leanXMSS` 8->1 Rec ({rate_label}, warm)",
                 "ef_ms": ef_r,
                 "turbo_ms": tb_r,
@@ -193,7 +224,7 @@ def parse_xmss_paired(out: str, rate_label: str, include_tree: bool, concurrent:
                 "turbo_rss_gib": None,
                 "proof_bytes": int(rec_pass.group(1)) if rec_pass else None,
                 "zero_diffs": bool(rec_pass),
-            })
+            }, parse_samples(out, "REC EF"), parse_samples(out, "REC TURBO"), paired=True))
         if tree_a2a_m:
             ef_t_ms = float(tree_a2a_m.group(1)) * 1000.0
             tb_t_ms = (
@@ -201,7 +232,10 @@ def parse_xmss_paired(out: str, rate_label: str, include_tree: bool, concurrent:
                 if (concurrent and tree_full_m)
                 else float(tree_a2a_m.group(2)) * 1000.0
             )
-            mode_tag = "2-CCD concurrent" if concurrent else "sequential warm"
+            mode_tag = (
+                "2-CCD concurrent, Turbo measured once, EF est." if concurrent
+                else "est. = 8 x warm leaf + warm rec"
+            )
             rows.append({
                 "workload": f"`leanXMSS` 11,200 tree ({rate_label}, {mode_tag})",
                 "ef_ms": ef_t_ms,
@@ -222,7 +256,7 @@ def parse_xmss_iso(ef_out: str, tb_out: str, rate_label: str) -> dict[str, Any]:
     ef_rss = float(ef_m.group(2)) if ef_m else None
     tb_ms = float(tb_m.group(1)) if tb_m else None
     tb_rss = float(tb_m.group(2)) if tb_m else None
-    return {
+    return apply_samples({
         "workload": f"`leanXMSS` 1,400 leaf ({rate_label}, isolated)",
         "ef_ms": ef_ms,
         "turbo_ms": tb_ms,
@@ -231,7 +265,7 @@ def parse_xmss_iso(ef_out: str, tb_out: str, rate_label: str) -> dict[str, Any]:
         "turbo_rss_gib": tb_rss,
         "proof_bytes": None,
         "zero_diffs": True,
-    }
+    }, parse_samples(ef_out, "EF-ONLY"), parse_samples(tb_out, "TURBO-ONLY"), paired=False)
 
 
 def parse_pipeline(ef_out: str, tb_out: str, label: str, workers: int, trees: int) -> dict[str, Any]:
@@ -263,11 +297,10 @@ def fmt_time(ms: float | None) -> str:
 
 def fmt_rss(ef: float | None, tb: float | None) -> str:
     if ef is not None and tb is not None:
-        ratio = ef / tb
         pct = (1.0 - tb / ef) * 100.0
-        return f"**`{tb:.2f} GiB`** vs `{ef:.2f} GiB` (**`{ratio:.2f}x`↓**, `-{pct:.0f}%`)"
+        return f"**{tb:.2f} GiB** vs {ef:.2f} GiB (-{pct:.0f}%)"
     if tb is not None:
-        return f"`{tb:.2f} GiB`"
+        return f"{tb:.2f} GiB"
     return "—"
 
 
@@ -277,17 +310,23 @@ def render_markdown(meta: dict[str, Any], rows: list[dict[str, Any]]) -> str:
         "",
         f"- **Date:** {meta['timestamp']}",
         f"- **CPU:** {meta['host']['cpu']} ({meta['host']['logical_cpus']} logical CPUs, 1-min load: `{meta['host']['load_1m']:.2f}`)",
-        f"- **Upstream `repos/leanVM`:** `{meta['host']['leanvm_sha']}` (**100% untouched — 0 verifier changes**)",
+        f"- **Upstream `repos/leanVM`:** `{meta['host']['leanvm_sha']}` (unmodified)",
         f"- **Binaries:** `{meta['bin_dir']}` (`mode={meta['mode']}`, `repeat={meta['repeat']}`)",
         "",
-        "| Workload | EF `leanVM` | **`leanvm-cpu-turbo`** | Speedup | Peak RSS (`TURBO` vs `EF`) | `0` Byte Diffs |",
-        "| :--- | ---: | ---: | ---: | :--- | :---: |",
+        "Times are medians when per-run samples are available (`n` > 1); the range is min-max of the per-run EF/Turbo ratio.",
+        "",
+        "| Workload | EF `experimental` | Turbo | Speedup | Range (n) | Peak RSS (Turbo vs EF) | Proof bytes identical |",
+        "| :--- | ---: | ---: | ---: | :---: | :--- | :---: |",
     ]
     for r in rows:
-        sp = f"**`{r['speedup']:.2f}x`**" if r["speedup"] else "—"
-        ok = "PASS (`0` diffs)" if r["zero_diffs"] else "FAIL"
+        sp = f"**{r['speedup']:.2f}x**" if r["speedup"] else "—"
+        rng = (
+            f"{r['speedup_min']:.2f}-{r['speedup_max']:.2f}x ({r['n']})"
+            if r.get("n", 0) > 1 else "—"
+        )
+        ok = "yes" if r["zero_diffs"] else "**NO**"
         lines.append(
-            f"| {r['workload']} | `{fmt_time(r['ef_ms'])}` | **`{fmt_time(r['turbo_ms'])}`** | {sp} | {fmt_rss(r['ef_rss_gib'], r['turbo_rss_gib'])} | {ok} |"
+            f"| {r['workload']} | {fmt_time(r['ef_ms'])} | **{fmt_time(r['turbo_ms'])}** | {sp} | {rng} | {fmt_rss(r['ef_rss_gib'], r['turbo_rss_gib'])} | {ok} |"
         )
     return "\n".join(lines) + "\n"
 

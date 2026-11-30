@@ -11,8 +11,8 @@ repos/
 **/obj_dir/
 **/build/sim/
 **/build/yosys/
-leanvm-hdl/gen/
-leanvm-hdl/sim/obj_*/
+hardware-wip/gen/
+hardware-wip/sim/obj_*/
 *.gch
 *.o
 *.a

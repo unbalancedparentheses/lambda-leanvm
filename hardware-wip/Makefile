@@ -156,7 +156,7 @@ lint_f2: gen
 	@echo "  [LINT PASS] fpga/aws-f2/cl_leanvm_top.sv (4 x LeanVMFpgaTop + 8 x MerkleNodeHashPipe) clean!"
 
 gen/live_leanvm_vectors.txt:
-	(cd ../leanvm-cpu-turbo && cargo run --release -p lean_vm_turbo --bin dump_hdl_vectors -- ../leanvm-hdl/gen/live_leanvm_vectors.txt)
+	(cd ../leanvm-cpu-turbo && cargo run --release -p lean_vm_turbo --bin dump_hdl_vectors -- ../hardware-wip/gen/live_leanvm_vectors.txt)
 
 live_crosscheck: cosim gen/live_leanvm_vectors.txt
 	@echo "=== Live Rust leanXMSS Proof -> CppSim == Verilator RTL Cross-Check (576 live EF vectors) ==="
@@ -209,7 +209,7 @@ rtl_offload: full_soc_crosscheck
 	  sim/obj_verilator_MerkleNodeHashPipe/VMerkleNodeHashPipe__ALL.a \
 	  sim/obj_verilator_FiatShamirSponge/VFiatShamirSponge__ALL.a \
 	  -Wl,--no-whole-archive -pthread -o sim/lib_leanvm_rtl_offload.so
-	(cd ../leanvm-cpu-turbo && cargo run --release -p lean_vm_turbo --bin prove_with_rtl -- ../leanvm-hdl/sim/lib_leanvm_rtl_offload.so)
+	(cd ../leanvm-cpu-turbo && cargo run --release -p lean_vm_turbo --bin prove_with_rtl -- ../hardware-wip/sim/lib_leanvm_rtl_offload.so)
 
 clean:
 	rm -rf gen .lake/build sim/obj_*

@@ -1035,6 +1035,12 @@ fn peak_rss_gib() -> f64 {
     }
 }
 
+/// One machine-readable line of per-run warm timings, so harnesses can report a median and spread.
+fn print_samples(label: &str, ms: &[f64]) {
+    let s: Vec<String> = ms.iter().map(|v| format!("{v:.1}")).collect();
+    println!("  SAMPLES {label}: {}", s.join(","));
+}
+
 fn print_bd() {
     let b = last_vm_breakdown();
     let k = b.keccak_bd;
@@ -1229,15 +1235,19 @@ fn main() {
         assert!(proof.verify(&claims), "EF leaf verifies");
         span_prof::reset();
         let mut warm = 0.0;
+        let mut samples = Vec::with_capacity(repeat);
         let mut last = None;
         for _ in 0..repeat {
             let t = Instant::now();
             let (c, p, _) = aggregate::<ExperimentalProver>(&[], leaf0.clone(), vec![], None, OutputClaims::All, log_inv_rate)
                 .expect("EF aggregate");
-            warm += t.elapsed().as_secs_f64() * 1e3;
-            span_prof::total(t.elapsed().as_secs_f64() * 1e3);
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            warm += ms;
+            samples.push(ms);
+            span_prof::total(ms);
             last = Some((c, p));
         }
+        print_samples("EF-ONLY", &samples);
         span_prof::phases_report();
         if let Some((c, p)) = last {
             assert!(p.verify(&c), "EF warm leaf verifies");
@@ -1264,15 +1274,19 @@ fn main() {
         assert!(proof.verify(&claims), "TURBO leaf verifies");
         span_prof::reset();
         let mut warm = 0.0;
+        let mut samples = Vec::with_capacity(repeat);
         let mut last = None;
         for _ in 0..repeat {
             let t = Instant::now();
             let (c, p, _) = aggregate::<TurboLeanVmProver>(&[], leaf0.clone(), vec![], None, OutputClaims::All, log_inv_rate)
                 .expect("TURBO aggregate");
-            warm += t.elapsed().as_secs_f64() * 1e3;
-            span_prof::phases(t.elapsed().as_secs_f64() * 1e3, &last_vm_breakdown());
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            warm += ms;
+            samples.push(ms);
+            span_prof::phases(ms, &last_vm_breakdown());
             last = Some((c, p));
         }
+        print_samples("TURBO-ONLY", &samples);
         span_prof::phases_report();
         if let Some((c, p)) = last {
             assert!(p.verify(&c), "TURBO warm workspace-reused leaf verifies");
@@ -1324,20 +1338,27 @@ fn main() {
     );
 
     let (mut ef_sum, mut tb_sum) = (0.0, 0.0);
+    let (mut ef_s, mut tb_s) = (Vec::with_capacity(repeat), Vec::with_capacity(repeat));
     let (mut last_ef, mut last_tb) = (None, None);
     for _ in 0..repeat {
         let t = Instant::now();
         let (ec, ep, _) = aggregate::<ExperimentalProver>(&[], leaf0.clone(), vec![], None, OutputClaims::All, log_inv_rate)
             .expect("EF");
-        ef_sum += t.elapsed().as_secs_f64() * 1e3;
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        ef_sum += ms;
+        ef_s.push(ms);
         last_ef = Some((ec, ep));
 
         let t = Instant::now();
         let (tc, tp, _) = aggregate::<TurboLeanVmProver>(&[], leaf0.clone(), vec![], None, OutputClaims::All, log_inv_rate)
             .expect("TURBO");
-        tb_sum += t.elapsed().as_secs_f64() * 1e3;
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        tb_sum += ms;
+        tb_s.push(ms);
         last_tb = Some((tc, tp));
     }
+    print_samples("LEAF EF", &ef_s);
+    print_samples("LEAF TURBO", &tb_s);
     if let (Some((ec, ep)), Some((tc, tp))) = (last_ef, last_tb) {
         assert!(ep.verify(&ec) && tp.verify(&tc), "warm paired XMSS leaves verify");
         assert_eq!(ep.to_bytes(), tp.to_bytes(), "warm paired XMSS leaf 0 byte differences");
@@ -1455,20 +1476,27 @@ fn main() {
         );
 
         let (mut r_ef, mut r_tb) = (0.0, 0.0);
+        let (mut r_ef_s, mut r_tb_s) = (Vec::with_capacity(repeat), Vec::with_capacity(repeat));
         let (mut last_rec_ef, mut last_rec_tb) = (None, None);
         for _ in 0..repeat {
             let t = Instant::now();
             let (ec, ep, _) = aggregate::<ExperimentalProver>(&children, vec![], vec![], None, OutputClaims::All, log_inv_rate)
                 .expect("EF rec");
-            r_ef += t.elapsed().as_secs_f64() * 1e3;
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            r_ef += ms;
+            r_ef_s.push(ms);
             last_rec_ef = Some((ec, ep));
 
             let t = Instant::now();
             let (tc, tp, _) = aggregate::<TurboLeanVmProver>(&children, vec![], vec![], None, OutputClaims::All, log_inv_rate)
                 .expect("TURBO rec");
-            r_tb += t.elapsed().as_secs_f64() * 1e3;
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            r_tb += ms;
+            r_tb_s.push(ms);
             last_rec_tb = Some((tc, tp));
         }
+        print_samples("REC EF", &r_ef_s);
+        print_samples("REC TURBO", &r_tb_s);
         if let (Some((ec, ep)), Some((tc, tp))) = (last_rec_ef, last_rec_tb) {
             assert!(ep.verify(&ec) && tp.verify(&tc), "warm paired 8->1 recursion verifies");
             assert_eq!(ep.to_bytes(), tp.to_bytes(), "warm paired 8->1 recursion 0 byte differences");

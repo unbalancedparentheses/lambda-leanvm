@@ -3,7 +3,7 @@
 #
 # Clones the read-only upstream reference repos into ./repos/ (gitignored):
 #   - repos/leanVM      (pinned to EF leanEthereum/leanVM @ 0884f60)
-#   - repos/lambda-hdl  (optional, with --hdl, for leanvm-hdl Lean 4 FPGA RTL)
+#   - repos/lambda-hdl  (optional, with --hdl, for the hardware-wip/ Lean 4 FPGA RTL)
 #
 # Usage:
 #   ./scripts/setup.sh          # Clone repos/leanVM (sufficient for CPU prover & benchmarks)

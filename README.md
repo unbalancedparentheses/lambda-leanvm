@@ -1,6 +1,6 @@
 # lambda-leanvm
 
-A faster CPU prover for Ethereum Foundation's [**leanVM**](https://github.com/leanEthereum/leanVM). It produces **exactly the same proofs** as EF's prover, byte for byte. This repo also contains formally verified FPGA/ASIC hardware designs for the same prover (built on [`lambda-hdl`](https://github.com/unbalancedparentheses/lambda-hdl)).
+A faster CPU prover for Ethereum Foundation's [**leanVM**](https://github.com/leanEthereum/leanVM). It produces **exactly the same proofs** as EF's prover, byte for byte. Separately, [`hardware-wip/`](hardware-wip/README.md) holds experimental FPGA/ASIC designs for the same prover; they are not needed for anything below.
 
 ## What we changed (and what we didn't)
 
@@ -32,7 +32,7 @@ Measured 2026-11-29: median of 3–4 alternating EF/Turbo rounds × 8 warm runs,
 - **Against EF `stable`:** Turbo is about 2.2–2.5× faster on x86.
 - **Memory:** Turbo uses about 26–28% less peak RAM on x86.
 
-Earlier, longer runs on a Ryzen 9 9950X, including multi-worker pipelines, are in [`notes/live-cpu-benchmark-9950x.md`](notes/live-cpu-benchmark-9950x.md) and [`notes/milestones/`](notes/milestones/).
+A 10-repeat rerun on both a 9950X and a 9950X3D, with per-run ranges, is in [`notes/benchmark-2026-11-29.md`](notes/benchmark-2026-11-29.md): warm speedups of 1.14–1.17× at rate 1/2 and 1.10–1.13× at rate 1/4, with Turbo faster in every one of the paired runs. Earlier, longer runs on a Ryzen 9 9950X, including multi-worker pipelines, are in [`notes/live-cpu-benchmark-9950x.md`](notes/live-cpu-benchmark-9950x.md) and [`notes/milestones/`](notes/milestones/).
 
 **Why the Mac gains so little:** the M5 Max here is a MacBook Pro, and sustained proving hits its power limit within a few seconds. The Mac rows are therefore sustained numbers: the median of warm runs 5–16 of a 16-run process, 6 alternating EF/Turbo rounds with a 60 s cool-down before each process. On a cool chip Turbo's first warm run is 10–15% faster than EF's, but once the chip throttles what counts is the work per proof, and on NEON Turbo's Keccak GKR does EF's work (the kernels are at their PMULL and Keccak-latency bounds). Turbo's sustained lead comes from removing work and serial stretches around them. 8→1 recursion is a tie (Turbo 0.98–1.01× EF): its larger Bus phase runs at EF's speed. An earlier Mac measurement of 1.10–1.14× most likely caught EF throttled and Turbo cool; it does not hold up in sustained runs, so it is withdrawn.
 
@@ -105,19 +105,13 @@ PHASES=1 cargo run --release -p lean_vm_turbo --bin leanvm_xmss_turbo        # p
 
 Each run fails if either proof fails EF's verifier or if a single byte differs from EF's proof.
 
-## Verified hardware (`leanvm-hdl/`)
+## Hardware (work in progress, `hardware-wip/`)
 
-Turbo's prover pipeline is also implemented as hardware written in Lean 4 with [`lambda-hdl`](https://github.com/unbalancedparentheses/lambda-hdl): 33 designs, no `sorry`.
-- **Proofs:**
-  - 21 Lean kernel theorems, using only the standard axioms.
-  - 16 Z3 safety proofs and 10 Z3 reachability covers.
-  - 20 unbounded equivalence proofs (ABC PDR) between the RTL, Lattice ECP5 gate-level netlists and SkyWater sky130 130 nm ASIC netlists.
-- **Measured:**
-  - Lattice ECP5: up to 363 MHz.
-  - Xilinx UltraScale+ VU47P: URAM and HBM2 builds.
-  - Live Rust ↔ Verilator offload that proves a real leanXMSS leaf with 0 byte differences.
+An experimental hardware version of parts of Turbo's prover, written in Lean 4 with [`lambda-hdl`](https://github.com/unbalancedparentheses/lambda-hdl). It is independent of the CPU prover and **has not run on a real FPGA yet**.
+- **Done:** formal proofs (Lean kernel theorems, Z3, unbounded ABC equivalence checks), Verilator simulation bit-exact against EF and the live Rust prover, Lattice ECP5 place-and-route (up to 363 MHz), SkyWater sky130 synthesis.
+- **Not done:** the AWS F2 (Xilinx VU47P) build has not closed timing, so no bitstream exists and nothing has been measured on silicon.
 
-Details: [`leanvm-hdl/README.md`](leanvm-hdl/README.md) and [`notes/fpga/`](notes/fpga/).
+Details and full status: [`hardware-wip/README.md`](hardware-wip/README.md).
 
 ## More
 
@@ -129,7 +123,7 @@ Details: [`leanvm-hdl/README.md`](leanvm-hdl/README.md) and [`notes/fpga/`](note
 
 ```text
 leanvm-cpu-turbo/   the Turbo CPU prover (Rust)
-leanvm-hdl/         verified FPGA/ASIC designs (Lean 4 / lambda-hdl)
+hardware-wip/       experimental FPGA/ASIC designs (Lean 4 / lambda-hdl), not on silicon yet
 upstream-prs/       patches for EF's leanVM
 scripts/            setup, benchmarks, PGO build
 notes/              benchmark logs and milestone reports

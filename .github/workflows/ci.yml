@@ -149,9 +149,9 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
   hdl-golden:
-    name: Hardware golden models (leanvm-hdl)
+    name: Hardware golden models (hardware-wip, work in progress)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Run Python bit-exact hardware golden models
-        run: python3 leanvm-hdl/scripts/verify_models.py
+        run: python3 hardware-wip/scripts/verify_models.py

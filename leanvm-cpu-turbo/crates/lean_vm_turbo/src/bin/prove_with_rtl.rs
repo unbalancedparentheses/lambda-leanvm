@@ -1,6 +1,6 @@
 //! End-to-End Live `leanXMSS` Proof + Verilator/FPGA RTL Hardware Offload Verification
 //!
-//! Dynamically loads `leanvm-hdl/sim/lib_leanvm_rtl_offload.so` (which links our formally verified
+//! Dynamically loads `hardware-wip/sim/lib_leanvm_rtl_offload.so` (which links our formally verified
 //! `lambda-hdl` RTL models: `VLeanVMFpgaTop` driven via `fpga/aws-f2/host_driver.hpp` AXI4-Lite +
 //! 64B AXI4-Burst HBM2 DMA, `VMerkleNodeHashPipe` 24-stage unrolled `KeccakPipe24` @ 1 parent/cyc,
 //! and `VFiatShamirSponge` bit-exact EF duplex challenger), proves a live `leanXMSS` leaf, offloads
@@ -40,7 +40,7 @@ impl RtlBridge {
         let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW) };
         assert!(
             !handle.is_null(),
-            "failed to dlopen {path} (build it first with `make -C leanvm-hdl rtl_offload`)"
+            "failed to dlopen {path} (build it first with `make -C hardware-wip rtl_offload`)"
         );
         unsafe fn sym<T>(h: *mut libc::c_void, name: &str) -> T {
             let c_name = CString::new(name).unwrap();
@@ -103,7 +103,7 @@ fn hash_pair_cpu(l: [u64; 4], r: [u64; 4]) -> [u64; 4] {
 fn main() {
     let lib_path = std::env::args()
         .nth(1)
-        .unwrap_or_else(|| "../leanvm-hdl/sim/lib_leanvm_rtl_offload.so".to_string());
+        .unwrap_or_else(|| "../hardware-wip/sim/lib_leanvm_rtl_offload.so".to_string());
 
     println!("=== Live leanXMSS Prover <-> Formally Verified lambda-hdl RTL Offload ===");
     let rtl = RtlBridge::load(&lib_path);

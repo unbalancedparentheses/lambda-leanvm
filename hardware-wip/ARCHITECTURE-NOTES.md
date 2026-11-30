@@ -1,12 +1,12 @@
 # `leanvm-hdl` — Formally Verified `lambda-hdl` FPGA/ASIC Architecture (31 Designs, M16-Synced)
 
-Verified hardware architecture report for [`leanvm-hdl/`](../../leanvm-hdl/), built cleanly in Lean 4 on **[`lambda-hdl`](https://github.com/unbalancedparentheses/lambda-hdl)** and synced directly to our M16 CPU prover (`leanvm-cpu-turbo/`) for Ethereum Foundation's `leanVM` (strictly standard 24-round Ethereum Keccak-$f[1600]$).
+Verified hardware architecture report for [`hardware-wip/`](./), built cleanly in Lean 4 on **[`lambda-hdl`](https://github.com/unbalancedparentheses/lambda-hdl)** and synced directly to our M16 CPU prover (`leanvm-cpu-turbo/`) for Ethereum Foundation's `leanVM` (strictly standard 24-round Ethereum Keccak-$f[1600]$).
 
 ---
 
 ## 1. M16-Synced Hardware Units (31 Verified Designs)
 
-| Unit | Module (`leanvm-hdl/LeanVMHDL/`) | Mirrors `leanvm-cpu-turbo` / EF `leanVM` Stage | Throughput / Latency | Verification |
+| Unit | Module (`hardware-wip/LeanVMHDL/`) | Mirrors `leanvm-cpu-turbo` / EF `leanVM` Stage | Throughput / Latency | Verification |
 | :--- | :--- | :--- | :--- | :--- |
 | **1a–c** | `FieldTower.lean` (`MulKPipe`, `MulEPipe`, `UnreducedEAccPipe`) | `GF(2^64)` & `GF(2^128)` Karatsuba + M13 unreduced bilinear MAC (`-67%` reductions) | `1 mul/cycle` (1–2 cyc lat) | Lean kernel proofs (all EF `K_VECTORS`/`E_VECTORS`) + Lean sim + CIRCT `firtool` |
 | **2a–e** | `AffineGFNI.lean` (`GF2P8Affine`, `GF2P8Mul`, `RMFEPackProduct`, `Cyclic5Quad3`, `SkipEvalGFNI`) | Keccak GKR `table_maps`, `products_gfni`, M5–M13 3-product Cyclic-5 (`-20%` `E`-muls), M6–M13 zero-spill `SkipEval` | `1 op/cycle` | Lean proofs + 65,536/65,536 `GF(2^8)` + Yosys RTL & Gate-Level LEC |
@@ -40,7 +40,7 @@ Verified hardware architecture report for [`leanvm-hdl/`](../../leanvm-hdl/), bu
 
 ---
 
-## 3. Complete Formal, Post-Route & Full-SoC Live-Proof Verification Summary (`make -C leanvm-hdl all live_crosscheck full_soc_crosscheck`)
+## 3. Complete Formal, Post-Route & Full-SoC Live-Proof Verification Summary (`make -C hardware-wip all live_crosscheck full_soc_crosscheck`)
 
 - **Pure Lean 4.32.1 Kernel Axiom Audit (`make audit`)**: **`20/20` theorems** verified with **`[propext, Quot.sound]` ONLY** (`0` `sorryAx`, `0` `bv_decide`, `0` `ofReduceBool`, `0` `trustCompiler`).
 - **Lean Cycle-Accurate Simulations (`lake exe leanvm-hdl-gen`)**: **`12/12` PASS** bit-exact against EF `repos/leanVM` vectors (including 24-stage `MerkleNodeHashPipe` @ `1/cycle`, `CantorNTTStageGen`, `WhirQueryGather`, `MerkleLeafHashCore`, and autonomous `LeanVMHbmProverTop`).
@@ -85,4 +85,4 @@ Measured live with Yosys + ABC against SkyWater `sky130_fd_sc_hd__tt_025C_1v80.l
 - **Unbounded Sequential Equivalence (`make lec_unbounded`, ABC `dprove`/PDR, $\forall t \ge 0$):** **`10/10` RTL LEC (`Direct ≡ CIRCT firtool`)** AND **`10/10` Post-Synthesis ECP5 Gate-Level LEC (`RTL ≡ synth_ecp5`)** proved unconditionally for all time!
 - **Z3 Non-Vacuity Reachability Covers (`make z3`):** **`10/10` `sat`** across `LeanVMStreamCtrl` (`STREAM`, `DRAIN`, `done`), `KeccakK3WitnessCore` (`K=3 tap`, `done`), `SumcheckQuadAcc` (`accum`), `CantorNTTStageGen` (`busy`, `done`), and `WhirQueryGather` (`busy`, `done`).
 - **Live End-to-End Rust ↔ Verilator/FPGA RTL Offload (`make rtl_offload`):** `prove_with_rtl` proves a live `leanXMSS` leaf (`64` sigs, `243,700 B`, `0` byte diffs vs. EF) while offloading a full `256`-leaf Merkle tree (`255` parent hashes in `463` cycles on `KeccakPipe24`), `512` Mode `0..3` ops via `512 × 64B` AXI4-Burst HBM2 DMA + AXI4-Lite CSR sumcheck (`529` active cycles on `LeanVMFpgaTop`), and EF `FiatShamirSponge` duplex transcripting (`8` cmds in `83` cycles) directly onto our RTL (`0` bit diffs).
-- **Turnkey AWS F2 VU47P Deployment:** [`fpga/aws-f2/run_aws_f2.sh`](../../leanvm-hdl/fpga/aws-f2/run_aws_f2.sh) packages all VU47P SV/XDC/Vivado TCL/driver files (`--package`) and runs Vivado P&R (`--vivado-local`) the moment AWS F2 credentials are configured.
+- **Turnkey AWS F2 VU47P Deployment:** [`fpga/aws-f2/run_aws_f2.sh`](fpga/aws-f2/run_aws_f2.sh) packages all VU47P SV/XDC/Vivado TCL/driver files (`--package`) and runs Vivado P&R (`--vivado-local`) the moment AWS F2 credentials are configured.

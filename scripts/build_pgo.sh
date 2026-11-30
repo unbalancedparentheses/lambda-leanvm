@@ -44,49 +44,41 @@ RUSTC_LLVM_MAJOR="$(rustc -vV | awk '/LLVM version:/ { split($3, a, "."); print 
 RUSTC_SYSROOT="$(rustc --print sysroot)"
 RUSTC_HOST="$(rustc -vV | awk '/host:/ { print $2 }')"
 
+profdata_major() {
+    "$1" --version 2>/dev/null | awk '/LLVM version/ { split($3, a, "."); print a[1]; exit }' || true
+}
+
+# Prefer an llvm-profdata from rustc's exact LLVM major. Failing that, take the
+# closest newer major (newer readers accept older raw profiles), with a warning.
+# Older majors are never used. LLVM_PROFDATA overrides.
 find_llvm_profdata() {
     if [[ -n "${LLVM_PROFDATA:-}" && -x "$LLVM_PROFDATA" ]]; then
         echo "$LLVM_PROFDATA"
         return 0
     fi
-    local sysroot_bin="$RUSTC_SYSROOT/lib/rustlib/$RUSTC_HOST/bin/llvm-profdata"
-    if [[ -x "$sysroot_bin" ]]; then
-        echo "$sysroot_bin"
-        return 0
-    fi
-    if command -v llvm-profdata >/dev/null 2>&1; then
-        command -v llvm-profdata
-        return 0
-    fi
-    # macOS Xcode / Homebrew LLVM discovery.
-    if command -v xcrun >/dev/null 2>&1; then
-        local xc
-        xc="$(xcrun -f llvm-profdata 2>/dev/null || true)"
-        if [[ -n "$xc" && -x "$xc" ]]; then
-            echo "$xc"
-            return 0
-        fi
-    fi
-    for hb in /opt/homebrew/opt/llvm/bin/llvm-profdata /usr/local/opt/llvm/bin/llvm-profdata; do
-        if [[ -x "$hb" ]]; then
-            echo "$hb"
-            return 0
-        fi
-    done
-    # NixOS / nix-store fallback: pick the highest LLVM major >= RUSTC_LLVM_MAJOR.
-    local best=""
-    local best_ver=0
-    local cand ver
+    local cand ver best="" best_ver=0
     while IFS= read -r cand; do
-        [[ -x "$cand" ]] || continue
-        ver="$("$cand" --version 2>/dev/null | awk '/LLVM version/ { split($3, a, "."); print a[1]; exit }' || true)"
+        [[ -n "$cand" && -x "$cand" ]] || continue
+        ver="$(profdata_major "$cand")"
         [[ "$ver" =~ ^[0-9]+$ ]] || continue
-        if (( ver >= RUSTC_LLVM_MAJOR && ver > best_ver )); then
+        if (( ver == RUSTC_LLVM_MAJOR )); then
+            echo "$cand"
+            return 0
+        fi
+        if (( ver > RUSTC_LLVM_MAJOR )) && { [[ -z "$best" ]] || (( ver < best_ver )); }; then
             best="$cand"
             best_ver="$ver"
         fi
-    done < <(find /nix/store -maxdepth 3 -name 'llvm-profdata' 2>/dev/null | sort -u)
+    done < <(
+        echo "$RUSTC_SYSROOT/lib/rustlib/$RUSTC_HOST/bin/llvm-profdata"
+        command -v llvm-profdata 2>/dev/null || true
+        if command -v xcrun >/dev/null 2>&1; then xcrun -f llvm-profdata 2>/dev/null || true; fi
+        echo /opt/homebrew/opt/llvm/bin/llvm-profdata
+        echo /usr/local/opt/llvm/bin/llvm-profdata
+        if [[ -d /nix/store ]]; then find /nix/store -maxdepth 3 -name 'llvm-profdata' 2>/dev/null | sort -u; fi
+    )
     if [[ -n "$best" ]]; then
+        echo "WARNING: no llvm-profdata for LLVM $RUSTC_LLVM_MAJOR; using LLVM $best_ver ($best)" >&2
         echo "$best"
         return 0
     fi

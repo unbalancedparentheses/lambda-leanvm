@@ -20,11 +20,11 @@ All crates link directly against untouched `repos/leanVM/` (`verifier`, `isa`, `
 
 ---
 
-## 2. Verified Hardware RTL (`leanvm-hdl/`, Built on `lambda-hdl`)
+## 2. Hardware RTL (`hardware-wip/`, work in progress, built on `lambda-hdl`)
 
-Clean-sheet Lean 4 deeply-embedded hardware RTL (`HExpr`/`HRule`/`HModule`, built on `lambda-hdl`) synced to our M16 prover architecture:
+Experimental Lean 4 hardware RTL (`HExpr`/`HRule`/`HModule`, built on `lambda-hdl`) mirroring the CPU prover stages. Verified formally and in simulation; not yet run on an FPGA (status: [`hardware-wip/README.md`](hardware-wip/README.md)).
 
-| Module (`leanvm-hdl/LeanVMHDL/`) | Mirrors CPU Prover Stage | Hardware Architecture & M16 Sync |
+| Module (`hardware-wip/LeanVMHDL/`) | Mirrors CPU Prover Stage | Hardware Architecture & M16 Sync |
 | :--- | :--- | :--- |
 | `FieldTower.lean` | `experimental_primitives` / `gkr.rs` | Pipelined `K = GF(2^64)` & `E = GF(2^128)` Karatsuba multipliers (`1 mul/cycle`) + **unreduced bilinear accumulator** (`-67%` reductions) |
 | `AffineGFNI.lean` | `gkr_tables.rs` / `gkr_products.rs` / `gkr_skip.rs` | `8×8` affine byte-map (`GF2P8AFFINE`), 6-pt RMFE pack product, **exact 3-product Cyclic-5 `quad_sums`** (`-20%` `E`-muls), and compact `SkipEval` unit |
