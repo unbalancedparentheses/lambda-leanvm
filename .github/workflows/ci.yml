@@ -104,7 +104,7 @@ jobs:
           case "${{ matrix.path }}" in
             avx512) need="avx512f avx512bw avx512vl gfni vpclmulqdq avx512vbmi" ;;
             avx2-gfni) need="avx2 pclmulqdq vpclmulqdq gfni" ;;
-            avx2) need="avx2 pclmulqdq $(case "$RUSTFLAGS" in *znver3*) echo vpclmulqdq;; esac)" ;;
+            avx2) need="avx2 pclmulqdq"; [[ "$RUSTFLAGS" == *znver3* ]] && need="$need vpclmulqdq" ;;
             *) need="" ;;
           esac
           if [ "$(uname)" = Darwin ]; then
