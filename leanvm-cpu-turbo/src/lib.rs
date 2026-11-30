@@ -38,6 +38,7 @@ pub mod gkr_turbo;
 pub mod gkr_turbo;
 
 pub mod huge;
+pub mod l3;
 
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3", not(turbo_avx512)))]
 pub mod keccak_neon;

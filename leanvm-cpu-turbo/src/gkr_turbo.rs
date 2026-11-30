@@ -364,12 +364,12 @@ fn pass_tables_tiled(
     let ptr = parallel::SendPtr(dst[..to_active.len() * ROW].as_mut_ptr());
     let use_stream = to_active.len() * ROW * std::mem::size_of::<u64>() > (16 << 20);
 
-    let mut sums = parallel::map_reduce_with_state(
+    let mut sums = crate::l3::map_reduce_with_state(
         to_active.segments * tasks,
         || (),
         F128Sums::default,
         |(), sums, task| {
-            let (segment, t) = (task / tasks, task % tasks);
+            let (segment, t) = (task % to_active.segments, task / to_active.segments);
             let r_start = group * t;
             let n = (to_active.live - r_start).min(group);
             let round_idx = rounds[segment];
@@ -452,12 +452,12 @@ fn pass_fold_f128(
     let ptr = parallel::SendPtr(dst[..to.len() * ROW].as_mut_ptr());
     let use_stream = to.len() * ROW * std::mem::size_of::<u64>() > (16 << 20);
 
-    let mut sums = parallel::map_reduce_with_state(
+    let mut sums = crate::l3::map_reduce_with_state(
         to.segments * tasks,
         || (),
         F128Sums::default,
         |(), sums, task| {
-            let (segment, t) = (task / tasks, task % tasks);
+            let (segment, t) = (task % to.segments, task / to.segments);
             let r_start = group * t;
             let n = (to.live - r_start).min(group);
 
@@ -595,18 +595,20 @@ fn prove_layer(
     let eq_blocks = eq_table(&claim.point[SKIP + 1..]);
     let task_weights: Vec<F128> = (0..n_tasks)
         .map(|task| {
-            let (seg, g) = (task / held, task % held);
+            let (seg, g) = (task % rounds.len(), task / rounds.len());
             let eq = &eq_blocks[nb * seg..][..nb];
             if g < written { eq[g] } else { eq[g..].iter().sum() }
         })
         .collect();
     let prod_kernel = ProductSumsTurbo::new(&claim.weights);
-    let prod_sums_f128 = parallel::map_reduce_with_state(
+    // Block-major tasks (`g`, then segment) at the same fraction of the range in Product, Skip and Tables: each L3
+    // domain keeps its share of the witness blocks across the three passes (`crate::l3`).
+    let prod_sums_f128 = crate::l3::map_reduce_with_state(
         n_tasks,
         || (),
         ProductAcc::zero,
         |(), sums, task| {
-            let (seg, g) = (task / held, task % held);
+            let (seg, g) = (task % rounds.len(), task / rounds.len());
             with_product_scratch(|pscratch| {
                 with_advance_scratch(|adv| {
                     let blk = witness.layer_into(rounds[seg], g, adv);
@@ -640,12 +642,12 @@ fn prove_layer(
     let eq_halves_table = eq_table(&claim.point[SKIP..]);
     let skip_eval = SkipEvalGfni128::new(s);
     let skip_weights = SkipWeights::new(&polys);
-    let mixed = parallel::map_reduce_with_state(
+    let mixed = crate::l3::map_reduce_with_state(
         rounds.len() * written,
         || (),
         SkipAccF128::zero,
         |(), total, task| {
-            let (seg, g) = (task / written, task % written);
+            let (seg, g) = (task % rounds.len(), task / rounds.len());
             let row = g + nb * seg;
             let eq_h = [eq_halves_table[2 * row], eq_halves_table[2 * row + 1]];
             with_skip_scratch(|skip| {
