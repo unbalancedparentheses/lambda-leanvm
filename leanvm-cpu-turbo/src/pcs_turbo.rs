@@ -1521,6 +1521,22 @@ fn planar_lane(buf: &[F128], i: usize, len: usize, stride: usize) -> Option<(&[F
     }
 }
 
+/// `(x * lane)[c]`, the value `mul_x_block_f64` gives position `c`, for a block that needs it past its edge.
+#[inline(always)]
+fn x_at_f64(lane: &[F64], c: usize) -> F64 {
+    let at = |idx: usize| lane.get(idx).copied().unwrap_or(F64::ZERO);
+    if c == 0 {
+        return F64::ZERO;
+    }
+    let prev = at(c - 1);
+    if c & 1 == 1 {
+        prev + at(c)
+    } else {
+        let tz = c.trailing_zeros() as usize;
+        (prev + at(c + (1 << tz) - 1)) * xmul_constants()[tz]
+    }
+}
+
 #[inline(always)]
 fn x_at_planar(lo: &[F64], hi: &[F64], c: usize) -> F128 {
     let at = |idx: usize| -> F128 {
@@ -2012,6 +2028,9 @@ struct LaneRoundsTurbo {
     folded: Option<(Pairs, FoldChallenges)>,
     pending: Option<(Vec<F128>, Pairs)>,
     round: usize,
+    /// Round 0's projections of `x * lane` (every lane) and `x^2 * lane` (every fourth), from which round 1's
+    /// projections follow without another pass over the stack.
+    r0_powers: Option<(Vec<F128>, Vec<F128>)>,
 }
 
 /// Thread-local L1d-hot planar scratch for `LaneRoundsTurbo::write_pairs` (ZERO `vpermi2q`!).
@@ -2072,6 +2091,7 @@ impl LaneRoundsTurbo {
             folded: None,
             pending: None,
             round: 0,
+            r0_powers: None,
         }
     }
 
@@ -2090,22 +2110,39 @@ impl LaneRoundsTurbo {
         }
     }
 
-    fn project_stack(&mut self, needs: &[bool]) -> Vec<F128> {
+    /// Round 0's pass over the stack. Besides round 0's own projections it takes those round 1 needs, so round 1
+    /// makes no pass of its own: every term a lane's group of four weighs, `x * lane` for the first three lanes of
+    /// a group (the folds of round 1 and their `x` products read them) and `x^2 * lane` for the first.
+    fn project_stack(&mut self, _needs: &[bool]) -> Vec<F128> {
         let (nt, n, lb) = (self.n_terms, self.n_lanes, self.lane_block);
+        let n_quads = n.div_ceil(4);
+        let weighs = |l: usize, t: usize| self.a.get(l * nt + t).is_some_and(|a| !a.is_zero());
+        let quad: Vec<bool> = (0..n_quads * nt)
+            .map(|i| {
+                let (q, t) = (i / nt, i % nt);
+                (4 * q..(4 * q + 4).min(n)).any(|l| weighs(l, t))
+            })
+            .collect();
+        let none = vec![false; nt];
         let (stack, terms) = (&self.stack, &mut self.terms);
         let low = terms.low_vars;
         let compute_reps = low == LOW_VARS;
         let n_blocks = 1usize << (terms.lane_vars - low);
         let mut reps_buf = if compute_reps { vec![false; n * n_blocks] } else { Vec::new() };
         let reps_ptr = parallel::SendPtr(reps_buf.as_mut_ptr());
+        const SLOTS: usize = 3;
         let rows = terms.project_rows(
             n,
-            2,
-            |l, _| &needs[l / 2 * nt..][..nt],
+            SLOTS,
+            |l, slot| match (slot, l % 4) {
+                (0, _) | (1, 0..=2) | (2, 0) => &quad[l / 4 * nt..][..nt],
+                _ => &none[..],
+            },
             |l, blocks, feed| {
                 let lane = &stack[l * lb..(l + 1) * lb];
                 let lane_u64 = primitives::cast_slice::<F64, u64>(lane);
-                let mut scratch = (l % 2 == 0).then(|| (vec![F64::ZERO; SWEEP << low], [false; SWEEP]));
+                let mut scratch = (l % 4 != 3).then(|| (vec![F64::ZERO; SWEEP << low], [false; SWEEP]));
+                let mut scratch2 = (l % 4 == 0).then(|| vec![F64::ZERO; SWEEP << low]);
                 let mut sweep_reps = [false; SWEEP];
                 let mut last = None;
                 for start in blocks.clone().step_by(SWEEP) {
@@ -2134,12 +2171,45 @@ impl LaneRoundsTurbo {
                         last = Some(out[0]);
                     }
                     feed(1, start, &x[..words.len()], &x_tags[..slen]);
+                    let Some(x2) = scratch2.as_mut() else {
+                        continue;
+                    };
+                    for k in 0..slen {
+                        let first = (start + k) << low;
+                        let (src, out) = (&x[k << low..(k + 1) << low], &mut x2[k << low..(k + 1) << low]);
+                        mul_x_block_f64(src, first, |c| x_at_f64(lane, c), out);
+                    }
+                    feed(2, start, &x2[..words.len()], &[false; SWEEP][..slen]);
                 }
             },
         );
         terms.repeats = reps_buf;
-        self.p = rows.chunks_exact(nt).step_by(2).flatten().copied().collect();
-        rows.chunks_exact(nt).skip(1).step_by(4).flatten().copied().collect()
+        let slot = |s: usize| rows.chunks_exact(nt).skip(s).step_by(SLOTS);
+        self.p = slot(0).flatten().copied().collect();
+        let x_all: Vec<F128> = slot(1).flatten().copied().collect();
+        let x2: Vec<F128> = slot(2).step_by(4).flatten().copied().collect();
+        let pxf = x_all.chunks_exact(nt).step_by(2).flatten().copied().collect();
+        self.r0_powers = Some((x_all, x2));
+        pxf
+    }
+
+    /// Round 1's `x` projections from round 0's: the fold `F = g + alpha f + beta x f` of lanes `4k, 4k + 1` has
+    /// `x F = x g + alpha x f + beta x^2 f`. Its folded stack is still read by round 2's pass.
+    fn round1_from_powers(&self, ch: FoldChallenges) -> (Pairs, Vec<F128>) {
+        let (x_all, x2) = self.r0_powers.as_ref().unwrap();
+        let (nt, n_pairs) = (self.n_terms, self.n_lanes.div_ceil(2));
+        let zero = vec![F128::ZERO; nt];
+        let row = |t: &'_ [F128], l: usize| -> Vec<F128> { t.get(l * nt..(l + 1) * nt).unwrap_or(&zero).to_vec() };
+        let mut pxf = Vec::with_capacity(n_pairs * nt);
+        for k in 0..n_pairs {
+            let (xf, xg, x2f) = (row(x_all, 4 * k), row(x_all, 4 * k + 1), row(x2, k));
+            pxf.extend((0..nt).map(|t| xg[t] + ch.alpha * xf[t] + ch.beta * x2f[t]));
+        }
+        let pairs = Pairs::FoldedStack {
+            ch1: ch,
+            cx1: xmul_constants().map(|a| ch.beta.mul_base(a)),
+        };
+        (pairs, pxf)
     }
 
     /// Zero-write Round-1 projection: projects `Pairs::Stack` in L1d WITHOUT allocating or writing
@@ -2399,6 +2469,11 @@ impl LaneRoundsTurbo {
             .collect();
         let (pairs, pxf) = match self.folded.take() {
             None => (Pairs::Stack, self.project_stack(&needs)),
+            Some((Pairs::Stack, ch)) if self.r0_powers.is_some() => {
+                let out = self.round1_from_powers(ch);
+                self.r0_powers = None;
+                out
+            }
             Some((pairs, ch)) => {
                 let fresh: Vec<bool> = (0..2 * n_pairs * nt)
                     .map(|i| {
