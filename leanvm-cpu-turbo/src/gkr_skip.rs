@@ -274,6 +274,7 @@ unsafe fn transpose_bytes_256(rows: [[u64; 4]; 8]) -> [u64; 32] {
 /// Zero-spill 9-slot emission for `k = 4..9`: keeps all 9 slot results in ZMM registers (`9 + 8 + 4 = 21` ZMMs!),
 /// reading each factor pair `(0,1), (2,3), (4,5)` once and updating `acc` ONCE per slot!
 #[inline(always)]
+#[cfg(turbo_avx512)]
 unsafe fn emit_high_and_low(
     acc: &mut [__m512i; HALF_SLOTS],
     k: usize,
@@ -328,6 +329,7 @@ unsafe fn emit_high_and_low(
 
 /// Zero-spill 5-slot emission for `k = 0..4`: keeps all 5 slot accumulators in ZMM registers (`5 + 8 + 4 = 17` ZMMs!).
 #[inline(always)]
+#[cfg(turbo_avx512)]
 unsafe fn emit_low_only(
     acc: &mut [__m512i; HALF_SLOTS],
     k: usize,
@@ -381,6 +383,7 @@ unsafe fn emit_low_only(
 
 /// Zero-spill pair-by-pair branchless `extend8`: peak 21 ZMM registers (ZERO stack spills!).
 #[inline(always)]
+#[cfg(turbo_avx512)]
 unsafe fn extend8_unrolled(values: &[[__m512i; GROUP]; FACTORS], acc: &mut [__m512i; HALF_SLOTS]) {
     unsafe {
         for k in 0..4 {
@@ -743,6 +746,11 @@ impl SkipScratch {
                         let w = js.map(|j| weights.weights[j / 8][m]);
                         let maps = [eval_v[0][m], eval_v[1][m]];
                         let values = &mut self.values;
+                        #[cfg(turbo_avx2)]
+                        for (half, bytes) in bytes_halves.iter().enumerate() {
+                            ymm::run_group(bytes, maps, w, values, &mut self.acc[half][m]);
+                        }
+                        #[cfg(turbo_avx512)]
                         for (half, bytes) in bytes_halves.iter().enumerate() {
                             for q in 0..GROUP {
                                 let e: [__m512i; 5] = std::array::from_fn(|x| {
@@ -828,5 +836,127 @@ impl SkipScratch {
 
             (planes, last_bytes)
         }
+    }
+}
+
+/// The inner loop on AVX2: [`SkipScratch::run_eval_acc`]'s values and `extend8` one YMM half of the
+/// 512-bit layout at a time. Every operation is lane-wise, so the halves are independent, and a half's
+/// working set (`9` accumulators and `8` factor vectors) nearly fits AVX2's sixteen registers where the
+/// two-register emulation of the whole needs twice that and spills.
+#[cfg(turbo_avx2)]
+mod ymm {
+    use super::{FACTORS, HALF_SLOTS};
+    use crate::simd512::__m512i;
+    use core::arch::x86_64::{
+        __m256i, _mm256_gf2p8affine_epi64_epi8, _mm256_gf2p8mul_epi8, _mm256_set1_epi64x, _mm256_xor_si256,
+    };
+    use keccak_gkr::kernels::GROUP;
+
+    #[inline(always)]
+    fn x(a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: the cfg enables AVX2.
+        unsafe { _mm256_xor_si256(a, b) }
+    }
+
+    #[inline(always)]
+    fn mul(a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: the cfg (`turbo_avx2_gfni`) enables GFNI with AVX2.
+        unsafe { _mm256_gf2p8mul_epi8(a, b) }
+    }
+
+    #[inline(always)]
+    fn map(bytes: u64, m: __m256i) -> __m256i {
+        // SAFETY: as `mul`.
+        unsafe { _mm256_gf2p8affine_epi64_epi8::<0>(_mm256_set1_epi64x(bytes as i64), m) }
+    }
+
+    #[inline(always)]
+    pub(super) fn run_group(
+        bytes: &[[u64; 32]; 5],
+        maps: [__m512i; 2],
+        w: [__m512i; 5],
+        values: &mut [[__m512i; GROUP]; FACTORS],
+        acc: &mut [__m512i; HALF_SLOTS],
+    ) {
+        half::<0>(bytes, maps, w, values, acc);
+        half::<1>(bytes, maps, w, values, acc);
+    }
+
+    #[inline(always)]
+    fn half<const H: usize>(
+        bytes: &[[u64; 32]; 5],
+        maps: [__m512i; 2],
+        w: [__m512i; 5],
+        values: &mut [[__m512i; GROUP]; FACTORS],
+        acc: &mut [__m512i; HALF_SLOTS],
+    ) {
+        let (m0, m1) = (maps[0].0[H], maps[1].0[H]);
+        let w = w.map(|w| w.0[H]);
+        for q in 0..GROUP {
+            let e: [__m256i; 5] = std::array::from_fn(|i| x(map(bytes[i][2 * q], m0), map(bytes[i][2 * q + 1], m1)));
+            values[0][q].0[H] = e[2];
+            values[1][q].0[H] = x(mul(e[1], w[0]), mul(e[3], w[1]));
+            values[2][q].0[H] = e[4];
+            values[3][q].0[H] = x(mul(e[3], w[2]), mul(e[0], w[3]));
+            values[4][q].0[H] = e[0];
+            values[5][q].0[H] = mul(e[1], w[4]);
+        }
+        emit::<0, H>(values, acc);
+        emit::<1, H>(values, acc);
+        emit::<2, H>(values, acc);
+        emit::<3, H>(values, acc);
+        emit::<4, H>(values, acc);
+        emit::<5, H>(values, acc);
+        emit::<6, H>(values, acc);
+        emit::<7, H>(values, acc);
+        emit::<8, H>(values, acc);
+    }
+
+    /// Extension vector `K` of `extend8_unrolled` on half `H`: its slots' accumulators stay in
+    /// registers across the three factor pairs.
+    #[inline(always)]
+    fn emit<const K: usize, const H: usize>(values: &[[__m512i; GROUP]; FACTORS], acc: &mut [__m512i; HALF_SLOTS]) {
+        let high = K >= 4;
+        let hb = 4 * K.saturating_sub(4);
+        let mut sh: [__m256i; 4] = std::array::from_fn(|l| acc[hb + l].0[H]);
+        let mut sl: [__m256i; 5] =
+            std::array::from_fn(|l| if l < 4 { acc[20 + 4 * K + l].0[H] } else { acc[56 + K].0[H] });
+        for pair in 0..3 {
+            let vec = |f: usize| -> [__m256i; 4] {
+                std::array::from_fn(|l| {
+                    let q = |j: usize| values[f][4 * j + l].0[H];
+                    match K {
+                        0..4 => q(K),
+                        4 => x(q(0), q(1)),
+                        5 => x(q(2), q(3)),
+                        6 => x(q(0), q(2)),
+                        7 => x(q(1), q(3)),
+                        _ => x(x(q(0), q(1)), x(q(2), q(3))),
+                    }
+                })
+            };
+            let (va, vb) = (vec(2 * pair), vec(2 * pair + 1));
+            if high {
+                for l in 0..4 {
+                    sh[l] = x(sh[l], mul(va[l], vb[l]));
+                }
+            }
+            let (a01, b01) = (x(va[0], va[1]), x(vb[0], vb[1]));
+            let (a23, b23) = (x(va[2], va[3]), x(vb[2], vb[3]));
+            sl[0] = x(sl[0], mul(a01, b01));
+            sl[1] = x(sl[1], mul(a23, b23));
+            sl[4] = x(sl[4], mul(x(a01, a23), x(b01, b23)));
+            sl[2] = x(sl[2], mul(x(va[0], va[2]), x(vb[0], vb[2])));
+            sl[3] = x(sl[3], mul(x(va[1], va[3]), x(vb[1], vb[3])));
+        }
+        if high {
+            for l in 0..4 {
+                acc[hb + l].0[H] = sh[l];
+            }
+        }
+        for l in 0..4 {
+            acc[20 + 4 * K + l].0[H] = sl[l];
+        }
+        acc[56 + K].0[H] = sl[4];
     }
 }
