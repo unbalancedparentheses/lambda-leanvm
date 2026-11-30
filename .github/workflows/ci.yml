@@ -78,7 +78,8 @@ jobs:
       # which must still run on runners without AVX-512.
       - name: Keep the target flags off host build scripts
         if: matrix.path == 'avx512' || matrix.path == 'avx2' || matrix.path == 'avx2-gfni'
-        run: echo "CARGO_BUILD_TARGET=$(rustc -vV | sed -n 's/^host: //p')" >> "$GITHUB_ENV"
+        run: |
+          echo "CARGO_BUILD_TARGET=$(rustc -vV | sed -n 's/^host: //p')" >> "$GITHUB_ENV"
       - name: Show CPU and selected code path
         run: |
           if [ "$(uname)" = Darwin ]; then sysctl -n machdep.cpu.brand_string; else lscpu | grep -m1 -E "Model name" || true; fi
