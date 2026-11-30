@@ -1,4 +1,5 @@
-//! Emit `#[cfg(turbo_bus_vertical)]` where Turbo's vectorized Bus GKR (`gkr::vertical`) compiles: x86-64 with
+//! Emit `#[cfg(turbo_bus_vertical)]` where Turbo's vectorized Bus GKR (`gkr::vertical`) compiles: AArch64 with AES and
+//! SHA3 (over NEON, `turbo_bus_emulated`), or x86-64 with
 //! either AVX-512F/BW + VPCLMULQDQ (the real intrinsics) or otherwise AVX2 + PCLMULQDQ, where it runs on the AVX-512 surface
 //! over two YMM registers (`leanvm_cpu_turbo::simd512`), marked `#[cfg(turbo_bus_emulated)]`.
 fn main() {
@@ -9,6 +10,13 @@ fn main() {
     let features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
     let has = |f: &str| features.split(',').any(|x| x == f);
 
+    // Apple Silicon and other AArch64 with AES (`PMULL`) and SHA3 (`EOR3`): the AVX-512 surface over four NEON
+    // registers, as `leanvm-cpu-turbo`'s NEON path (`turbo_neon`) builds it.
+    if arch == "aarch64" && has("aes") && has("sha3") {
+        println!("cargo::rustc-cfg=turbo_bus_vertical");
+        println!("cargo::rustc-cfg=turbo_bus_emulated");
+        return;
+    }
     if arch != "x86_64" {
         return;
     }

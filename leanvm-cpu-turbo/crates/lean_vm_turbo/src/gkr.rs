@@ -451,7 +451,7 @@ pub(crate) fn ef_bus_gkr() -> bool {
     false
 }
 
-pub(crate) const SKIP_IDENTITY: bool = cfg!(target_arch = "x86_64");
+pub(crate) const SKIP_IDENTITY: bool = cfg!(any(target_arch = "x86_64", turbo_bus_vertical));
 
 #[cfg(turbo_bus_vertical)]
 const VERTICAL_ROWS: usize = 1 << 10;
@@ -923,7 +923,29 @@ mod vertical {
         }
     }
 
+    /// `times_x_f64` on NEON: the top bit's mask by an arithmetic shift, no mask registers to emulate.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn times_x_f64(v: __m512i) -> __m512i {
+        unsafe {
+            let top = _mm512_srai_epi64::<63>(v);
+            _mm512_xor_si512(_mm512_slli_epi64::<1>(v), _mm512_and_si512(top, _mm512_set1_epi64(0x1B)))
+        }
+    }
+
+    /// `times_x2_f64` on NEON, as `times_x_f64` there.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn times_x2_f64(v: __m512i) -> __m512i {
+        unsafe {
+            let (m63, m62) = (_mm512_srai_epi64::<63>(v), _mm512_srai_epi64::<63>(_mm512_slli_epi64::<1>(v)));
+            let r = _mm512_xor_si512(_mm512_slli_epi64::<2>(v), _mm512_and_si512(m63, _mm512_set1_epi64(0x36)));
+            _mm512_xor_si512(r, _mm512_and_si512(m62, _mm512_set1_epi64(0x1B)))
+        }
+    }
+
     /// Multiply 8 reduced `F64` qwords by `x = F64(2)` in 3 AVX-512 instructions (0 CLMULs!).
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline(always)]
     fn times_x_f64(v: __m512i) -> __m512i {
         unsafe {
@@ -934,6 +956,7 @@ mod vertical {
     }
 
     /// Multiply 8 reduced `F64` qwords by `x^2 = F64(4)` in 5 AVX-512 instructions (0 CLMULs!).
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline(always)]
     fn times_x2_f64(v: __m512i) -> __m512i {
         unsafe {
@@ -1031,6 +1054,22 @@ mod vertical {
     // SAFETY: two `__m512i`, plain data with no padding.
     unsafe impl primitives::Plain for V128 {}
 
+    /// The XOR of the eight qwords, and of the four 128-bit lanes, word by word on NEON.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn xor_lanes_u64(v: __m512i) -> u64 {
+        let w: [u64; 8] = unsafe { std::mem::transmute(v) };
+        w.iter().fold(0, |a, b| a ^ b)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    fn sum_lanes_u128(v: __m512i) -> u128 {
+        let w: [u64; 8] = unsafe { std::mem::transmute(v) };
+        (0..4).fold(0, |a, i| a ^ (w[2 * i] as u128 | (w[2 * i + 1] as u128) << 64))
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline(always)]
     fn xor_lanes_u64(v: __m512i) -> u64 {
         unsafe {
@@ -1041,6 +1080,7 @@ mod vertical {
         }
     }
 
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline(always)]
     fn sum_lanes_u128(v: __m512i) -> u128 {
         unsafe {
@@ -1685,8 +1725,8 @@ mod vertical {
                             if g + 2 < end {
                                 unsafe {
                                     let pf = groups.as_ptr().add(g + 2).cast::<i8>();
-                                    _mm_prefetch(pf, _MM_HINT_T0);
-                                    _mm_prefetch(pf.add(512), _MM_HINT_T0);
+                                    _mm_prefetch::<_MM_HINT_T0>(pf);
+                                    _mm_prefetch::<_MM_HINT_T0>(pf.add(512));
                                 }
                             }
                             message.add(g, unsafe { groups.get_unchecked(g).assume_init_ref() });
@@ -1700,7 +1740,7 @@ mod vertical {
                         if !advance_covered(ones, &mut cursor, 16 * g, 16 * g + 16) {
                             if g + 2 < end {
                                 unsafe {
-                                    _mm_prefetch(groups.as_ptr().add(g + 2).cast::<i8>(), _MM_HINT_T0);
+                                    _mm_prefetch::<_MM_HINT_T0>(groups.as_ptr().add(g + 2).cast::<i8>());
                                 }
                             }
                             message.add_base(g, unsafe { groups.get_unchecked(g).assume_init_ref() });
@@ -1799,8 +1839,8 @@ mod vertical {
                         if 2 * g + 3 < glen {
                             unsafe {
                                 let pf = groups.as_ptr().add(2 * g + 2).cast::<i8>();
-                                _mm_prefetch(pf, _MM_HINT_T0);
-                                _mm_prefetch(pf.add(1024), _MM_HINT_T0);
+                                _mm_prefetch::<_MM_HINT_T0>(pf);
+                                _mm_prefetch::<_MM_HINT_T0>(pf.add(1024));
                             }
                         }
                         let a: &Group = if 2 * g >= glen
@@ -2369,8 +2409,8 @@ mod vertical {
                         if 2 * p + 3 < glen {
                             unsafe {
                                 let pf = groups.as_ptr().add(2 * p + 2).cast::<i8>();
-                                _mm_prefetch(pf, _MM_HINT_T0);
-                                _mm_prefetch(pf.add(1024), _MM_HINT_T0);
+                                _mm_prefetch::<_MM_HINT_T0>(pf);
+                                _mm_prefetch::<_MM_HINT_T0>(pf.add(1024));
                             }
                         }
                         let ga: &Group = if 2 * p >= glen
@@ -2400,7 +2440,7 @@ mod vertical {
                         }
                         if 2 * p + 3 < glen {
                             unsafe {
-                                _mm_prefetch(groups.as_ptr().add(2 * p + 2).cast::<i8>(), _MM_HINT_T0);
+                                _mm_prefetch::<_MM_HINT_T0>(groups.as_ptr().add(2 * p + 2).cast::<i8>());
                             }
                         }
                         let ga: &BaseGroup = if 2 * p >= glen
@@ -2504,10 +2544,10 @@ mod vertical {
                 if base_g + 7 < glen {
                     unsafe {
                         let pf = groups.as_ptr().add(base_g + 4).cast::<i8>();
-                        _mm_prefetch(pf, _MM_HINT_T0);
-                        _mm_prefetch(pf.add(1024), _MM_HINT_T0);
-                        _mm_prefetch(pf.add(2048), _MM_HINT_T0);
-                        _mm_prefetch(pf.add(3072), _MM_HINT_T0);
+                        _mm_prefetch::<_MM_HINT_T0>(pf);
+                        _mm_prefetch::<_MM_HINT_T0>(pf.add(1024));
+                        _mm_prefetch::<_MM_HINT_T0>(pf.add(2048));
+                        _mm_prefetch::<_MM_HINT_T0>(pf.add(3072));
                     }
                 }
                 let g0 = get(0, cur_in);

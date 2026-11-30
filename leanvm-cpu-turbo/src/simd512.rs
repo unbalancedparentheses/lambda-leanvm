@@ -872,6 +872,50 @@ mod neon {
         }
     }
 
+    /// Each qword shifted right arithmetically by `IMM`: copies of its top bit come in.
+    #[inline(always)]
+    pub unsafe fn _mm512_srai_epi64<const IMM: u32>(a: __m512i) -> __m512i {
+        // SAFETY: NEON is baseline. `SSHL` by a negative register count shifts right arithmetically.
+        unsafe {
+            let n = vdupq_n_s64(-(IMM.min(63) as i64));
+            map(a, |v| vreinterpretq_u64_s64(vshlq_s64(vreinterpretq_s64_u64(v), n)))
+        }
+    }
+
+    /// Each 128-bit lane shifted left by `IMM` bytes, zeros shifted in.
+    #[inline(always)]
+    pub unsafe fn _mm512_bslli_epi128<const IMM: i32>(a: __m512i) -> __m512i {
+        // SAFETY: NEON is baseline.
+        unsafe {
+            let zero = vdupq_n_u64(0);
+            match IMM {
+                0 => a,
+                8 => map(a, |v| vextq_u64::<1>(zero, v)),
+                16.. => _mm512_setzero_si512(),
+                _ => {
+                    let w = words(a);
+                    vector(core::array::from_fn(|i| {
+                        let lane = (w[i & !1] as u128 | (w[i | 1] as u128) << 64) << (8 * IMM as u32);
+                        (lane >> (64 * (i & 1))) as u64
+                    }))
+                }
+            }
+        }
+    }
+
+    /// Bit `i` is the top bit of qword `i`.
+    #[inline(always)]
+    pub unsafe fn _mm512_movepi64_mask(a: __m512i) -> __mmask8 {
+        words(a).iter().enumerate().fold(0, |m, (i, w)| m | ((w >> 63) as u8) << i)
+    }
+
+    /// `a ^ b` in the qwords `k` selects, `src` in the others.
+    #[inline(always)]
+    pub unsafe fn _mm512_mask_xor_epi64(src: __m512i, k: __mmask8, a: __m512i, b: __m512i) -> __m512i {
+        // SAFETY: register-only.
+        unsafe { _mm512_mask_blend_epi64(k, src, _mm512_xor_si512(a, b)) }
+    }
+
     /// Each qword shifted left by `IMM`.
     #[inline(always)]
     pub unsafe fn _mm512_slli_epi64<const IMM: u32>(a: __m512i) -> __m512i {
@@ -1174,6 +1218,21 @@ mod tests {
                 e(&|i| if z[i] & 8 == 0 { x[(z[i] & 7) as usize] } else { y[(z[i] & 7) as usize] })
             );
             assert_eq!(w(_mm512_mask_blend_epi64(0xA5, a, b)), e(&|i| if 0xA5 >> i & 1 == 1 { y[i] } else { x[i] }));
+            #[cfg(any(turbo_avx2, turbo_neon))]
+            {
+                let k = (z[0] & 0xFF) as u8;
+                assert_eq!(w(_mm512_mask_xor_epi64(c, k, a, b)), e(&|i| if k >> i & 1 == 1 { x[i] ^ y[i] } else { z[i] }));
+                assert_eq!(_mm512_movepi64_mask(a), (0..8).fold(0u8, |m, i| m | ((x[i] >> 63) as u8) << i));
+                let lane = |v: [u64; 8], l: usize| v[2 * l] as u128 | (v[2 * l + 1] as u128) << 64;
+                let s8 = w(_mm512_bslli_epi128::<8>(a));
+                let s3 = w(_mm512_bslli_epi128::<3>(a));
+                for l in 0..4 {
+                    assert_eq!(lane(s8, l), lane(x, l) << 64);
+                    assert_eq!(lane(s3, l), lane(x, l) << 24);
+                }
+            }
+            #[cfg(turbo_neon)]
+            assert_eq!(w(_mm512_srai_epi64::<63>(a)), e(&|i| ((x[i] as i64) >> 63) as u64));
             #[cfg(turbo_avx2)]
             {
                 let k = (z[0] & 0xFF) as u8;
