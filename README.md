@@ -25,13 +25,13 @@ We compare against EF's **`experimental_prover`**, its fastest, heavily optimize
 | AMD Ryzen 9 9950X3D (AVX-512) | **1.20×** | **1.16×** | — | — |
 | AMD Ryzen 9 9950X (AVX-512) | **1.17×** | **1.12×** | 1.16×, 1.10× | −26%, −27% |
 | Intel 12th gen and later (AVX2 + GFNI) † | **1.12×** | **1.11×** | 1.09×, 1.08× | −25%, −26% |
-| Intel Skylake-SP / Cascade Lake (AVX-512 without GFNI) † | **1.10×** | **1.06×** | 1.09×, 1.05× | −4%, 0% |
-| AMD Zen 3 (AVX2 + VPCLMULQDQ) † | **1.07×** | **1.08×** | 1.06×, 1.09× | −7%, −6% |
-| Intel Haswell / Skylake (AVX2 + PCLMULQDQ) † | **1.06×** | **1.04×** | 1.08×, 1.08× | −4%, −2% |
-| AMD Zen 2 (AVX2 + PCLMULQDQ) † | **1.05×** | **1.05×** | 1.10×, 1.07× | −4%, 0% |
+| AMD Zen 3 (AVX2 + VPCLMULQDQ) † | **1.10×** | **1.08×** | 1.07×, 1.06× | −25%, −27% |
+| Intel Haswell / Skylake (AVX2 + PCLMULQDQ) † | **1.08×** | **1.06×** | 1.08×, 1.05× | −22%, −23% |
+| AMD Zen 2 (AVX2 + PCLMULQDQ) † | **1.05×** | **1.03×** | 1.08×, 1.09× | −22%, −23% |
+| Intel Skylake-SP / Cascade Lake (AVX-512 without GFNI) † | **1.04×** | **1.02×** | 1.06×, 1.09× | −22%, −24% |
 | Apple M5 Max (NEON), sustained | **1.03×** | **1.02×** | about 1.00× | −3%, +2% |
 
-- **How each was measured:** the median of 10 alternating EF/Turbo warm runs (5 for the Intel 12th gen and Cascade Lake builds). On the 9950X3D it's the median of 3–4 rounds × 8 warm runs. On the Mac it's sustained runs: warm runs 5–16 of each process, 6 rounds, with a 60 s cool-down between processes; its peak RAM is each prover alone in its own process (EF 3.96 vs Turbo 3.86 GiB at rate 1/2, 4.64 vs 4.72 GiB at rate 1/4, 3 rounds each). Per-run ranges are in [`notes/benchmarks.md`](notes/benchmarks.md).
+- **How each was measured:** the median of 10 alternating EF/Turbo warm runs (5 for the † builds; the Zen 3, Haswell, Zen 2 and Cascade Lake ones ran at a load of 5 rising to 15–22, so their speedups carry a few percent of noise, while their peak RAM does not). On the 9950X3D it's the median of 3–4 rounds × 8 warm runs. On the Mac it's sustained runs: warm runs 5–16 of each process, 6 rounds, with a 60 s cool-down between processes; its peak RAM is each prover alone in its own process (EF 3.96 vs Turbo 3.86 GiB at rate 1/2, 4.64 vs 4.72 GiB at rate 1/4, 3 rounds each). Per-run ranges are in [`notes/benchmarks.md`](notes/benchmarks.md).
 - **† These rows ran on the 9950X**, built with each CPU's exact instruction set (`-C target-cpu=` `znver3` plus `+gfni` for Intel 12th gen, `cascadelake`, `znver3`, `haswell`, `znver2`). That is the code those CPUs run, but on this machine's caches and memory; it has not been measured on the CPUs themselves.
 - **Against EF `stable_prover`:** Turbo is about 2.2–2.5× faster on x86.
 - **Running two trees at once** (one per CCD on a 9950X) gives about 1.2–1.3× more throughput than EF.
@@ -68,14 +68,14 @@ A proof spends most of its time in a few phases. Turbo rewrites the inner loops 
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | PCS commit/open and Merkle hashing | Turbo | Turbo (EF's 4-way Keccak) | Turbo (EF's 4-way Keccak) | Turbo | EF's code |
 | NTT | Turbo | EF's code | EF's code | EF's code, fused with Turbo's hashing | EF's code |
-| Keccak GKR, Keccak witness | Turbo | Turbo | EF's code | Turbo GKR (NEON port), EF's witness | EF's code |
+| Keccak GKR, Keccak witness | Turbo | Turbo | Turbo GKR (port of EF's carry-less one), Turbo's checkpointed witness | Turbo GKR (NEON port), EF's witness | EF's code |
 | Bus GKR | Turbo | Turbo | Turbo | EF's code | EF's code |
 | Pipeline | Turbo | Turbo | Turbo | Turbo | Turbo |
 
 - **How the AVX2 paths work:** Turbo's AVX-512 kernels are compiled for AVX2 against [`src/simd512.rs`](leanvm-cpu-turbo/src/simd512.rs), which provides each AVX-512 instruction they use, with the same semantics, over two 256-bit registers. Carry-less multiply uses 256-bit VPCLMULQDQ where the CPU has it, otherwise four 128-bit PCLMULQDQs.
 - **AVX2 safety:** the AVX2 path provides only named AVX2/PCLMULQDQ/GFNI instructions, so no AVX-512 instruction can reach a CPU without it. A disassembly of the AVX2 binaries finds AVX-512 instructions only in EF's Keccak, which checks the CPU at run time before using them.
 - **Any CPU:** where a column says "EF's code", Turbo calls EF's implementation, so it runs and is byte-identical everywhere.
-- **How it's chosen:** `leanvm-cpu-turbo/build.rs` picks the path at build time. AVX-512 needs AVX-512F/BW, GFNI and VPCLMULQDQ; AVX-512 CPUs without them (Skylake-SP, Cascade Lake) take the AVX2 path. The AVX2 path needs AVX2 and PCLMULQDQ, and with GFNI also takes the Keccak GKR and witness. Apple Silicon needs the AES and SHA3 extensions.
+- **How it's chosen:** `leanvm-cpu-turbo/build.rs` picks the path at build time. AVX-512 needs AVX-512F/BW, GFNI and VPCLMULQDQ; AVX-512 CPUs without them (Skylake-SP, Cascade Lake) take the AVX2 path. The AVX2 path needs AVX2 and PCLMULQDQ; with GFNI it takes Turbo's GFNI Keccak GKR, and without it Turbo's port of EF's carry-less Keccak GKR (the same one the NEON path uses). Both read Turbo's checkpointed witness. Apple Silicon needs the AES and SHA3 extensions.
 
 ## Run it
 

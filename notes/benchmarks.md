@@ -1,6 +1,6 @@
 # Benchmarks
 
-EF `experimental_prover` against Turbo, end to end: EF's `aggregation::aggregate` on 1,400 leanXMSS signatures, every proof checked by EF's verifier and compared byte for byte with EF's (`Proof bytes identical`). All runs on 2026-11-30, upstream `repos/leanVM` at `0884f60`, `./scripts/bench.sh --xmss --repeat 10` (the Intel 12th gen and Cascade Lake builds: `./scripts/bench_matrix.py --repeat 5`).
+EF `experimental_prover` against Turbo, end to end: EF's `aggregation::aggregate` on 1,400 leanXMSS signatures, every proof checked by EF's verifier and compared byte for byte with EF's (`Proof bytes identical`). All runs on 2026-11-30, upstream `repos/leanVM` at `0884f60`, `./scripts/bench.sh --xmss --repeat 10` (the Intel 12th gen, Cascade Lake, Zen 3, Haswell and Zen 2 builds: `./scripts/bench_matrix.py --repeat 5`).
 
 How to read the tables:
 
@@ -43,54 +43,60 @@ These ran on the same 9950X, built with `-C target-cpu=` for each CPU's instruct
 
 ### Intel Skylake-SP / Cascade Lake: `cascadelake` (AVX-512 without GFNI or VPCLMULQDQ, so the AVX2 path)
 
-5 warm runs per workload.
+5 warm runs per workload, measured after Turbo took over the Keccak GKR and the checkpointed witness on these CPUs (`628dfd7`, `dbfea12`). The load was 5 at the start and rose to 15–22 during the runs, so the speedups are noisier than the native table; the peak RSS is not. The earlier 1.10× here came from a quieter machine: run side by side at the same load, the build from before these changes measured 1.03× and 1.06× and this one 1.05× twice.
 
 | Workload | EF `experimental` | Turbo | Speedup | Range (n) | Peak RSS (Turbo vs EF) | Proof bytes identical |
 | :--- | ---: | ---: | ---: | :---: | :--- | :---: |
-| `leanXMSS` 1,400 leaf (Rate `1/2`, warm paired) | 819.4 ms | **743.2 ms** | **1.10x** | 1.00-1.14x (5) | — | yes |
-| `leanXMSS` 8->1 Rec (Rate `1/2`, warm) | 744.9 ms | **686.1 ms** | **1.09x** | 0.98-1.13x (5) | — | yes |
-| `leanXMSS` 11,200 tree (Rate `1/2`, est. = 8 x warm leaf + warm rec) | 7.304 s | **6.698 s** | **1.09x** | — | — | yes |
-| `leanXMSS` 1,400 leaf (Rate `1/2`, isolated) | 831.0 ms | **775.1 ms** | **1.07x** | 0.99-1.14x (5) | **3.80 GiB** vs 3.95 GiB (-4%) | yes |
-| `leanXMSS` 1,400 leaf (Rate `1/4`, warm paired) | 909.5 ms | **872.9 ms** | **1.06x** | 1.03-1.08x (5) | — | yes |
-| `leanXMSS` 8->1 Rec (Rate `1/4`, warm) | 657.3 ms | **629.7 ms** | **1.05x** | 1.02-1.12x (5) | — | yes |
-| `leanXMSS` 11,200 tree (Rate `1/4`, est. = 8 x warm leaf + warm rec) | 8.030 s | **7.609 s** | **1.06x** | — | — | yes |
-| `leanXMSS` 1,400 leaf (Rate `1/4`, isolated) | 1004.4 ms | **929.2 ms** | **1.08x** | 1.03-1.10x (5) | **3.08 GiB** vs 3.08 GiB (+0%) | yes |
+| `leanXMSS` 1,400 leaf (Rate `1/2`, warm paired) | 816.4 ms | **780.8 ms** | **1.04x** | 1.03-1.11x (5) | — | yes |
+| `leanXMSS` 8->1 Rec (Rate `1/2`, warm) | 752.4 ms | **688.2 ms** | **1.06x** | 0.91-1.12x (5) | — | yes |
+| `leanXMSS` 11,200 tree (Rate `1/2`, est. = 8 x warm leaf + warm rec) | 7.357 s | **6.982 s** | **1.05x** | — | — | yes |
+| `leanXMSS` 1,400 leaf (Rate `1/2`, isolated) | 895.8 ms | **813.3 ms** | **1.10x** | 1.00-1.18x (5) | **3.07 GiB** vs 3.96 GiB (-22%) | yes |
+| `leanXMSS` 1,400 leaf (Rate `1/4`, warm paired) | 1019.7 ms | **992.0 ms** | **1.02x** | 1.00-1.06x (5) | — | yes |
+| `leanXMSS` 8->1 Rec (Rate `1/4`, warm) | 627.7 ms | **575.6 ms** | **1.09x** | 1.04-1.14x (5) | — | yes |
+| `leanXMSS` 11,200 tree (Rate `1/4`, est. = 8 x warm leaf + warm rec) | 8.783 s | **8.532 s** | **1.03x** | — | — | yes |
+| `leanXMSS` 1,400 leaf (Rate `1/4`, isolated) | 987.2 ms | **966.3 ms** | **1.02x** | 0.93-1.06x (5) | **2.35 GiB** vs 3.08 GiB (-24%) | yes |
 
 ### AMD Zen 3: `znver3` (AVX2, VPCLMULQDQ)
 
+5 warm runs per workload, measured after Turbo took over the Keccak GKR and the checkpointed witness on these CPUs (`628dfd7`, `dbfea12`). The load was 5 at the start and rose to 15–22 during the runs, so the speedups are noisier than the native table; the peak RSS is not.
+
 | Workload | EF `experimental` | Turbo | Speedup | Range (n) | Peak RSS (Turbo vs EF) | Proof bytes identical |
 | :--- | ---: | ---: | ---: | :---: | :--- | :---: |
-| `leanXMSS` 1,400 leaf (Rate `1/2`, warm paired) | 696.6 ms | **648.4 ms** | **1.07x** | 1.04-1.14x (10) | — | yes |
-| `leanXMSS` 8->1 Rec (Rate `1/2`, warm) | 660.1 ms | **620.0 ms** | **1.06x** | 1.01-1.18x (10) | — | yes |
-| `leanXMSS` 11,200 tree (Rate `1/2`, est. = 8 x warm leaf + warm rec) | 6.269 s | **5.816 s** | **1.08x** | — | — | yes |
-| `leanXMSS` 1,400 leaf (Rate `1/2`, isolated) | 734.0 ms | **664.3 ms** | **1.10x** | 0.98-1.15x (10) | **3.81 GiB** vs 4.11 GiB (-7%) | yes |
-| `leanXMSS` 1,400 leaf (Rate `1/4`, warm paired) | 804.2 ms | **754.5 ms** | **1.08x** | 1.03-1.15x (10) | — | yes |
-| `leanXMSS` 8->1 Rec (Rate `1/4`, warm) | 552.2 ms | **506.4 ms** | **1.09x** | 1.05-1.23x (10) | — | yes |
-| `leanXMSS` 11,200 tree (Rate `1/4`, est. = 8 x warm leaf + warm rec) | 7.034 s | **6.545 s** | **1.07x** | — | — | yes |
-| `leanXMSS` 1,400 leaf (Rate `1/4`, isolated) | 801.0 ms | **746.0 ms** | **1.07x** | 1.04-1.13x (10) | **3.08 GiB** vs 3.26 GiB (-6%) | yes |
+| `leanXMSS` 1,400 leaf (Rate `1/2`, warm paired) | 729.5 ms | **672.8 ms** | **1.10x** | 1.08-1.22x (5) | — | yes |
+| `leanXMSS` 8->1 Rec (Rate `1/2`, warm) | 615.9 ms | **579.4 ms** | **1.07x** | 1.03-1.13x (5) | — | yes |
+| `leanXMSS` 11,200 tree (Rate `1/2`, est. = 8 x warm leaf + warm rec) | 6.612 s | **5.938 s** | **1.11x** | — | — | yes |
+| `leanXMSS` 1,400 leaf (Rate `1/2`, isolated) | 736.3 ms | **699.8 ms** | **1.05x** | 1.00-1.15x (5) | **3.08 GiB** vs 4.11 GiB (-25%) | yes |
+| `leanXMSS` 1,400 leaf (Rate `1/4`, warm paired) | 788.1 ms | **726.5 ms** | **1.08x** | 1.03-1.13x (5) | — | yes |
+| `leanXMSS` 8->1 Rec (Rate `1/4`, warm) | 604.3 ms | **567.6 ms** | **1.06x** | 1.02-1.16x (5) | — | yes |
+| `leanXMSS` 11,200 tree (Rate `1/4`, est. = 8 x warm leaf + warm rec) | 6.881 s | **6.381 s** | **1.08x** | — | — | yes |
+| `leanXMSS` 1,400 leaf (Rate `1/4`, isolated) | 886.4 ms | **823.6 ms** | **1.08x** | 0.96-1.16x (5) | **2.37 GiB** vs 3.25 GiB (-27%) | yes |
 
 ### Intel Haswell / Skylake: `haswell` (AVX2, PCLMULQDQ)
 
+5 warm runs per workload, measured after Turbo took over the Keccak GKR and the checkpointed witness on these CPUs (`628dfd7`, `dbfea12`). The load was 5 at the start and rose to 15–22 during the runs, so the speedups are noisier than the native table; the peak RSS is not.
+
 | Workload | EF `experimental` | Turbo | Speedup | Range (n) | Peak RSS (Turbo vs EF) | Proof bytes identical |
 | :--- | ---: | ---: | ---: | :---: | :--- | :---: |
-| `leanXMSS` 1,400 leaf (Rate `1/2`, warm paired) | 805.2 ms | **763.0 ms** | **1.06x** | 1.01-1.42x (10) | — | yes |
-| `leanXMSS` 8->1 Rec (Rate `1/2`, warm) | 688.1 ms | **647.3 ms** | **1.08x** | 1.03-1.10x (10) | — | yes |
-| `leanXMSS` 11,200 tree (Rate `1/2`, est. = 8 x warm leaf + warm rec) | 7.323 s | **6.754 s** | **1.08x** | — | — | yes |
-| `leanXMSS` 1,400 leaf (Rate `1/2`, isolated) | 796.9 ms | **775.0 ms** | **1.03x** | 0.97-1.12x (10) | **3.81 GiB** vs 3.98 GiB (-4%) | yes |
-| `leanXMSS` 1,400 leaf (Rate `1/4`, warm paired) | 942.9 ms | **902.1 ms** | **1.04x** | 1.01-1.10x (10) | — | yes |
-| `leanXMSS` 8->1 Rec (Rate `1/4`, warm) | 622.3 ms | **585.4 ms** | **1.08x** | 1.02-1.15x (10) | — | yes |
-| `leanXMSS` 11,200 tree (Rate `1/4`, est. = 8 x warm leaf + warm rec) | 8.170 s | **7.795 s** | **1.05x** | — | — | yes |
-| `leanXMSS` 1,400 leaf (Rate `1/4`, isolated) | 946.4 ms | **903.2 ms** | **1.05x** | 1.02-1.10x (10) | **3.09 GiB** vs 3.15 GiB (-2%) | yes |
+| `leanXMSS` 1,400 leaf (Rate `1/2`, warm paired) | 923.1 ms | **847.4 ms** | **1.08x** | 1.07-1.13x (5) | — | yes |
+| `leanXMSS` 8->1 Rec (Rate `1/2`, warm) | 762.4 ms | **722.5 ms** | **1.08x** | 1.03-1.14x (5) | — | yes |
+| `leanXMSS` 11,200 tree (Rate `1/2`, est. = 8 x warm leaf + warm rec) | 8.177 s | **7.533 s** | **1.09x** | — | — | yes |
+| `leanXMSS` 1,400 leaf (Rate `1/2`, isolated) | 823.1 ms | **772.9 ms** | **1.06x** | 1.02-1.12x (5) | **3.07 GiB** vs 3.96 GiB (-22%) | yes |
+| `leanXMSS` 1,400 leaf (Rate `1/4`, warm paired) | 948.5 ms | **897.2 ms** | **1.06x** | 1.00-1.10x (5) | — | yes |
+| `leanXMSS` 8->1 Rec (Rate `1/4`, warm) | 744.5 ms | **671.0 ms** | **1.05x** | 1.02-1.15x (5) | — | yes |
+| `leanXMSS` 11,200 tree (Rate `1/4`, est. = 8 x warm leaf + warm rec) | 8.336 s | **7.878 s** | **1.06x** | — | — | yes |
+| `leanXMSS` 1,400 leaf (Rate `1/4`, isolated) | 1074.8 ms | **941.1 ms** | **1.14x** | 1.06-1.22x (5) | **2.37 GiB** vs 3.09 GiB (-23%) | yes |
 
 ### AMD Zen 2: `znver2` (AVX2, PCLMULQDQ)
 
+5 warm runs per workload, measured after Turbo took over the Keccak GKR and the checkpointed witness on these CPUs (`628dfd7`, `dbfea12`). The load was 5 at the start and rose to 15–22 during the runs, so the speedups are noisier than the native table; the peak RSS is not.
+
 | Workload | EF `experimental` | Turbo | Speedup | Range (n) | Peak RSS (Turbo vs EF) | Proof bytes identical |
 | :--- | ---: | ---: | ---: | :---: | :--- | :---: |
-| `leanXMSS` 1,400 leaf (Rate `1/2`, warm paired) | 823.3 ms | **781.5 ms** | **1.05x** | 1.00-1.11x (10) | — | yes |
-| `leanXMSS` 8->1 Rec (Rate `1/2`, warm) | 699.5 ms | **636.8 ms** | **1.10x** | 1.06-1.14x (10) | — | yes |
-| `leanXMSS` 11,200 tree (Rate `1/2`, est. = 8 x warm leaf + warm rec) | 7.297 s | **6.916 s** | **1.06x** | — | — | yes |
-| `leanXMSS` 1,400 leaf (Rate `1/2`, isolated) | 801.4 ms | **762.7 ms** | **1.05x** | 1.02-1.10x (10) | **3.81 GiB** vs 3.98 GiB (-4%) | yes |
-| `leanXMSS` 1,400 leaf (Rate `1/4`, warm paired) | 918.3 ms | **875.2 ms** | **1.05x** | 1.01-1.20x (10) | — | yes |
-| `leanXMSS` 8->1 Rec (Rate `1/4`, warm) | 605.9 ms | **563.7 ms** | **1.07x** | 1.04-1.10x (10) | — | yes |
-| `leanXMSS` 11,200 tree (Rate `1/4`, est. = 8 x warm leaf + warm rec) | 8.085 s | **7.621 s** | **1.06x** | — | — | yes |
-| `leanXMSS` 1,400 leaf (Rate `1/4`, isolated) | 925.3 ms | **887.0 ms** | **1.04x** | 0.97-1.09x (10) | **3.09 GiB** vs 3.10 GiB (-0%) | yes |
+| `leanXMSS` 1,400 leaf (Rate `1/2`, warm paired) | 831.5 ms | **784.5 ms** | **1.05x** | 0.99-1.19x (5) | — | yes |
+| `leanXMSS` 8->1 Rec (Rate `1/2`, warm) | 754.7 ms | **697.1 ms** | **1.08x** | 1.05-1.11x (5) | — | yes |
+| `leanXMSS` 11,200 tree (Rate `1/2`, est. = 8 x warm leaf + warm rec) | 7.575 s | **7.055 s** | **1.07x** | — | — | yes |
+| `leanXMSS` 1,400 leaf (Rate `1/2`, isolated) | 831.0 ms | **795.2 ms** | **1.05x** | 1.00-1.08x (5) | **3.08 GiB** vs 3.96 GiB (-22%) | yes |
+| `leanXMSS` 1,400 leaf (Rate `1/4`, warm paired) | 969.0 ms | **943.3 ms** | **1.03x** | 1.01-1.07x (5) | — | yes |
+| `leanXMSS` 8->1 Rec (Rate `1/4`, warm) | 689.1 ms | **612.4 ms** | **1.09x** | 0.96-1.18x (5) | — | yes |
+| `leanXMSS` 11,200 tree (Rate `1/4`, est. = 8 x warm leaf + warm rec) | 8.504 s | **8.188 s** | **1.04x** | — | — | yes |
+| `leanXMSS` 1,400 leaf (Rate `1/4`, isolated) | 1042.1 ms | **995.8 ms** | **1.05x** | 1.00-1.08x (5) | **2.37 GiB** vs 3.08 GiB (-23%) | yes |
