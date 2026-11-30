@@ -24,14 +24,15 @@ We compare against EF's **`experimental_prover`**, its fastest, heavily optimize
 | :--- | :---: | :---: | :---: | :---: |
 | AMD Ryzen 9 9950X3D (AVX-512) | **1.20×** | **1.16×** | — | — |
 | AMD Ryzen 9 9950X (AVX-512) | **1.17×** | **1.12×** | 1.16×, 1.10× | −26%, −27% |
-| Intel 12th gen and later (AVX2 + GFNI) † | **1.09×** | **1.10×** | 1.09×, 1.12× | −25%, −28% |
+| Intel 12th gen and later (AVX2 + GFNI) † | **1.12×** | **1.11×** | 1.09×, 1.08× | −25%, −26% |
+| Intel Skylake-SP / Cascade Lake (AVX-512 without GFNI) † | **1.10×** | **1.06×** | 1.09×, 1.05× | −4%, 0% |
 | AMD Zen 3 (AVX2 + VPCLMULQDQ) † | **1.07×** | **1.08×** | 1.06×, 1.09× | −7%, −6% |
 | Intel Haswell / Skylake (AVX2 + PCLMULQDQ) † | **1.06×** | **1.04×** | 1.08×, 1.08× | −4%, −2% |
 | AMD Zen 2 (AVX2 + PCLMULQDQ) † | **1.05×** | **1.05×** | 1.10×, 1.07× | −4%, 0% |
 | Apple M5 Max (NEON), sustained | **1.03×** | **1.02×** | about 1.00× | — |
 
-- **How each was measured:** the median of 10 alternating EF/Turbo warm runs. On the 9950X3D it's the median of 3–4 rounds × 8 warm runs. On the Mac it's sustained runs: warm runs 5–16 of each process, 6 rounds, with a 60 s cool-down between processes. Per-run ranges are in [`notes/benchmarks.md`](notes/benchmarks.md).
-- **† These rows ran on the 9950X**, built with each CPU's exact instruction set (`-C target-cpu=` `znver3` plus `+gfni` for Intel 12th gen, `znver3`, `haswell`, `znver2`). That is the code those CPUs run, but on this machine's caches and memory; it has not been measured on the CPUs themselves.
+- **How each was measured:** the median of 10 alternating EF/Turbo warm runs (5 for the Intel 12th gen and Cascade Lake builds). On the 9950X3D it's the median of 3–4 rounds × 8 warm runs. On the Mac it's sustained runs: warm runs 5–16 of each process, 6 rounds, with a 60 s cool-down between processes. Per-run ranges are in [`notes/benchmarks.md`](notes/benchmarks.md).
+- **† These rows ran on the 9950X**, built with each CPU's exact instruction set (`-C target-cpu=` `znver3` plus `+gfni` for Intel 12th gen, `cascadelake`, `znver3`, `haswell`, `znver2`). That is the code those CPUs run, but on this machine's caches and memory; it has not been measured on the CPUs themselves.
 - **Against EF `stable_prover`:** Turbo is about 2.2–2.5× faster on x86.
 - **Running two trees at once** (one per CCD on a 9950X) gives about 1.2–1.3× more throughput than EF.
 - **The Mac** is a MacBook Pro, which hits its power limit within seconds of sustained proving. From then on what counts is the work per proof, and on NEON Turbo's Keccak GKR does the same work as EF's.

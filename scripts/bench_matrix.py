@@ -166,7 +166,7 @@ def main() -> int:
     targets = [t for t in TARGETS if x86 or t[0] == "native"]
     if args.list:
         for name, flags, label in targets:
-            print(f"{name:9} {flags:50} {label or 'this machine'} [{code_path(flags)}]")
+            print(f"{name:11} {flags:50} {label or 'this machine'} [{code_path(flags)}]")
         return 0
     if args.targets:
         wanted = args.targets.split(",")
