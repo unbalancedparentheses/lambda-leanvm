@@ -26,15 +26,15 @@ Measured 2026-11-29: median of 3–4 alternating EF/Turbo rounds × 8 warm runs,
 | :--- | :---: | ---: | ---: | ---: | :---: |
 | AMD Ryzen 9 9950X3D (x86, AVX-512) | 1/2 | 1.111 s | 0.551 s | **0.460 s** | **1.20× faster** |
 | AMD Ryzen 9 9950X3D (x86, AVX-512) | 1/4 | 1.457 s | 0.650 s | **0.562 s** | **1.16× faster** |
-| Apple M5 Max (ARM, NEON) | 1/2 | — | 0.743 s | **0.740 s** | **same speed** |
-| Apple M5 Max (ARM, NEON) | 1/4 | — | 0.976 s | **0.974 s** | **same speed** |
+| Apple M5 Max (ARM, NEON), sustained | 1/2 | — | 0.738 s | **0.718 s** | **1.03× faster** |
+| Apple M5 Max (ARM, NEON), sustained | 1/4 | — | 0.960 s | **0.939 s** | **1.02× faster** |
 
 - **Against EF `stable`:** Turbo is about 2.2–2.5× faster on x86.
 - **Memory:** Turbo uses about 26–28% less peak RAM on x86.
 
 Earlier, longer runs on a Ryzen 9 9950X, including multi-worker pipelines, are in [`notes/live-cpu-benchmark-9950x.md`](notes/live-cpu-benchmark-9950x.md) and [`notes/milestones/`](notes/milestones/).
 
-**Why the Mac shows a tie:** the M5 Max here is a MacBook Pro, and sustained proving hits its power limit within a few seconds. On a cool chip Turbo's first warm run is 10–15% faster than EF's (618–670 ms vs 712–723 ms), but once the chip throttles both provers settle at the same ~775 ms. Under a power limit what counts is energy per proof, not parallelism, so that is where the Mac work goes next. An earlier Mac measurement of 1.10–1.14× most likely caught EF throttled and Turbo cool; it does not hold up in sustained runs, so it is withdrawn.
+**Why the Mac gains so little:** the M5 Max here is a MacBook Pro, and sustained proving hits its power limit within a few seconds. The Mac rows are therefore sustained numbers: the median of warm runs 5–16 of a 16-run process, 6 alternating EF/Turbo rounds with a 60 s cool-down before each process. On a cool chip Turbo's first warm run is 10–15% faster than EF's, but once the chip throttles what counts is the work per proof, and on NEON Turbo's Keccak GKR does EF's work (the kernels are at their PMULL and Keccak-latency bounds). Turbo's sustained lead comes from removing work and serial stretches around them. 8→1 recursion is a tie (Turbo 0.98–1.01× EF): its larger Bus phase runs at EF's speed. An earlier Mac measurement of 1.10–1.14× most likely caught EF throttled and Turbo cool; it does not hold up in sustained runs, so it is withdrawn.
 
 ## How it gets faster
 
@@ -42,7 +42,7 @@ A proof spends most of its time in a few phases. Turbo rewrites the inner loops 
 
 ### 1. Merkle hashing and NTT (PCS commit)
 - **x86:** 8 Keccak permutations at once in AVX-512 registers, with no register spills. Leaf hashers are specialized for the exact leaf sizes leanVM uses. The NTT is fused with the hashing.
-- **Mac:** 3 Keccak permutations at once on the fast cores (2 in NEON registers using ARM's SHA3 instructions, 1 on the scalar units, which would otherwise sit idle). The efficiency cores run 2 at a time. The NTT is EF's, because Apple's memory bandwidth makes a separate hashing pass cheap.
+- **Mac:** 3 Keccak permutations at once on the fast cores (2 in NEON registers using ARM's SHA3 instructions, 1 on the scalar units, which would otherwise sit idle). The efficiency cores run 2 at a time. The NTT is EF's own, compiled into Turbo from EF's unchanged sources so that Turbo's leaf hashing runs inside its deep pass, while the rows are in cache (EF keeps that entry point private). The committed Keccak states are built on the same NEON permutation (14 → 3.5 ms).
 
 ### 2. Keccak GKR (the largest phase)
 - **x86:** register-resident kernels, GFNI byte-matrix instructions, and a char-2 identity that saves 20% of the multiplications in one sum.
@@ -66,7 +66,7 @@ A proof spends most of its time in a few phases. Turbo rewrites the inner loops 
 | Part of the prover | x86 with AVX-512 | Apple Silicon | Other CPUs (AVX2, Intel Mac) |
 | :--- | :---: | :---: | :---: |
 | PCS commit/open and Merkle hashing | Turbo | Turbo | EF's code |
-| NTT | Turbo | EF's code | EF's code |
+| NTT | Turbo | EF's code, fused with Turbo's hashing | EF's code |
 | Keccak GKR | Turbo | Turbo (NEON port) | EF's code |
 | Keccak witness, Bus GKR | Turbo | EF's code | EF's code |
 | Pipeline | Turbo | Turbo | Turbo |
@@ -80,6 +80,9 @@ A proof spends most of its time in a few phases. Turbo rewrites the inner loops 
 - **More Keccak states per core:** spills registers.
 - **Hybrid hashing on the efficiency cores:** slower.
 - **Porting the x86 witness and Bus GKR code:** EF already runs those phases fast on the Mac.
+- **EF's whole PCS (commit + open) in place of Turbo's:** ties at rate 1/2, 2–5% slower at rate 1/4 (EF's commit allocates its codeword each proof).
+- **EF's Keccak GKR in place of the NEON port, or 2-way Keccak only on the fast cores:** no sustained difference beyond noise.
+- **Splitting SHA3 instructions (`BCAX` → `BIC`+`EOR`, `XAR` → `EOR`+`SHL`+`SRI`):** no change; the NEON Keccak is latency-bound, about 57 ns a state either way.
 
 ## Run it
 

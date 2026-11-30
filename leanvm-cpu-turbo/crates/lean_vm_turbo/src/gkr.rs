@@ -479,6 +479,26 @@ fn quartic_summand(lines: [[F128; 2]; 4], equality: F128) -> [F128Unreduced; 5] 
     [c0 ^ at_one, cross_even ^ c0 ^ c4 ^ middle, cross_high ^ middle ^ c4, c4, c0]
 }
 
+/// The base values as extension ones, converted across the pool: a count tree's first layer is millions of
+/// values, too many for the dispatching thread alone.
+#[cfg(not(all(
+    target_arch = "x86_64",
+    target_feature = "avx512f",
+    target_feature = "avx512bw",
+    target_feature = "vpclmulqdq"
+)))]
+fn base_to_ext(v: &[F64]) -> Vec<F128> {
+    const CHUNK: usize = 1 << 14;
+    let mut out = primitives::uninit_vec::<F128>(v.len());
+    parallel::chunks_mut(&mut out, CHUNK, |i, dst| {
+        for (dst, &x) in dst.iter_mut().zip(&v[i * CHUNK..]) {
+            dst.write(F128::from(x));
+        }
+    });
+    // SAFETY: the chunks tile `out`, and each wrote every one of its entries.
+    unsafe { primitives::assume_init_vec(out) }
+}
+
 fn coarsen(ones: &[Range<usize>], shift: usize) -> Vec<Range<usize>> {
     ones.iter()
         .map(|r| r.start.div_ceil(1 << shift)..r.end >> shift)
@@ -618,7 +638,7 @@ impl QuaternaryLayerState {
                     target_feature = "avx512bw",
                     target_feature = "vpclmulqdq"
                 )))]
-                (v.into_iter().map(F128::from).collect(), None)
+                (base_to_ext(&v), None)
             }
             #[cfg(all(
                 target_arch = "x86_64",
