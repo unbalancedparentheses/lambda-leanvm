@@ -24,8 +24,8 @@ Measured 2026-11-29: median of 3–4 alternating EF/Turbo rounds × 8 warm runs,
 
 | Machine | Rate | EF `stable` | EF `experimental` | **Turbo** | **Turbo vs `experimental`** |
 | :--- | :---: | ---: | ---: | ---: | :---: |
-| AMD Ryzen 9 9950X3D (x86, AVX-512) | 1/2 | 1.111 s | 0.558 s | **0.471 s** | **1.18× faster** |
-| AMD Ryzen 9 9950X3D (x86, AVX-512) | 1/4 | 1.457 s | 0.667 s | **0.583 s** | **1.14× faster** |
+| AMD Ryzen 9 9950X3D (x86, AVX-512) | 1/2 | 1.111 s | 0.551 s | **0.460 s** | **1.20× faster** |
+| AMD Ryzen 9 9950X3D (x86, AVX-512) | 1/4 | 1.457 s | 0.650 s | **0.562 s** | **1.16× faster** |
 | Apple M5 Max (ARM, NEON) | 1/2 | — | 0.743 s | **0.740 s** | **same speed** |
 | Apple M5 Max (ARM, NEON) | 1/4 | — | 0.976 s | **0.974 s** | **same speed** |
 
