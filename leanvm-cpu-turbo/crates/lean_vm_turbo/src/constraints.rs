@@ -235,6 +235,12 @@ fn expand(form: &Form, cols: &[&[F64]], eqr: &[F128], half: usize) -> (State, [F
         let acc = {
             let (v_lo, v_hi) = state_v.split_at_mut(blocks * v_width);
             let (l_lo, l_hi) = state_l.split_at_mut(blocks * n_groups);
+            // Taken from the unique borrows, before the parallel section: each task writes
+            // its own blocks' disjoint ranges through these. A pointer made inside the
+            // closure with `as_ptr()` would come from a shared reborrow, and writing
+            // through it is undefined behaviour.
+            let l_lo_ptr = parallel::SendPtr(l_lo.as_mut_ptr());
+            let l_hi_ptr = parallel::SendPtr(l_hi.as_mut_ptr());
             parallel::map_reduce_chunks_mut(
                 [v_lo, v_hi],
                 [TASK_BLOCKS * v_width; 2],
@@ -244,8 +250,6 @@ fn expand(form: &Form, cols: &[&[F64]], eqr: &[F128], half: usize) -> (State, [F
                     let st_v = stream_v.then(primitives::stream::Stream::new);
                     let st_l = stream_l.then(primitives::stream::Stream::new);
                     let b_range = task_blocks(t, blocks, TASK_BLOCKS);
-                    let l_lo_ptr = parallel::SendPtr(l_lo.as_ptr() as *mut MaybeUninit<F64x8>);
-                    let l_hi_ptr = parallel::SendPtr(l_hi.as_ptr() as *mut MaybeUninit<F64x8>);
                     let rows = b_range.clone().map(|b| 8 * b);
                     for &c in &form.used {
                         for (v, i) in vals.chunks_exact_mut(2 * n).zip(rows.clone()) {
