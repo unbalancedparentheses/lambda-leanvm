@@ -34,10 +34,13 @@ pub mod simd512;
 
 #[cfg(any(turbo_avx512, turbo_avx2_gfni))]
 pub mod gkr_turbo;
-#[cfg(all(not(turbo_avx512), target_arch = "aarch64", target_feature = "aes"))]
+#[cfg(any(
+    all(not(turbo_avx512), target_arch = "aarch64", target_feature = "aes"),
+    all(turbo_avx2, not(turbo_avx2_gfni))
+))]
 #[path = "gkr_neon.rs"]
 pub mod gkr_turbo;
-#[cfg(not(any(turbo_avx512, turbo_avx2_gfni, all(target_arch = "aarch64", target_feature = "aes"))))]
+#[cfg(not(any(turbo_avx512, turbo_avx2, all(target_arch = "aarch64", target_feature = "aes"))))]
 #[path = "gkr_portable.rs"]
 pub mod gkr_turbo;
 

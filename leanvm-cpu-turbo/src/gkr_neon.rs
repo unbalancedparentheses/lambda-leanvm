@@ -1,4 +1,4 @@
-//! aarch64 (NEON + PMULL) Keccak GKR prover: the layers and openings of EF's
+//! aarch64 (NEON + PMULL) and x86 AVX2 + PCLMULQDQ without GFNI Keccak GKR prover: the layers and openings of EF's
 //! `experimental_keccak_gkr` `Witness::prove`, rebuilt here so its phases can be reworked for
 //! Apple Silicon while the transcript stays byte for byte EF's.
 //!
@@ -22,6 +22,17 @@ mod basis;
 mod open;
 #[path = "gkr_neon/power.rs"]
 mod power;
+#[cfg(target_arch = "x86_64")]
+#[path = "gkr_neon/clmul.rs"]
+mod clmul;
+#[cfg(target_arch = "x86_64")]
+#[path = "gkr_neon/skip_clmul.rs"]
+mod skip_clmul;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use skip_clmul::SkipBlock;
+#[cfg(target_arch = "x86_64")]
+#[path = "gkr_neon/table_maps.rs"]
+mod table_maps;
 #[path = "gkr_neon/protocol.rs"]
 mod protocol;
 #[path = "gkr_neon/prover.rs"]
@@ -82,6 +93,7 @@ fn mixed_points() -> [usize; MIXED] {
     })
 }
 
+#[cfg(target_arch = "aarch64")]
 /// EF's generic `SkipBlock` (`skip_row` over every row and slice of a block), on EF's NEON kernels.
 pub(crate) struct SkipBlock<'a> {
     acc: Box<keccak_gkr::kernels::SkipAcc>,
@@ -89,6 +101,7 @@ pub(crate) struct SkipBlock<'a> {
     weights: &'a [[u64; 2]],
 }
 
+#[cfg(target_arch = "aarch64")]
 impl<'a> SkipBlock<'a> {
     pub fn new(weights: &'a [[u64; 2]]) -> Box<Self> {
         Box::new(Self {
@@ -117,6 +130,7 @@ impl<'a> SkipBlock<'a> {
 }
 
 /// Transpose a 64 by 64 bit matrix (EF's NEON form): bit `c` of row `r` becomes bit `r` of row `c`.
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 fn transpose64(a: &mut [u64; 64]) {
     use core::arch::aarch64::*;
@@ -155,6 +169,80 @@ fn transpose64(a: &mut [u64; 64]) {
         }
         for (i, x) in v.iter().enumerate() {
             vst1q_u64(a.as_mut_ptr().add(2 * i), *x);
+        }
+    }
+}
+
+
+/// EF's AVX2 64 by 64 bit transpose: bit `c` of row `r` becomes bit `r` of row `c`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn transpose64(a: &mut [u64; 64]) {
+    // SAFETY: the x86 GKR is built with AVX2.
+    unsafe { avx2::transpose64(a) }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use core::arch::x86_64::*;
+
+    /// A 4 by 4 transpose of words.
+    #[inline(always)]
+    unsafe fn transpose4([a, b, c, d]: [__m256i; 4]) -> [__m256i; 4] {
+        unsafe {
+            let (ab0, ab1) = (_mm256_unpacklo_epi64(a, b), _mm256_unpackhi_epi64(a, b));
+            let (cd0, cd1) = (_mm256_unpacklo_epi64(c, d), _mm256_unpackhi_epi64(c, d));
+            [
+                _mm256_permute2x128_si256::<0x20>(ab0, cd0),
+                _mm256_permute2x128_si256::<0x20>(ab1, cd1),
+                _mm256_permute2x128_si256::<0x31>(ab0, cd0),
+                _mm256_permute2x128_si256::<0x31>(ab1, cd1),
+            ]
+        }
+    }
+
+    /// The portable form's swaps, which commute, with rows `i + 16 l` in lane `l` of register
+    /// `i`: those of `j` below 16 are across registers, a masked swap by shifts, and those of 16
+    /// and 32 within one, a permutation of its 16- and 32-bit fields.
+    #[inline(always)]
+    pub unsafe fn transpose64(a: &mut [u64; 64]) {
+        unsafe {
+            let mut r = [_mm256_setzero_si256(); 16];
+            for m in 0..4 {
+                let rows = std::array::from_fn(|l| _mm256_loadu_si256(a.as_ptr().add(4 * m + 16 * l).cast()));
+                r[4 * m..][..4].copy_from_slice(&transpose4(rows));
+            }
+            macro_rules! swap {
+                ($j:expr, $mask:expr) => {
+                    let mask = _mm256_set1_epi64x($mask);
+                    for i in (0..16).filter(|i| i & $j == 0) {
+                        let t = _mm256_and_si256(
+                            _mm256_xor_si256(_mm256_srli_epi64::<$j>(r[i]), r[i + $j]),
+                            mask,
+                        );
+                        r[i + $j] = _mm256_xor_si256(r[i + $j], t);
+                        r[i] = _mm256_xor_si256(r[i], _mm256_slli_epi64::<$j>(t));
+                    }
+                };
+            }
+            swap!(8, 0x00ff_00ff_00ff_00ff);
+            swap!(4, 0x0f0f_0f0f_0f0f_0f0f);
+            swap!(2, 0x3333_3333_3333_3333);
+            swap!(1, 0x5555_5555_5555_5555);
+            // Rows `k` and `k + 32` trade the high half of the one for the low half of the other,
+            // and rows `k` and `k + 16` the same of each 32-bit field.
+            let halves = _mm256_setr_epi32(0, 4, 2, 6, 1, 5, 3, 7);
+            let fields =
+                _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 8, 9, 4, 5, 12, 13, 2, 3, 10, 11, 6, 7, 14, 15));
+            for x in &mut r {
+                *x = _mm256_shuffle_epi8(_mm256_permutevar8x32_epi32(*x, halves), fields);
+            }
+            for m in 0..4 {
+                let rows = transpose4(r[4 * m..][..4].try_into().unwrap());
+                for (l, row) in rows.into_iter().enumerate() {
+                    _mm256_storeu_si256(a.as_mut_ptr().add(4 * m + 16 * l).cast(), row);
+                }
+            }
         }
     }
 }

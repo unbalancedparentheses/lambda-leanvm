@@ -20,6 +20,14 @@ pub type Element = [u64; 2];
 macro_rules! row_kernel {
     ($width:expr, $kernel:ident($($arg:expr),*), $portable:expr) => {
         cfg_select! {
+            all(target_arch = "x86_64", target_feature = "avx2", target_feature = "pclmulqdq") => {
+                if $width.is_multiple_of(x86::STEP) {
+                    // SAFETY: the features are enabled at compile time, and the caller bounds every row.
+                    unsafe { x86::$kernel($($arg),*) }
+                } else {
+                    $portable
+                }
+            }
             all(target_arch = "aarch64", target_feature = "aes") => {
                 if $width.is_multiple_of(2) {
                     // SAFETY: the feature is enabled at compile time, and the caller bounds every row.
@@ -279,6 +287,161 @@ pub fn get(row: &[u64], width: usize, j: usize) -> Element {
 pub fn set(row: &mut [u64], width: usize, j: usize, value: &Element) {
     for k in 0..2 {
         row[k * width + j] = value[k];
+    }
+}
+
+/// The x86 kernels on a register of `Vector` lanes, two entries to a lane.
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "pclmulqdq"))]
+mod x86 {
+    use super::*;
+    use super::super::clmul::{V, Vector};
+
+    /// Entries to a register.
+    pub const STEP: usize = 2 * V::N;
+
+    #[inline(always)]
+    unsafe fn load2(row: &[u64], width: usize, j: usize) -> [V; 2] {
+        unsafe { std::array::from_fn(|k| V::load(row.as_ptr().add(k * width + j))) }
+    }
+
+    #[inline(always)]
+    unsafe fn store2(row: &mut [u64], width: usize, j: usize, value: [V; 2]) {
+        for (k, v) in value.into_iter().enumerate() {
+            unsafe { V::store(row.as_mut_ptr().add(k * width + j), v) };
+        }
+    }
+
+    #[inline(always)]
+    fn xor2(a: &[V; 2], b: &[V; 2]) -> [V; 2] {
+        std::array::from_fn(|k| a[k].xor(b[k]))
+    }
+
+    /// The products of the entries, as partial sums by word offset: `out[half][s]` holds the
+    /// 128-bit sum of `a[i] * b[k]` over `i + k = s`, for the even or the odd entries. Karatsuba's
+    /// three products where the schoolbook takes four.
+    #[inline(always)]
+    fn partial(a: &[V; 2], b: &[V; 2]) -> [[V; 3]; 2] {
+        let product = |x: V, y: V| [x.clmul::<0x00>(y), x.clmul::<0x11>(y)];
+        let (p0, p1, m) = (
+            product(a[0], b[0]),
+            product(a[1], b[1]),
+            product(a[0].xor(a[1]), b[0].xor(b[1])),
+        );
+        std::array::from_fn(|h| [p0[h], m[h].xor(p0[h]).xor(p1[h]), p1[h]])
+    }
+
+    /// Word `w` of a product from its partial sums by offset, in the low word of each lane.
+    #[inline(always)]
+    fn word(sums: &[V; 3], w: usize) -> V {
+        let low = if w < 3 { sums[w] } else { V::zero() };
+        let high = if w > 0 { sums[w - 1].high() } else { V::zero() };
+        low.xor(high)
+    }
+
+    /// [`PowerField::reduce3`] of the polynomials given by their words in the low word of each lane.
+    #[inline(always)]
+    fn reduce3(field: &PowerField, p: &[V; 3]) -> [V; 2] {
+        let q = p[2].xor(p[2].clmul::<0x00>(V::splat(field.barrett[1])).high());
+        let r: [V; 2] = std::array::from_fn(|k| q.clmul::<0x00>(V::splat(field.modulus[k])));
+        std::array::from_fn(|k| word(&[r[0], r[1], V::zero()], k).xor(p[k]))
+    }
+
+    /// `sums += a * c`, for the entries of `a` and the elements `c` whose split constants are `split`
+    /// ([`PowerField::split`]): word `k` of an entry times constant `k`, summed by word offset for the even and
+    /// the odd entries.
+    #[inline(always)]
+    fn add_split(sums: &mut [[V; 3]; 2], a: &[V; 2], split: &[[V; 2]; 2]) {
+        for (a, c) in a.iter().zip(split) {
+            for (m, &c) in c.iter().enumerate() {
+                sums[0][m] = sums[0][m].xor(a.clmul::<0x00>(c));
+                sums[1][m] = sums[1][m].xor(a.clmul::<0x11>(c));
+            }
+        }
+    }
+
+    /// The even and the odd entries' reductions, interleaved back.
+    #[inline(always)]
+    fn reduce_pair(field: &PowerField, sums: &[[V; 3]; 2]) -> [V; 2] {
+        let [even, odd] = sums.map(|sums| reduce3(field, &std::array::from_fn(|w| word(&sums, w))));
+        std::array::from_fn(|k| even[k].unpacklo(odd[k]))
+    }
+
+    #[inline(always)]
+    fn mul_split(field: &PowerField, a: &[V; 2], split: &[[V; 2]; 2]) -> [V; 2] {
+        let mut sums = [[V::zero(); 3]; 2];
+        add_split(&mut sums, a, split);
+        reduce_pair(field, &sums)
+    }
+
+    pub unsafe fn quad_sums(
+        field: &PowerField,
+        a: &[u64],
+        c: &[u64],
+        t: [&[u64]; 4],
+        width: usize,
+        run: usize,
+        sources: &[(usize, usize)],
+    ) -> [[u64; 4]; 8] {
+        let mut acc = [[V::zero(); 3]; 8];
+        for (r, &(s1, s2)) in (0..width).step_by(run).zip(sources) {
+            for o in (0..run).step_by(STEP) {
+                // SAFETY: the caller bounds every row and run, `a` at two rows, one to each constant.
+                let (w, c, x, y) = unsafe {
+                    (
+                        [0, 1].map(|k| load2(&a[2 * k * width..], width, r + o)),
+                        load2(c, width, r + o),
+                        t.map(|t| load2(t, width, s1 + o)),
+                        t.map(|t| load2(t, width, s2 + o)),
+                    )
+                };
+                let b = x.map(|x| mul_split(field, &x, &w));
+                for (acc, (b, y)) in acc.iter_mut().zip(quad_terms(b, y, c, |a, b| xor2(&a, &b))) {
+                    let p = partial(&b, &y);
+                    for s in 0..3 {
+                        acc[s] = acc[s].xor(p[0][s].xor(p[1][s]));
+                    }
+                }
+            }
+        }
+        let finish = |acc: [V; 3]| {
+            let mut out = [0u64; 4];
+            for (s, sum) in acc.iter().enumerate() {
+                let sum = sum.sum();
+                out[s] ^= sum as u64;
+                out[s + 1] ^= (sum >> 64) as u64;
+            }
+            out
+        };
+        acc.map(finish)
+    }
+
+    pub unsafe fn reduce_row(field: &PowerField, dst: &mut [u64], wide: &[u64], width: usize) {
+        for j in (0..width).step_by(STEP) {
+            let w: [V; 3] = std::array::from_fn(|k| unsafe { V::load(wide.as_ptr().add(k * width + j)) });
+            let [even, odd] = [0, 1].map(|half| {
+                let at = |x: V| if half == 0 { x } else { x.high() };
+                reduce3(field, &w.map(at))
+            });
+            unsafe { store2(dst, width, j, std::array::from_fn(|k| even[k].unpacklo(odd[k]))) };
+        }
+    }
+
+    pub unsafe fn fold_row<const N: usize>(
+        field: &PowerField,
+        dst: &mut [u64],
+        lo: &[u64],
+        others: [(&[u64], &Element); N],
+        width: usize,
+    ) {
+        let others = others.map(|(row, weight)| (row, field.split(weight).map(|c| c.map(V::splat))));
+        for j in (0..width).step_by(STEP) {
+            let l = unsafe { load2(lo, width, j) };
+            let mut sums = [[V::zero(); 3]; 2];
+            for (row, split) in &others {
+                add_split(&mut sums, &xor2(&l, &unsafe { load2(row, width, j) }), split);
+            }
+            unsafe { store2(dst, width, j, xor2(&l, &reduce_pair(field, &sums))) };
+        }
     }
 }
 

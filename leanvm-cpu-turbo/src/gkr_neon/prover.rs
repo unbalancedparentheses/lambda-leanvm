@@ -40,6 +40,9 @@ pub(crate) const PAYLOAD_BITS: usize = 48 * PACKS;
 /// The packs of a part of a block position, and the words of their products: with AVX2 the whole
 /// position, three registers with AVX-512 and six without; elsewhere a quarter, a block's worth of
 /// which stays in cache.
+#[cfg(target_arch = "x86_64")]
+const PART: usize = PACKS;
+#[cfg(not(target_arch = "x86_64"))]
 const PART: usize = 8;
 const PART_WORDS: usize = 48 * PART / 64;
 // `pack` reads four products to three words and `add` XORs whole vectors, so `PART` divides by four
@@ -51,7 +54,8 @@ const _: () = assert!(PART_WORDS.is_multiple_of(2));
 /// The products of a part of a block position's packs, 48 bits each, grouped while every digit
 /// of the weights groups the block's positions.
 #[derive(Clone, Copy)]
-#[repr(C, align(16))]
+#[cfg_attr(target_arch = "x86_64", repr(C, align(32)))]
+#[cfg_attr(not(target_arch = "x86_64"), repr(C, align(16)))]
 struct Part([u64; PART_WORDS]);
 
 impl Part {
@@ -69,6 +73,7 @@ impl Part {
 
     /// The sum of `payloads` at `positions`, in registers, two payloads an `EOR3`: half the dependent XORs
     /// of adding them one by one.
+    #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     fn sum(payloads: &[Part; BITS], positions: &[u16]) -> Self {
         const VECTORS: usize = PART_WORDS / 2;
@@ -96,6 +101,44 @@ impl Part {
         }
     }
 
+    /// The sum of `payloads` at `positions`, in registers.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn sum(payloads: &[Part; BITS], positions: &[u16]) -> Self {
+        const VECTORS: usize = PART_WORDS / 4;
+        // SAFETY: parts are `PART_WORDS` words, `positions` are positions, and the x86 GKR is built with AVX2.
+        unsafe {
+            use core::arch::x86_64::*;
+            let at = |p: u16, i: usize| _mm256_load_si256(payloads.get_unchecked(p as usize).0.as_ptr().add(4 * i).cast());
+            let mut acc = [_mm256_setzero_si256(); VECTORS];
+            for &p in positions {
+                for (i, acc) in acc.iter_mut().enumerate() {
+                    *acc = _mm256_xor_si256(*acc, at(p, i));
+                }
+            }
+            let mut out = Self::ZERO;
+            for (i, acc) in acc.iter().enumerate() {
+                _mm256_store_si256(out.0.as_mut_ptr().add(4 * i).cast(), *acc);
+            }
+            out
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn add(&mut self, other: &Self) {
+        // SAFETY: both parts are `PART_WORDS` words aligned to 32, and the x86 GKR is built with AVX2.
+        unsafe {
+            use core::arch::x86_64::*;
+            let (dst, src) = (self.0.as_mut_ptr(), other.0.as_ptr());
+            for i in (0..PART_WORDS).step_by(4) {
+                let (d, s) = (dst.add(i).cast::<__m256i>(), src.add(i).cast::<__m256i>());
+                _mm256_store_si256(d, _mm256_xor_si256(_mm256_load_si256(d), _mm256_load_si256(s)));
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     fn add(&mut self, other: &Self) {
         // Left to itself, the compiler XORs the words in general registers.
@@ -376,25 +419,37 @@ impl Layer<'_> {
         let field = round.field;
         let fold: Vec<Element> = eq_table(challenges).iter().map(|&e| field.to_poly(e)).collect();
         let fold: [[u64; GROUP]; 2] = std::array::from_fn(|k| std::array::from_fn(|q| fold[q][k]));
+        #[cfg(target_arch = "x86_64")]
+        let row_maps = super::table_maps::RowMaps::new(field, &fold);
         // Rows of segments that do not exist are zero, and so is their product.
         table[self.rounds.len() * layout.live * ROW..layout.len() * ROW].fill(MaybeUninit::new(0));
         pads[self.rounds.len() * ROW..].fill(0);
-        let scratch = || vec![0u64; 6 * BITS];
+        // The byte-map rows (x86) need no wide scratch.
+        let scratch = || vec![0u64; if cfg!(target_arch = "x86_64") { 0 } else { 6 * BITS }];
         // A block's rows: both groups', or the padding block's one.
         let build = |wide: &mut Vec<u64>, block: &[u64], rows: &mut [u64]| {
             let halves = rows.len() / ROW;
-            // Both groups' unreduced sums, three words each and laid out by word, then reduced.
-            for j in 0..BITS {
-                let sums = keccak_gkr::kernels::fold_groups(&embed(words(block, j)), &fold);
-                for (wide, sum) in wide.as_chunks_mut::<{ 3 * BITS }>().0[..halves].iter_mut().zip(&sums) {
-                    let sum: [u64; 3] = super::basis::carry(sum);
-                    for (k, &word) in sum.iter().enumerate() {
-                        wide[k * BITS + j] = word;
+            #[cfg(target_arch = "x86_64")]
+            {
+                // Each group's value by byte maps (`table_maps`), as EF's x86 prover does.
+                let _ = wide;
+                row_maps.rows(block, rows, halves);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                // Both groups' unreduced sums, three words each and laid out by word, then reduced.
+                for j in 0..BITS {
+                    let sums = keccak_gkr::kernels::fold_groups(&embed(words(block, j)), &fold);
+                    for (wide, sum) in wide.as_chunks_mut::<{ 3 * BITS }>().0[..halves].iter_mut().zip(&sums) {
+                        let sum: [u64; 3] = super::basis::carry(sum);
+                        for (k, &word) in sum.iter().enumerate() {
+                            wide[k * BITS + j] = word;
+                        }
                     }
                 }
-            }
-            for (t, wide) in rows.as_chunks_mut::<ROW>().0.iter_mut().zip(wide.as_chunks::<{ 3 * BITS }>().0) {
-                field.reduce_row(t, wide, BITS);
+                for (t, wide) in rows.as_chunks_mut::<ROW>().0.iter_mut().zip(wide.as_chunks::<{ 3 * BITS }>().0) {
+                    field.reduce_row(t, wide, BITS);
+                }
             }
         };
         let written = self.witness.written();
