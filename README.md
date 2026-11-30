@@ -34,6 +34,17 @@ Measured 2026-11-29: median of 3–4 alternating EF/Turbo rounds × 8 warm runs,
 
 A 10-repeat rerun on both a 9950X and a 9950X3D, with per-run ranges, is in [`notes/benchmark-2026-11-29.md`](notes/benchmark-2026-11-29.md): warm speedups of 1.14–1.17× at rate 1/2 and 1.10–1.13× at rate 1/4, with Turbo faster in every one of the paired runs. Earlier, longer runs on a Ryzen 9 9950X, including multi-worker pipelines, are in [`notes/live-cpu-benchmark-9950x.md`](notes/live-cpu-benchmark-9950x.md) and [`notes/milestones/`](notes/milestones/).
 
+### x86 without AVX-512 (AVX2)
+
+Most x86 machines in use have AVX2 but not AVX-512. Turbo's AVX-512 kernels also build for them, on an AVX2 version of the same instructions (`leanvm-cpu-turbo/src/simd512.rs`). Measured 2026-11-30 on the 9950X, with builds for each CPU's exact feature set (`-C target-cpu=znver3`, and `znver3` plus GFNI, which is Alder Lake's set). They are not yet confirmed on those CPUs themselves. Each figure is the median of 10 alternating EF/Turbo warm runs, with 0 byte differences:
+
+| Build for | Rate 1/2 leaf | Rate 1/2 recursion | Rate 1/4 leaf | Rate 1/4 recursion | Peak RAM (1/2, 1/4) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| AMD Zen 3 (AVX2 + VPCLMULQDQ) | **1.07×** | 1.06× | **1.08×** | 1.09× | −7%, −6% |
+| Intel 12th gen and later (AVX2 + VPCLMULQDQ + GFNI) | **1.09×** | 1.09× | **1.10×** | 1.12× | −25%, −28% |
+
+Before this, Turbo ran 3–7% *slower* than EF on AVX2. It fell back to scalar Bus GKR code, while EF has vectorized AVX2 kernels for that phase. Per-run ranges are in [`notes/benchmark-2026-11-29.md`](notes/benchmark-2026-11-29.md).
+
 **Why the Mac gains so little:** the M5 Max here is a MacBook Pro, and sustained proving hits its power limit within a few seconds. The Mac rows are therefore sustained numbers: the median of warm runs 5–16 of a 16-run process, 6 alternating EF/Turbo rounds with a 60 s cool-down before each process. On a cool chip Turbo's first warm run is 10–15% faster than EF's, but once the chip throttles what counts is the work per proof, and on NEON Turbo's Keccak GKR does EF's work (the kernels are at their PMULL and Keccak-latency bounds). Turbo's sustained lead comes from removing work and serial stretches around them. 8→1 recursion is a tie (Turbo 0.98–1.01× EF): its larger Bus phase runs at EF's speed. An earlier Mac measurement of 1.10–1.14× most likely caught EF throttled and Turbo cool; it does not hold up in sustained runs, so it is withdrawn.
 
 ## How it gets faster
@@ -63,17 +74,18 @@ A proof spends most of its time in a few phases. Turbo rewrites the inner loops 
 
 ## Platform support
 
-| Part of the prover | x86 with AVX-512 | Apple Silicon | Other CPUs (AVX2, Intel Mac) |
-| :--- | :---: | :---: | :---: |
-| PCS commit/open and Merkle hashing | Turbo | Turbo | EF's code |
-| NTT | Turbo | EF's code, fused with Turbo's hashing | EF's code |
-| Keccak GKR | Turbo | Turbo (NEON port) | EF's code |
-| Keccak witness, Bus GKR | Turbo | EF's code | EF's code |
-| Pipeline | Turbo | Turbo | Turbo |
+| Part of the prover | x86 with AVX-512 | x86 AVX2 + GFNI (Intel 12th gen+) | x86 AVX2 (Zen 3) | Apple Silicon | Other CPUs (Zen 2 and older, Haswell/Skylake, Intel Mac) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| PCS commit/open and Merkle hashing | Turbo | Turbo (EF's 4-way Keccak) | Turbo (EF's 4-way Keccak) | Turbo | EF's code |
+| NTT | Turbo | EF's code | EF's code | EF's code, fused with Turbo's hashing | EF's code |
+| Keccak GKR, Keccak witness | Turbo | Turbo | EF's code | Turbo GKR (NEON port), EF's witness | EF's code |
+| Bus GKR | Turbo | Turbo | Turbo | EF's code | EF's code |
+| Pipeline | Turbo | Turbo | Turbo | Turbo | Turbo |
 
 - **Why x86 gains more:** the x86-only parts speed up phases that are memory-bound on x86. The Mac's memory is fast enough that EF already runs those phases quickly there.
 - **Any CPU:** where a column says "EF's code", Turbo calls EF's implementation, so it runs and is byte-identical everywhere.
-- **How it's chosen:** `leanvm-cpu-turbo/build.rs` picks the path at build time. AVX-512 needs AVX-512F/BW, GFNI and VPCLMULQDQ; Apple Silicon needs the AES and SHA3 extensions.
+- **How it's chosen:** `leanvm-cpu-turbo/build.rs` picks the path at build time. AVX-512 needs AVX-512F/BW, GFNI and VPCLMULQDQ. The AVX2 path needs AVX2, PCLMULQDQ and VPCLMULQDQ, and with GFNI also takes the Keccak GKR and witness. Apple Silicon needs the AES and SHA3 extensions.
+- **AVX2 safety:** the AVX2 path provides only named AVX2/GFNI instructions, so no AVX-512 instruction can reach an AVX2-only CPU. A disassembly of the AVX2 binaries finds AVX-512 instructions only in EF's Keccak, which checks the CPU at run time before using them.
 
 **Tried and rejected on the Mac** (measured, not worth it):
 - **SME matrix unit:** at most 3% gain, because the unit is shared by a whole cluster of cores.

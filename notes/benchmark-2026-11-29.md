@@ -45,3 +45,35 @@ How to read it:
 | `leanXMSS` 11,200 tree (Rate `1/4`, est. = 8 x warm leaf + warm rec) | 5.529 s | **4.947 s** | **1.12x** | — | — | yes |
 | `leanXMSS` 1,400 leaf (Rate `1/4`, isolated) | 636.7 ms | **570.0 ms** | **1.12x** | 1.09-1.14x (10) | **2.35 GiB** vs 3.26 GiB (-28%) | yes |
 | `leanXMSS` 11,200 tree (Rate `1/4`, 2-CCD concurrent, Turbo measured once, EF est.) | 5.569 s | **4.581 s** | **1.22x** | — | 4.57 GiB | yes |
+
+## x86 without AVX-512: AVX2 builds (2026-11-30)
+
+These ran on the same 9950X, built for other CPUs' feature sets. `-C target-cpu=znver3` is AMD Zen 3: AVX2, PCLMULQDQ and VPCLMULQDQ, with no GFNI and no AVX-512. `znver3` plus `+gfni` is the Intel Alder Lake set. So this is the code each of those CPUs runs, on this machine's caches and memory. 10 alternating EF/Turbo runs; the load was 2.7 at the start and about 15 by the end. The 2-CCD rows are left out: their EF side is an estimate, and the load changed while they ran.
+
+Before these changes, the Zen 3 build was 0.95× (rate 1/2) and 0.97× (rate 1/4) against EF. Turbo used scalar Bus GKR kernels there, while EF has AVX2 ones.
+
+### Zen 3 build (AVX2 + VPCLMULQDQ)
+
+| Workload | EF `experimental` | Turbo | Speedup | Range (n) | Peak RSS (Turbo vs EF) | Proof bytes identical |
+| :--- | ---: | ---: | ---: | :---: | :--- | :---: |
+| `leanXMSS` 1,400 leaf (Rate `1/2`, warm paired) | 696.6 ms | **648.4 ms** | **1.07x** | 1.04-1.14x (10) | — | yes |
+| `leanXMSS` 8->1 Rec (Rate `1/2`, warm) | 660.1 ms | **620.0 ms** | **1.06x** | 1.01-1.18x (10) | — | yes |
+| `leanXMSS` 11,200 tree (Rate `1/2`, est. = 8 x warm leaf + warm rec) | 6.269 s | **5.816 s** | **1.08x** | — | — | yes |
+| `leanXMSS` 1,400 leaf (Rate `1/2`, isolated) | 734.0 ms | **664.3 ms** | **1.10x** | 0.98-1.15x (10) | **3.81 GiB** vs 4.11 GiB (-7%) | yes |
+| `leanXMSS` 1,400 leaf (Rate `1/4`, warm paired) | 804.2 ms | **754.5 ms** | **1.08x** | 1.03-1.15x (10) | — | yes |
+| `leanXMSS` 8->1 Rec (Rate `1/4`, warm) | 552.2 ms | **506.4 ms** | **1.09x** | 1.05-1.23x (10) | — | yes |
+| `leanXMSS` 11,200 tree (Rate `1/4`, est. = 8 x warm leaf + warm rec) | 7.034 s | **6.545 s** | **1.07x** | — | — | yes |
+| `leanXMSS` 1,400 leaf (Rate `1/4`, isolated) | 801.0 ms | **746.0 ms** | **1.07x** | 1.04-1.13x (10) | **3.08 GiB** vs 3.26 GiB (-6%) | yes |
+
+### Alder Lake build (AVX2 + VPCLMULQDQ + GFNI: adds the Keccak GKR kernels and the K=3 witness)
+
+| Workload | EF `experimental` | Turbo | Speedup | Range (n) | Peak RSS (Turbo vs EF) | Proof bytes identical |
+| :--- | ---: | ---: | ---: | :---: | :--- | :---: |
+| `leanXMSS` 1,400 leaf (Rate `1/2`, warm paired) | 675.2 ms | **620.6 ms** | **1.09x** | 0.98-1.20x (10) | — | yes |
+| `leanXMSS` 8->1 Rec (Rate `1/2`, warm) | 658.9 ms | **606.1 ms** | **1.09x** | 1.07-1.14x (10) | — | yes |
+| `leanXMSS` 11,200 tree (Rate `1/2`, est. = 8 x warm leaf + warm rec) | 6.060 s | **5.542 s** | **1.09x** | — | — | yes |
+| `leanXMSS` 1,400 leaf (Rate `1/2`, isolated) | 605.1 ms | **558.8 ms** | **1.08x** | 1.03-1.16x (10) | **3.09 GiB** vs 4.11 GiB (-25%) | yes |
+| `leanXMSS` 1,400 leaf (Rate `1/4`, warm paired) | 701.0 ms | **645.9 ms** | **1.10x** | 1.05-1.13x (10) | — | yes |
+| `leanXMSS` 8->1 Rec (Rate `1/4`, warm) | 518.3 ms | **469.0 ms** | **1.12x** | 1.07-1.14x (10) | — | yes |
+| `leanXMSS` 11,200 tree (Rate `1/4`, est. = 8 x warm leaf + warm rec) | 6.149 s | **5.615 s** | **1.10x** | — | — | yes |
+| `leanXMSS` 1,400 leaf (Rate `1/4`, isolated) | 705.2 ms | **648.4 ms** | **1.09x** | 1.02-1.16x (10) | **2.36 GiB** vs 3.26 GiB (-28%) | yes |
