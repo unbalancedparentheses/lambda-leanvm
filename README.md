@@ -52,6 +52,7 @@ A proof spends most of its time in a few phases. Turbo rewrites the inner loops 
 - **Keccak witness:** stores every 3rd round and recomputes the others in registers, so it needs about 3× less memory.
 - **PCS:** the first two folding rounds are fused, which removes a 208–416 MiB write to DRAM and the read back.
 - **Buffers:** reused between proofs, so pages are already mapped (no page-fault stalls).
+- **Keccak GKR cache locality:** each layer's Product, Skip and Tables passes (and the Tail after Tables) hand every L3 domain (CCD) the same share of the witness blocks, sized by its L3, so the blocks a CCD read in one pass are still in its L3 for the next (`leanvm-cpu-turbo/src/l3.rs`). On the 9950X3D (96 + 32 MiB L3) this cuts the Keccak GKR by ~7–10%.
 
 ### 4. Bus GKR (x86)
 - Two sumcheck rounds per pass over memory instead of one.
