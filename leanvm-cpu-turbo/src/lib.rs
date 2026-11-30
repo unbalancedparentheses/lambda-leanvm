@@ -119,8 +119,11 @@ pub mod pcs_turbo;
 #[path = "pcs_portable.rs"]
 pub mod pcs_turbo;
 
-#[cfg(any(turbo_avx512, turbo_avx2_gfni))]
+#[cfg(any(turbo_avx512, turbo_avx2))]
 pub mod witness_turbo;
-#[cfg(not(any(turbo_avx512, turbo_avx2_gfni)))]
+#[cfg(not(any(turbo_avx512, turbo_avx2)))]
 #[path = "witness_portable.rs"]
 pub mod witness_turbo;
+
+#[cfg(any(turbo_avx512, turbo_avx2))]
+pub(crate) mod fold_inputs;

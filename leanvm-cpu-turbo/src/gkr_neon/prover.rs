@@ -17,7 +17,9 @@ use std::mem::MaybeUninit;
 use verifier::keccak::{BITS, LOCAL_BITS, along, linear_transpose};
 
 use keccak_gkr::kernels::{GROUP, embed, products, slot};
-use keccak_gkr::{Shape, Witness};
+use keccak_gkr::Shape;
+
+use super::{LayerWitness as Witness, Layers};
 
 use super::basis::{PolyEval, add_mul};
 use super::power::{Element, PowerField, get, set};
@@ -249,10 +251,10 @@ impl Layer<'_> {
         written + usize::from(written < self.witness.shape.n_blocks())
     }
 
-    /// Task `held * segment + g`, as `(segment, g, block)`.
-    fn block(&self, task: usize) -> (usize, usize, &[u64]) {
+    /// Task `held * segment + g`'s block, lent to `f`.
+    fn with_block<R>(&self, task: usize, f: impl FnOnce(&[u64]) -> R) -> R {
         let (segment, g) = (task / self.held(), task % self.held());
-        (segment, g, self.witness.layer(self.rounds[segment], g))
+        self.witness.with_layer(self.rounds[segment], g, f)
     }
 
     fn n_tasks(&self) -> usize {
@@ -305,19 +307,20 @@ impl Layer<'_> {
             },
             || vec![F128Unreduced::ZERO; PAYLOAD_BITS],
             |(payloads, rows), sums, task| {
-                let (_, _, block) = self.block(task);
-                for r in 0..5 {
-                    for z in 0..64 {
-                        let js = row_positions(r, z);
-                        let e: [[u32; PACKS]; 5] = std::array::from_fn(|x| embed(words(block, js[x])));
-                        for x in 0..5 {
-                            let p = products(&e[x], &e[(x + 1) % 5], &e[(x + 2) % 5]);
-                            for (q, part) in payloads.iter_mut().enumerate() {
-                                part[js[x]] = Part::pack(p[PART * q..][..PART].try_into().unwrap());
+                self.with_block(task, |block| {
+                    for r in 0..5 {
+                        for z in 0..64 {
+                            let js = row_positions(r, z);
+                            let e: [[u32; PACKS]; 5] = std::array::from_fn(|x| embed(words(block, js[x])));
+                            for x in 0..5 {
+                                let p = products(&e[x], &e[(x + 1) % 5], &e[(x + 2) % 5]);
+                                for (q, part) in payloads.iter_mut().enumerate() {
+                                    part[js[x]] = Part::pack(p[PART * q..][..PART].try_into().unwrap());
+                                }
                             }
                         }
                     }
-                }
+                });
                 for (payloads, rows) in payloads.iter().zip(rows.iter_mut()) {
                     groups.add_rows(payloads, rows);
                 }
@@ -375,8 +378,8 @@ impl Layer<'_> {
             || vec![[0u64; 5]; MIXED],
             |skip, total, task| {
                 let (segment, g) = (task / written, task % written);
-                let (row, block) = (g + nb * segment, self.witness.layer(self.rounds[segment], g));
-                skip.run(block);
+                let row = g + nb * segment;
+                self.witness.with_layer(self.rounds[segment], g, |block| skip.run(block));
                 for half in 0..2 {
                     for (i, total) in total.iter_mut().enumerate() {
                         add_mul(total, &skip.get(slot(half, i)), &groups[2 * row + half]);
@@ -456,7 +459,7 @@ impl Layer<'_> {
         if written < self.witness.shape.n_blocks() {
             let mut wide = scratch();
             for (pad, &r) in pads.as_chunks_mut::<ROW>().0.iter_mut().zip(&self.rounds) {
-                build(&mut wide, self.witness.layer(r, written), pad);
+                self.witness.with_layer(r, written, |block| build(&mut wide, block, pad));
             }
         }
         // The pass writes the segments that exist, two rows a block.
@@ -466,7 +469,7 @@ impl Layer<'_> {
         };
         round.pass(layout, table, pads, point, scratch, |wide, rows, segment, r| {
             for (g, rows) in rows.as_chunks_mut::<{ 2 * ROW }>().0.iter_mut().enumerate() {
-                build(wide, self.witness.layer(self.rounds[segment], r / 2 + g), rows);
+                self.witness.with_layer(self.rounds[segment], r / 2 + g, |block| build(wide, block, rows));
             }
         })
     }

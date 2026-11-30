@@ -7,17 +7,24 @@
 //! The first claim weighs the bits of a word as the word itself does, so its 64 evaluations
 //! are only ever needed as the one they add up to: the committed polynomial at that point.
 
-use keccak_gkr::{Opening, Shape, Witness, WordOpening};
+use keccak_gkr::{Opening, Shape, WordOpening};
+
+use super::LayerWitness as Witness;
 use primitives::bit_fold::{BLOCK as ROWS, BitFold};
 use primitives::field::{F64, F128, F128Unreduced};
 use primitives::hash::STATE_LANES;
+#[cfg(target_arch = "aarch64")]
 use primitives::hash::positions::iota_bit;
 use primitives::multilinear::{eq_table, interp, mle_eval, poly_eval};
 use primitives::transcript::ProverState;
-use verifier::keccak::{BITS, along};
+use verifier::keccak::BITS;
+#[cfg(target_arch = "aarch64")]
+use verifier::keccak::along;
 
 use super::protocol::{Claim, dot};
-use super::{BLOCK_WORDS, pack_vars, words};
+use super::{BLOCK_WORDS, pack_vars};
+#[cfg(target_arch = "aarch64")]
+use super::words;
 
 /// The weight a claim puts on each `(slot, z)`: its position weights, on the slots of the states
 /// it speaks of, scaled by the segment. `first` is the state segment 0 claims, and only the first
@@ -36,6 +43,7 @@ pub fn slot_weights(shape: Shape, claim: &Claim, first: usize, count: usize) -> 
 
 /// The eight words of position `j` in block `g` of the state after `round` rounds: the input for
 /// round 0, else `chi` and `iota` on the layer `round` applies them to.
+#[cfg(target_arch = "aarch64")]
 #[inline(always)]
 pub fn state_words(witness: &Witness, round: usize, g: usize, j: usize) -> [u64; BLOCK_WORDS] {
     let block = witness.layer(round, g);
@@ -55,6 +63,7 @@ pub fn state_words(witness: &Witness, round: usize, g: usize, j: usize) -> [u64;
 /// index. The first factor is a fixed weight per bit of a run, so a run's bits meet it as one
 /// [`BitFold`] row per position and instance, and only a run's sum is multiplied. Every bit of
 /// the padding block is that of its first word, so the blocks it stands for weigh it together.
+#[cfg(target_arch = "aarch64")]
 fn fold_packs(witness: &Witness, point: &[F128]) -> Vec<F128> {
     let shape = witness.shape;
     let written = witness.written();
@@ -255,6 +264,10 @@ fn spare_slices(shape: Shape, committed: &[F64], instance: &[F128]) -> Vec<[F128
 pub fn open_inputs(ps: &mut ProverState, witness: &Witness, committed: &[F64], claim: &Claim) -> Opening {
     let shape = witness.shape;
     let pack = &claim.point[..pack_vars(shape)];
+    // x86: Turbo's checkpointed witness stores no round 0, so the folds read the committed states.
+    #[cfg(target_arch = "x86_64")]
+    let folded = crate::fold_inputs::fold_packs_from_committed(shape, committed, witness.written(), pack);
+    #[cfg(target_arch = "aarch64")]
     let folded = fold_packs(witness, pack);
     let weights = slot_weights(shape, claim, 0, shape.segments());
     // Per instance of a pack, the weighted sum over slots and positions.

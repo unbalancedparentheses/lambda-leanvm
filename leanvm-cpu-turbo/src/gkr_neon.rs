@@ -40,6 +40,34 @@ mod prover;
 
 use protocol::{Claim, dot, first_claim};
 
+/// The witness the layers read: EF's on aarch64, and on x86 Turbo's checkpointed one (`witness_turbo`, a third of
+/// the rounds stored, the others recomputed per block in L2).
+#[cfg(target_arch = "aarch64")]
+pub(crate) type LayerWitness = keccak_gkr::Witness;
+#[cfg(target_arch = "x86_64")]
+pub(crate) type LayerWitness = crate::witness_turbo::TurboWitness;
+
+/// Block `g` of the layer `round` applies `chi` to, lent to `f`.
+pub(crate) trait Layers {
+    fn with_layer<R>(&self, round: usize, g: usize, f: impl FnOnce(&[u64]) -> R) -> R;
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Layers for keccak_gkr::Witness {
+    #[inline(always)]
+    fn with_layer<R>(&self, round: usize, g: usize, f: impl FnOnce(&[u64]) -> R) -> R {
+        f(self.layer(round, g))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Layers for crate::witness_turbo::TurboWitness {
+    #[inline(always)]
+    fn with_layer<R>(&self, round: usize, g: usize, f: impl FnOnce(&[u64]) -> R) -> R {
+        crate::witness_turbo::with_advance_scratch(|adv| f(self.layer_into(round, g, adv)))
+    }
+}
+
 /// Per-phase wall time, summed over the layers.
 #[derive(Default, Clone, Copy, Debug)]
 pub struct GkrBreakdown {
@@ -306,7 +334,10 @@ pub fn prove_gkr_turbo_with_scratch(
     if scratch.shape.n_log() < shape.n_log() || scratch.shape.depth() != shape.depth() {
         *scratch = Scratch::new(shape);
     }
+    #[cfg(target_arch = "aarch64")]
     let inner = &witness.inner;
+    #[cfg(target_arch = "x86_64")]
+    let inner = witness;
     let mut bd = GkrBreakdown::default();
 
     let t = Instant::now();
