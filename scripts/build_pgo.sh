@@ -9,6 +9,10 @@
 #   ./scripts/build_pgo.sh                       # builds into leanvm-cpu-turbo/target-pgo/release/
 #   OUT_TARGET_DIR=target ./scripts/build_pgo.sh # builds directly into leanvm-cpu-turbo/target/release/
 #   ./scripts/build_pgo.sh --target-dir <dir>    # custom cargo --target-dir for final PGO binaries
+#   CPU_FLAGS="-C target-cpu=znver3" ./scripts/build_pgo.sh --target-dir target-bench/zen3-pgo
+#
+# The profile runs both provers (EF's and Turbo's), so both get profile-guided code and a
+# comparison between them stays fair.
 
 set -euo pipefail
 
@@ -111,12 +115,13 @@ echo "[PGO] output target:    $OUT_TARGET_DIR"
 # Disable profraw name compression during generation so llvm-profdata binaries
 # built without zlib (e.g. circt-llvm) merge cleanly alongside zlib-enabled ones.
 # Keep `PANIC_ABORT` identical across both profile-generate and profile-use so CFGs match 100%!
+CPU_FLAGS="${CPU_FLAGS:--C target-cpu=native}"
 PANIC_ABORT="${PANIC_ABORT:-1}"
 PANIC_FLAG=""
 if [[ "$PANIC_ABORT" == "1" ]]; then
     PANIC_FLAG="-C panic=abort"
 fi
-GEN_RUSTFLAGS="-C target-cpu=native $PANIC_FLAG -C profile-generate=$PROF_DIR -C llvm-args=-enable-name-compression=false"
+GEN_RUSTFLAGS="$CPU_FLAGS $PANIC_FLAG -C profile-generate=$PROF_DIR -C llvm-args=-enable-name-compression=false"
 
 echo "[PGO 1/4] Building instrumented release binaries..."
 (
@@ -126,9 +131,9 @@ echo "[PGO 1/4] Building instrumented release binaries..."
 
 echo "[PGO 2/4] Collecting profile data on representative CPU workloads..."
 export LLVM_PROFILE_FILE="$PROF_DIR/leanvm_%p_%m.profraw"
-KECCAK_N_LOG=18 ONLY=turbo REPEAT=1 "$GEN_TARGET_DIR/release/leanvm-cpu-turbo"
-XMSS=1400 RATE=1 CONCURRENT_LEAVES=2 ONLY=turbo REPEAT=1 "$GEN_TARGET_DIR/release/leanvm_xmss_turbo"
-XMSS=1400 RATE=2 ONLY=turbo REPEAT=1 "$GEN_TARGET_DIR/release/leanvm_xmss_turbo"
+KECCAK_N_LOG=18 REPEAT=1 "$GEN_TARGET_DIR/release/leanvm-cpu-turbo"
+XMSS=1400 RATE=1 CONCURRENT_LEAVES=2 REPEAT=1 "$GEN_TARGET_DIR/release/leanvm_xmss_turbo"
+XMSS=1400 RATE=2 REPEAT=1 RECURSION=1 "$GEN_TARGET_DIR/release/leanvm_xmss_turbo"
 unset LLVM_PROFILE_FILE
 
 echo "[PGO 3/4] Merging raw profiles..."
@@ -136,7 +141,7 @@ echo "[PGO 3/4] Merging raw profiles..."
 ls -lh "$MERGED_PROF"
 
 echo "[PGO 4/4] Building PGO-optimized release binaries into $OUT_TARGET_DIR..."
-USE_RUSTFLAGS="-C target-cpu=native $PANIC_FLAG -C profile-use=$MERGED_PROF -C llvm-args=-pgo-warn-missing-function"
+USE_RUSTFLAGS="$CPU_FLAGS $PANIC_FLAG -C profile-use=$MERGED_PROF -C llvm-args=-pgo-warn-missing-function"
 (
     cd "$CRATE_DIR"
     RUSTFLAGS="$USE_RUSTFLAGS" cargo build --release --offline --workspace --target-dir "$OUT_TARGET_DIR"
