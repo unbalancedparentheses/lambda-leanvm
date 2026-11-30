@@ -111,6 +111,9 @@ fn current_domain(d: &Domains) -> usize {
     0
 }
 
+/// Passes started so far, for the direction of the next one.
+static PASSES: AtomicU64 = AtomicU64::new(0);
+
 /// A domain's remaining tasks `front..back`, packed as `front << 32 | back`.
 struct Share(AtomicU64);
 
@@ -164,11 +167,17 @@ where
         .windows(2)
         .map(|w| Share(AtomicU64::new(at(w[0]) << 32 | at(w[1]))))
         .collect();
+    // Consecutive passes walk their shares in opposite directions: a pass ends on the blocks the next one starts
+    // with, so those are still in L3 instead of the ones it read first (long since evicted).
+    let reverse = PASSES.fetch_add(1, Ordering::Relaxed) & 1 == 1;
     let claim = || {
         let own = current_domain(d).min(shares.len() - 1);
-        shares[own]
-            .front()
-            .or_else(|| (1..shares.len()).find_map(|k| shares[(own + k) % shares.len()].back()))
+        let others = |k: usize| &shares[(own + k) % shares.len()];
+        if reverse {
+            shares[own].back().or_else(|| (1..shares.len()).find_map(|k| others(k).front()))
+        } else {
+            shares[own].front().or_else(|| (1..shares.len()).find_map(|k| others(k).back()))
+        }
     };
     // More runners than workers: a worker that joins late still finds one, and an extra runner finds nothing left.
     parallel::map_reduce_with_state(
