@@ -8,12 +8,18 @@ use verifier::E;
 
 pub struct TurboLeanVmProver;
 
+fn verify_own_proofs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TURBO_VERIFY").is_ok_and(|v| v == "1"))
+}
+
 const GROUP: usize = 8;
 
 impl isa::Prover for TurboLeanVmProver {
     const NAME: &'static str = "turbo-cpu";
 
     fn init() {
+        leanvm_cpu_turbo::cpu_check::require_compiled_features();
         parallel::init();
     }
 
@@ -36,7 +42,15 @@ impl isa::Prover for TurboLeanVmProver {
                 (name.clone(), entries.collect())
             })
             .collect();
-        cpu::prove(program, &witness, public_input.map(from_scalar), log_inv_rate).map_err(|e| e.to_string())
+        let public_input = public_input.map(from_scalar);
+        let (proof, stats) = cpu::prove(program, &witness, public_input, log_inv_rate).map_err(|e| e.to_string())?;
+        // `TURBO_VERIFY=1`: check the proof with EF's verifier before returning it, so a prover bug is an error here
+        // rather than a proof rejected downstream. Off by default, as EF's prover does not verify its own proofs.
+        if verify_own_proofs() {
+            verifier::verify_execution(program.bytecode(), &cpu::public_input_bytes(&public_input), &proof)
+                .map_err(|e| format!("Turbo produced a proof EF's verifier rejects ({e:?}); please report it"))?;
+        }
+        Ok((proof, stats))
     }
 
     fn map_collect<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {

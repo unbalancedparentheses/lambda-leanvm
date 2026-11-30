@@ -44,6 +44,7 @@ pub mod gkr_turbo;
 #[path = "gkr_portable.rs"]
 pub mod gkr_turbo;
 
+pub mod cpu_check;
 pub mod huge;
 pub mod l3;
 

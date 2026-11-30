@@ -238,6 +238,7 @@ fn peak_rss_gib() -> f64 {
 }
 
 fn main() {
+    leanvm_cpu_turbo::cpu_check::require_compiled_features();
     let n_log: usize = std::env::var("KECCAK_N_LOG")
         .ok()
         .and_then(|s| s.parse().ok())

@@ -1091,6 +1091,7 @@ fn print_usage() {
 mod span_prof;
 
 fn main() {
+    leanvm_cpu_turbo::cpu_check::require_compiled_features();
     span_prof::init();
     if std::env::args().any(|a| a == "-h" || a == "--help") {
         print_usage();
