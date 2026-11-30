@@ -11,18 +11,18 @@
 >
 > This directory was `leanvm-hdl/` until 2026-11-29; the Lean package is still named `leanvm-hdl`.
 
-Clean-sheet formally verified Lean 4 hardware RTL built on **[`lambda-hdl`](https://github.com/unbalancedparentheses/lambda-hdl)** (synced 1:1 with our M16 CPU prover [`../leanvm-cpu-turbo/`](../leanvm-cpu-turbo/)) targeting standard 24-round Ethereum Keccak-$f[1600]$ and untouched EF `repos/leanVM/`.
+Clean-sheet formally verified Lean 4 hardware RTL built on **[`lambda-hdl`](https://github.com/unbalancedparentheses/lambda-hdl)** (mirroring the CPU prover in [`../leanvm-cpu-turbo/`](../leanvm-cpu-turbo/)) targeting standard 24-round Ethereum Keccak-$f[1600]$ and untouched EF `repos/leanVM/`.
 
 ## Hardware Architecture (33 Verified `lambda-hdl` Designs)
 
 | File | Modules | Role & Throughput |
 |---|---|---|
-| [`LeanVMHDL/FieldTower.lean`](LeanVMHDL/FieldTower.lean) | `MulKPipe`, `MulEPipe`, `UnreducedEAccPipe` | `GF(2^64)` & `GF(2^128)` Karatsuba + M13 unreduced bilinear MAC (`1 mul/cycle`, `-67%` reductions) |
-| [`LeanVMHDL/AffineGFNI.lean`](LeanVMHDL/AffineGFNI.lean) | `GF2P8Affine`, `GF2P8Mul`, `RMFEPackProduct`, `Cyclic5Quad3`, `SkipEvalGFNI` | Exact GFNI / RMFE pack + M5–M13 3-product Cyclic-5 (`-20%` `E`-muls) + M6–M13 zero-spill `SkipEval` |
-| [`LeanVMHDL/KeccakPipe.lean`](LeanVMHDL/KeccakPipe.lean) | `KeccakRoundStage`, `KeccakK3WitnessCore`, `MerkleLeafAbsorber`, `MerkleLeafHashCore` | 0-gate `rho`/`pi`, M5–M16 `K=3` witness taps, M16 branchless `rw56_pad8` (L0) & `rw32_pad0` (WHIR) leaf hasher |
+| [`LeanVMHDL/FieldTower.lean`](LeanVMHDL/FieldTower.lean) | `MulKPipe`, `MulEPipe`, `UnreducedEAccPipe` | `GF(2^64)` & `GF(2^128)` Karatsuba + unreduced bilinear MAC (`1 mul/cycle`, `-67%` reductions) |
+| [`LeanVMHDL/AffineGFNI.lean`](LeanVMHDL/AffineGFNI.lean) | `GF2P8Affine`, `GF2P8Mul`, `RMFEPackProduct`, `Cyclic5Quad3`, `SkipEvalGFNI` | Exact GFNI / RMFE pack + 3-product Cyclic-5 (`-20%` `E`-muls) + zero-spill `SkipEval` |
+| [`LeanVMHDL/KeccakPipe.lean`](LeanVMHDL/KeccakPipe.lean) | `KeccakRoundStage`, `KeccakK3WitnessCore`, `MerkleLeafAbsorber`, `MerkleLeafHashCore` | 0-gate `rho`/`pi`, `K=3` witness taps, branchless `rw56_pad8` (L0) & `rw32_pad0` (WHIR) leaf hasher |
 | [`LeanVMHDL/KeccakPipe24.lean`](LeanVMHDL/KeccakPipe24.lean) | `KeccakPipe24`, `MerkleNodeHashPipe`, `MerkleTreeReducer`, `FiatShamirSponge` | **24-stage unrolled `1 perm/cycle` Keccak-$f[1600]$**, `1 parent/cycle` EF `merkle::hash_pair`, O(D) streaming leaf→root Merkle reducer, bit-exact EF `transcript::Sponge` duplex challenger |
-| [`LeanVMHDL/FoldedStackL0.lean`](LeanVMHDL/FoldedStackL0.lean) | `FoldedStackL0` | M13 Zero-Write PCS L0 Round-1/Round-2 fused fold (`1 quad/cycle`, `0` Round-1 HBM writes) |
-| [`LeanVMHDL/BusGkr2Round.lean`](LeanVMHDL/BusGkr2Round.lean) | `BusGridEvalX`, `BusFold4To1` | M12/M13 Two-Rounds-Per-Pass `4→1` Bus GKR (`0` CLMUL grid + 3-mul fold, `-50%` HBM passes) |
+| [`LeanVMHDL/FoldedStackL0.lean`](LeanVMHDL/FoldedStackL0.lean) | `FoldedStackL0` | Zero-Write PCS L0 Round-1/Round-2 fused fold (`1 quad/cycle`, `0` Round-1 HBM writes) |
+| [`LeanVMHDL/BusGkr2Round.lean`](LeanVMHDL/BusGkr2Round.lean) | `BusGridEvalX`, `BusFold4To1` | Two-Rounds-Per-Pass `4→1` Bus GKR (`0` CLMUL grid + 3-mul fold, `-50%` HBM passes) |
 | [`LeanVMHDL/AdditiveNTT.lean`](LeanVMHDL/AdditiveNTT.lean) | `AdditiveNTTButterfly` | WHIR L0 Cantor/additive NTT butterfly (`1 butterfly/cycle`) |
 | [`LeanVMHDL/ProverTile.lean`](LeanVMHDL/ProverTile.lean) | `LeanVMStreamCtrl`, `LeanVMProverTile`, `LeanVMAxiHbmShell`, `LeanVMHbmProverTop` | Z3-verified streaming FSM + 4-mode prover tile + autonomous planar `syncBRAM` batch accelerator |
 | [`LeanVMHDL/ProverArray.lean`](LeanVMHDL/ProverArray.lean) | `SumcheckQuadAcc`, `CantorNTTStageGen`, `WhirQueryGather`, `LeanVMProverCluster4` | **4-lane parallel prover cluster (`4 ops/cycle`)** + `GF(2^128)` XOR sumcheck accumulator + Cantor NTT stage/twiddle generator + EF WHIR `MerklePath` sibling gather |

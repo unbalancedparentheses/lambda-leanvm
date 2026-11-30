@@ -17,8 +17,8 @@ env:
 jobs:
   # Build, lint and test the prover on every platform it supports.
   # `path` is the code path build.rs selects: avx512 (Turbo x86), avx2 (Turbo PCS/NTT and Bus GKR on the AVX-512
-  # surface over two YMM registers), avx2-gfni (all of it, Keccak GKR and K=3 witness too), neon (Turbo ARM) or
-  # portable (EF fallback).
+  # surface over two YMM registers, with VPCLMULQDQ or plain PCLMULQDQ), avx2-gfni (all of it, Keccak GKR and K=3
+  # witness too), neon (Turbo ARM) or portable (EF fallback).
   cpu-prover:
     name: Test ${{ matrix.name }}
     strategy:
@@ -37,6 +37,10 @@ jobs:
             os: ubuntu-latest
             rustflags: "-C target-cpu=alderlake"
             path: avx2-gfni
+          - name: Linux x86-64 AVX2 + PCLMULQDQ (Haswell)
+            os: ubuntu-latest
+            rustflags: "-C target-cpu=haswell"
+            path: avx2
           - name: Linux x86-64 AVX2 only (portable)
             os: ubuntu-latest
             rustflags: "-C target-cpu=x86-64-v3"
@@ -50,10 +54,10 @@ jobs:
             os: macos-latest
             rustflags: "-C target-cpu=apple-m1"
             path: neon
-          - name: macOS Intel (portable)
+          - name: macOS Intel AVX2
             os: macos-15-intel
             rustflags: "-C target-cpu=native"
-            path: portable
+            path: avx2
     runs-on: ${{ matrix.os }}
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
@@ -82,7 +86,7 @@ jobs:
           echo "target features: $f"
           has() { for x in "$@"; do case " $f " in *" $x "*) ;; *) return 1;; esac; done; }
           if has avx512f avx512bw gfni vpclmulqdq; then got=avx512; elif has aes sha3; then got=neon
-          elif has avx2 pclmulqdq vpclmulqdq gfni; then got=avx2-gfni; elif has avx2 pclmulqdq vpclmulqdq; then got=avx2
+          elif has avx2 pclmulqdq gfni; then got=avx2-gfni; elif has avx2 pclmulqdq; then got=avx2
           else got=portable; fi
           echo "code path: $got (expected ${{ matrix.path }})"
           [ "$got" = "${{ matrix.path }}" ] || { echo "::error::build would use the $got path, expected ${{ matrix.path }}"; exit 1; }
@@ -99,11 +103,16 @@ jobs:
           case "${{ matrix.path }}" in
             avx512) need="avx512f avx512bw avx512vl gfni vpclmulqdq avx512vbmi" ;;
             avx2-gfni) need="avx2 pclmulqdq vpclmulqdq gfni" ;;
-            avx2) need="avx2 pclmulqdq vpclmulqdq" ;;
+            avx2) need="avx2 pclmulqdq $(case "$RUSTFLAGS" in *znver3*) echo vpclmulqdq;; esac)" ;;
             *) need="" ;;
           esac
+          if [ "$(uname)" = Darwin ]; then
+            flags=$(sysctl -n machdep.cpu.features machdep.cpu.leaf7_features 2>/dev/null | tr 'A-Z.' 'a-z_')
+          else
+            flags=$(cat /proc/cpuinfo)
+          fi
           for f in $need; do
-            grep -qw $f /proc/cpuinfo || ok=false
+            echo "$flags" | grep -qw $f || ok=false
           done
           echo "run=$ok" >> "$GITHUB_OUTPUT"
           [ $ok = true ] || echo "::warning::runner CPU lacks one of: $need; tests skipped (build and clippy passed)"
@@ -151,7 +160,7 @@ jobs:
             f=$(rustc --print cfg $RUSTFLAGS | sed -n 's/^target_feature="\(.*\)"$/\1/p' | tr '\n' ' ')
             has() { for x in "$@"; do case " $f " in *" $x "*) ;; *) return 1;; esac; done; }
             if has avx512f avx512bw gfni vpclmulqdq; then path="Turbo AVX-512"; elif has aes sha3; then path="Turbo NEON"
-            elif has avx2 pclmulqdq vpclmulqdq gfni; then path="Turbo AVX2 + GFNI"; elif has avx2 pclmulqdq vpclmulqdq; then path="Turbo AVX2"
+            elif has avx2 pclmulqdq gfni; then path="Turbo AVX2 + GFNI"; elif has avx2 pclmulqdq; then path="Turbo AVX2"
             else path="portable (EF's kernels, so expect ~1.00x)"; fi
             echo "### ${{ matrix.name }}: $cpu, $(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu) threads, code path: $path"
             echo

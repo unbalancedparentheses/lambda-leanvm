@@ -1,6 +1,6 @@
 //! Emit `#[cfg(turbo_bus_vertical)]` where Turbo's vectorized Bus GKR (`gkr::vertical`) compiles: x86-64 with
-//! VPCLMULQDQ and either AVX-512F/BW (the real intrinsics) or AVX2 + PCLMULQDQ, where it runs on the AVX-512
-//! surface over two YMM registers (`leanvm_cpu_turbo::simd512`), marked `#[cfg(turbo_bus_emulated)]`.
+//! either AVX-512F/BW + VPCLMULQDQ (the real intrinsics) or AVX2 + PCLMULQDQ, where it runs on the AVX-512 surface
+//! over two YMM registers (`leanvm_cpu_turbo::simd512`), marked `#[cfg(turbo_bus_emulated)]`.
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(turbo_bus_vertical)");
     println!("cargo::rustc-check-cfg=cfg(turbo_bus_emulated)");
@@ -9,12 +9,12 @@ fn main() {
     let features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
     let has = |f: &str| features.split(',').any(|x| x == f);
 
-    if arch != "x86_64" || !has("vpclmulqdq") {
+    if arch != "x86_64" {
         return;
     }
-    if has("avx512f") && has("avx512bw") {
+    if has("avx512f") && has("avx512bw") && has("vpclmulqdq") {
         println!("cargo::rustc-cfg=turbo_bus_vertical");
-    } else if has("avx2") && has("pclmulqdq") {
+    } else if has("avx2") && has("pclmulqdq") && !(has("avx512f") && has("avx512bw")) {
         println!("cargo::rustc-cfg=turbo_bus_vertical");
         println!("cargo::rustc-cfg=turbo_bus_emulated");
     }

@@ -16,36 +16,25 @@ So Turbo is a drop-in replacement for EF's prover. Anything that accepts EF's pr
 
 ## Results
 
-All numbers are **end to end**. The benchmark calls EF's real `aggregation::aggregate` on 1,400 real leanXMSS signatures and times the whole proof. It runs once with EF's prover and once with Turbo, verifies both proofs, and compares the bytes.
+All numbers are **end to end**. The benchmark calls EF's real `aggregation::aggregate` on 1,400 real leanXMSS signatures and times the whole proof. It alternates EF's prover and Turbo, verifies both proofs with EF's verifier, and compares the bytes. Every run below had 0 byte differences.
 
-We compare against EF's **`experimental_prover`**, its fastest, heavily optimized prover. EF's **`stable_prover`** is shown for reference.
+We compare against EF's **`experimental_prover`**, its fastest, heavily optimized prover.
 
-Measured 2026-11-29: median of 3–4 alternating EF/Turbo rounds × 8 warm runs, 0 byte differences:
+| Machine | Rate 1/2 | Rate 1/4 | 8→1 recursion (1/2, 1/4) | Peak RAM (1/2, 1/4) |
+| :--- | :---: | :---: | :---: | :---: |
+| AMD Ryzen 9 9950X3D (AVX-512) | **1.20×** | **1.16×** | — | — |
+| AMD Ryzen 9 9950X (AVX-512) | **1.17×** | **1.12×** | 1.16×, 1.10× | −26%, −27% |
+| Intel 12th gen and later (AVX2 + GFNI) † | **1.09×** | **1.10×** | 1.09×, 1.12× | −25%, −28% |
+| AMD Zen 3 (AVX2 + VPCLMULQDQ) † | **1.07×** | **1.08×** | 1.06×, 1.09× | −7%, −6% |
+| Intel Haswell / Skylake (AVX2 + PCLMULQDQ) † | **1.06×** | **1.04×** | 1.08×, 1.08× | −4%, −2% |
+| AMD Zen 2 (AVX2 + PCLMULQDQ) † | **1.05×** | **1.05×** | 1.10×, 1.07× | −4%, 0% |
+| Apple M5 Max (NEON), sustained | **1.03×** | **1.02×** | about 1.00× | — |
 
-| Machine | Rate | EF `stable` | EF `experimental` | **Turbo** | **Turbo vs `experimental`** |
-| :--- | :---: | ---: | ---: | ---: | :---: |
-| AMD Ryzen 9 9950X3D (x86, AVX-512) | 1/2 | 1.111 s | 0.551 s | **0.460 s** | **1.20× faster** |
-| AMD Ryzen 9 9950X3D (x86, AVX-512) | 1/4 | 1.457 s | 0.650 s | **0.562 s** | **1.16× faster** |
-| Apple M5 Max (ARM, NEON), sustained | 1/2 | — | 0.738 s | **0.718 s** | **1.03× faster** |
-| Apple M5 Max (ARM, NEON), sustained | 1/4 | — | 0.960 s | **0.939 s** | **1.02× faster** |
-
-- **Against EF `stable`:** Turbo is about 2.2–2.5× faster on x86.
-- **Memory:** Turbo uses about 26–28% less peak RAM on x86.
-
-A 10-repeat rerun on both a 9950X and a 9950X3D, with per-run ranges, is in [`notes/benchmark-2026-11-29.md`](notes/benchmark-2026-11-29.md): warm speedups of 1.14–1.17× at rate 1/2 and 1.10–1.13× at rate 1/4, with Turbo faster in every one of the paired runs. Earlier, longer runs on a Ryzen 9 9950X, including multi-worker pipelines, are in [`notes/live-cpu-benchmark-9950x.md`](notes/live-cpu-benchmark-9950x.md) and [`notes/milestones/`](notes/milestones/).
-
-### x86 without AVX-512 (AVX2)
-
-Most x86 machines in use have AVX2 but not AVX-512. Turbo's AVX-512 kernels also build for them, on an AVX2 version of the same instructions (`leanvm-cpu-turbo/src/simd512.rs`). Measured 2026-11-30 on the 9950X, with builds for each CPU's exact feature set (`-C target-cpu=znver3`, and `znver3` plus GFNI, which is Alder Lake's set). They are not yet confirmed on those CPUs themselves. Each figure is the median of 10 alternating EF/Turbo warm runs, with 0 byte differences:
-
-| Build for | Rate 1/2 leaf | Rate 1/2 recursion | Rate 1/4 leaf | Rate 1/4 recursion | Peak RAM (1/2, 1/4) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| AMD Zen 3 (AVX2 + VPCLMULQDQ) | **1.07×** | 1.06× | **1.08×** | 1.09× | −7%, −6% |
-| Intel 12th gen and later (AVX2 + VPCLMULQDQ + GFNI) | **1.09×** | 1.09× | **1.10×** | 1.12× | −25%, −28% |
-
-Before this, Turbo ran 3–7% *slower* than EF on AVX2. It fell back to scalar Bus GKR code, while EF has vectorized AVX2 kernels for that phase. Per-run ranges are in [`notes/benchmark-2026-11-29.md`](notes/benchmark-2026-11-29.md).
-
-**Why the Mac gains so little:** the M5 Max here is a MacBook Pro, and sustained proving hits its power limit within a few seconds. The Mac rows are therefore sustained numbers: the median of warm runs 5–16 of a 16-run process, 6 alternating EF/Turbo rounds with a 60 s cool-down before each process. On a cool chip Turbo's first warm run is 10–15% faster than EF's, but once the chip throttles what counts is the work per proof, and on NEON Turbo's Keccak GKR does EF's work (the kernels are at their PMULL and Keccak-latency bounds). Turbo's sustained lead comes from removing work and serial stretches around them. 8→1 recursion is a tie (Turbo 0.98–1.01× EF): its larger Bus phase runs at EF's speed. An earlier Mac measurement of 1.10–1.14× most likely caught EF throttled and Turbo cool; it does not hold up in sustained runs, so it is withdrawn.
+- **How each was measured:** the median of 10 alternating EF/Turbo warm runs. On the 9950X3D it's the median of 3–4 rounds × 8 warm runs. On the Mac it's sustained runs: warm runs 5–16 of each process, 6 rounds, with a 60 s cool-down between processes. Per-run ranges are in [`notes/benchmarks.md`](notes/benchmarks.md).
+- **† These rows ran on the 9950X**, built with each CPU's exact instruction set (`-C target-cpu=` `znver3` plus `+gfni` for Intel 12th gen, `znver3`, `haswell`, `znver2`). That is the code those CPUs run, but on this machine's caches and memory; it has not been measured on the CPUs themselves.
+- **Against EF `stable_prover`:** Turbo is about 2.2–2.5× faster on x86.
+- **Running two trees at once** (one per CCD on a 9950X) gives about 1.2–1.3× more throughput than EF.
+- **The Mac** is a MacBook Pro, which hits its power limit within seconds of sustained proving. From then on what counts is the work per proof, and on NEON Turbo's Keccak GKR does the same work as EF's.
 
 ## How it gets faster
 
@@ -74,7 +63,7 @@ A proof spends most of its time in a few phases. Turbo rewrites the inner loops 
 
 ## Platform support
 
-| Part of the prover | x86 with AVX-512 | x86 AVX2 + GFNI (Intel 12th gen+) | x86 AVX2 (Zen 3) | Apple Silicon | Other CPUs (Zen 2 and older, Haswell/Skylake, Intel Mac) |
+| Part of the prover | x86 with AVX-512 | x86 AVX2 + GFNI (Intel 12th gen+) | x86 AVX2 + PCLMULQDQ (Haswell+, Zen 1–3, Intel Macs) | Apple Silicon | Other CPUs |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 | PCS commit/open and Merkle hashing | Turbo | Turbo (EF's 4-way Keccak) | Turbo (EF's 4-way Keccak) | Turbo | EF's code |
 | NTT | Turbo | EF's code | EF's code | EF's code, fused with Turbo's hashing | EF's code |
@@ -82,19 +71,10 @@ A proof spends most of its time in a few phases. Turbo rewrites the inner loops 
 | Bus GKR | Turbo | Turbo | Turbo | EF's code | EF's code |
 | Pipeline | Turbo | Turbo | Turbo | Turbo | Turbo |
 
-- **Why x86 gains more:** the x86-only parts speed up phases that are memory-bound on x86. The Mac's memory is fast enough that EF already runs those phases quickly there.
+- **How the AVX2 paths work:** Turbo's AVX-512 kernels are compiled for AVX2 against [`src/simd512.rs`](leanvm-cpu-turbo/src/simd512.rs), which provides each AVX-512 instruction they use, with the same semantics, over two 256-bit registers. Carry-less multiply uses 256-bit VPCLMULQDQ where the CPU has it, otherwise four 128-bit PCLMULQDQs.
+- **AVX2 safety:** the AVX2 path provides only named AVX2/PCLMULQDQ/GFNI instructions, so no AVX-512 instruction can reach a CPU without it. A disassembly of the AVX2 binaries finds AVX-512 instructions only in EF's Keccak, which checks the CPU at run time before using them.
 - **Any CPU:** where a column says "EF's code", Turbo calls EF's implementation, so it runs and is byte-identical everywhere.
-- **How it's chosen:** `leanvm-cpu-turbo/build.rs` picks the path at build time. AVX-512 needs AVX-512F/BW, GFNI and VPCLMULQDQ. The AVX2 path needs AVX2, PCLMULQDQ and VPCLMULQDQ, and with GFNI also takes the Keccak GKR and witness. Apple Silicon needs the AES and SHA3 extensions.
-- **AVX2 safety:** the AVX2 path provides only named AVX2/GFNI instructions, so no AVX-512 instruction can reach an AVX2-only CPU. A disassembly of the AVX2 binaries finds AVX-512 instructions only in EF's Keccak, which checks the CPU at run time before using them.
-
-**Tried and rejected on the Mac** (measured, not worth it):
-- **SME matrix unit:** at most 3% gain, because the unit is shared by a whole cluster of cores.
-- **More Keccak states per core:** spills registers.
-- **Hybrid hashing on the efficiency cores:** slower.
-- **Porting the x86 witness and Bus GKR code:** EF already runs those phases fast on the Mac.
-- **EF's whole PCS (commit + open) in place of Turbo's:** ties at rate 1/2, 2–5% slower at rate 1/4 (EF's commit allocates its codeword each proof).
-- **EF's Keccak GKR in place of the NEON port, or 2-way Keccak only on the fast cores:** no sustained difference beyond noise.
-- **Splitting SHA3 instructions (`BCAX` → `BIC`+`EOR`, `XAR` → `EOR`+`SHL`+`SRI`):** no change; the NEON Keccak is latency-bound, about 57 ns a state either way.
+- **How it's chosen:** `leanvm-cpu-turbo/build.rs` picks the path at build time. AVX-512 needs AVX-512F/BW, GFNI and VPCLMULQDQ. The AVX2 path needs AVX2 and PCLMULQDQ, and with GFNI also takes the Keccak GKR and witness. Apple Silicon needs the AES and SHA3 extensions.
 
 ## Run it
 
@@ -129,7 +109,7 @@ Details and full status: [`hardware-wip/README.md`](hardware-wip/README.md).
 
 - [`ARCHITECTURE.md`](ARCHITECTURE.md): which EF file each Turbo file replaces, and where each optimization lives.
 - [`upstream-prs/`](upstream-prs/README.md): 5 small patches ready to send to EF's leanVM.
-- [`notes/milestones/`](notes/milestones/): the history of each optimization round.
+- [`notes/benchmarks.md`](notes/benchmarks.md): the full benchmark tables, with per-run ranges.
 
 ## Repository layout
 
@@ -138,7 +118,7 @@ leanvm-cpu-turbo/   the Turbo CPU prover (Rust)
 hardware-wip/       experimental FPGA/ASIC designs (Lean 4 / lambda-hdl), not on silicon yet
 upstream-prs/       patches for EF's leanVM
 scripts/            setup, benchmarks, PGO build
-notes/              benchmark logs and milestone reports
+notes/              benchmark tables
 repos/              EF's leanVM, read-only (gitignored)
 ```
 

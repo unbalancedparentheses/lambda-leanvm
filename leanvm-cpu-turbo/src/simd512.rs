@@ -6,8 +6,8 @@
 //!   `PMULL`s, `vpternlogq` 0x96 / 0xD2 are `EOR3` / `BCAX`, `vprolq` is `XAR`. Only the intrinsics and immediates
 //!   the kernels use are provided, each with AVX-512's exact semantics; hot paths that would map poorly (the
 //!   8-way Keccak) have NEON-specific code at their call sites instead.
-//! - `x86_64` with AVX2 + VPCLMULQDQ and no AVX-512 (`turbo_avx2`): the same names over two YMM registers.
-//!   `vpclmulqdq`, the in-lane shuffles and unpacks and (with `gfni`) the GFNI affine maps are their 256-bit forms
+//! - `x86_64` with AVX2 + PCLMULQDQ and no AVX-512 (`turbo_avx2`): the same names over two YMM registers.
+//!   `vpclmulqdq` is two 256-bit VPCLMULQDQs where the CPU has them, else four PCLMULQDQs; the in-lane shuffles and unpacks and (with `gfni`) the GFNI affine maps are their 256-bit forms
 //!   twice; cross-lane permutes and masks are built from blends or word arrays. Only named real intrinsics are
 //!   re-exported, so no AVX-512 instruction can reach an AVX2-only CPU. The Keccak leaf hashing runs on EF's
 //!   four-way AVX2 Keccak instead of the 8-way one.
@@ -406,8 +406,19 @@ mod avx2 {
     /// In each 128-bit lane, the carry-less product of qword `IMM & 1` of `a` and qword `IMM >> 4 & 1` of `b`.
     #[inline(always)]
     pub unsafe fn _mm512_clmulepi64_epi128<const IMM: i32>(a: __m512i, b: __m512i) -> __m512i {
-        // SAFETY: the module's cfg enables VPCLMULQDQ, whose 256-bit form has the same per-lane semantics.
-        zip(a, b, |a, b| unsafe { x::_mm256_clmulepi64_epi128::<IMM>(a, b) })
+        // SAFETY: the 256-bit VPCLMULQDQ has the same per-lane semantics; without it (Haswell, Skylake, Zen 1/2)
+        // each 128-bit lane is one PCLMULQDQ, which the module's cfg enables.
+        #[cfg(target_feature = "vpclmulqdq")]
+        return zip(a, b, |a, b| unsafe { x::_mm256_clmulepi64_epi128::<IMM>(a, b) });
+        #[cfg(not(target_feature = "vpclmulqdq"))]
+        zip(a, b, |a, b| unsafe {
+            let lo = x::_mm_clmulepi64_si128::<IMM>(x::_mm256_castsi256_si128(a), x::_mm256_castsi256_si128(b));
+            let hi = x::_mm_clmulepi64_si128::<IMM>(
+                x::_mm256_extracti128_si256::<1>(a),
+                x::_mm256_extracti128_si256::<1>(b),
+            );
+            x::_mm256_set_m128i(hi, lo)
+        })
     }
 
     // ---- Memory ----

@@ -1,7 +1,8 @@
 //! Emit `#[cfg(turbo_avx512)]` when targeting x86-64 with AVX-512F + AVX-512BW + GFNI + VPCLMULQDQ, and
 //! `#[cfg(turbo_neon)]` when targeting AArch64 with AES (`PMULL`) + SHA3 (`EOR3`/`BCAX`/`XAR`), and
-//! `#[cfg(turbo_avx2)]` on x86-64 with AVX2 + PCLMULQDQ + VPCLMULQDQ but not the AVX-512 set (Zen 3, Alder Lake),
-//! plus `#[cfg(turbo_avx2_gfni)]` where it also has GFNI (Alder Lake and later Intel cores).
+//! `#[cfg(turbo_avx2)]` on x86-64 with AVX2 + PCLMULQDQ but not the AVX-512 set (Haswell and later, Zen 1 and later;
+//! the 256-bit VPCLMULQDQ of Zen 3 and Alder Lake is used where present), plus `#[cfg(turbo_avx2_gfni)]` where it
+//! also has GFNI (Alder Lake and later Intel cores).
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(turbo_avx512)");
     println!("cargo::rustc-check-cfg=cfg(turbo_neon)");
@@ -19,7 +20,7 @@ fn main() {
         && has("vpclmulqdq")
     {
         println!("cargo::rustc-cfg=turbo_avx512");
-    } else if arch == "x86_64" && has("avx2") && has("pclmulqdq") && has("vpclmulqdq") {
+    } else if arch == "x86_64" && has("avx2") && has("pclmulqdq") {
         println!("cargo::rustc-cfg=turbo_avx2");
         // With GFNI as well (Intel Alder Lake and later), the Keccak GKR kernels and the K=3 witness compile too.
         if has("gfni") {

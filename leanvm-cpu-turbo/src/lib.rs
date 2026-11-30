@@ -3,11 +3,11 @@
 //! On `x86_64` targets with AVX-512F + AVX-512BW + GFNI + VPCLMULQDQ (e.g., AMD Zen 4/5, Intel Ice Lake+),
 //! `build.rs` enables `#[cfg(turbo_avx512)]` to compile the full AVX-512 + GFNI + VPCLMULQDQ Turbo kernels.
 //! On `aarch64` with AES + SHA3 (`#[cfg(turbo_neon)]`) the PCS/NTT/Merkle kernels run on NEON through `simd512`.
-//! On `x86_64` with AVX2 + PCLMULQDQ + VPCLMULQDQ but no AVX-512 (`#[cfg(turbo_avx2)]`: Zen 3, Alder Lake) the
+//! On `x86_64` with AVX2 + PCLMULQDQ but no AVX-512 (`#[cfg(turbo_avx2)]`: Haswell and later, Zen 1 and later) the
 //! same kernels run on `simd512`'s AVX-512 surface over two YMM registers, the commit on EF's NTT and EF's
 //! four-way AVX2 Keccak; with GFNI as well (`#[cfg(turbo_avx2_gfni)]`: Alder Lake and later Intel cores) so do the
 //! Keccak GKR kernels and the `K=3` witness.
-//! On other targets (`x86-64-v3` without carry-less multiply, baseline `x86-64`, etc.),
+//! On other targets (`x86-64-v3`, which leaves out carry-less multiply, baseline `x86-64`, etc.),
 //! transparently falls back to 100% byte-identical portable kernels while keeping THP buffer helpers and
 //! the full public API intact.
 
