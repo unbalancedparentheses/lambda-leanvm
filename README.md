@@ -86,7 +86,7 @@ A proof spends most of its time in a few phases. Turbo rewrites the inner loops 
 ./scripts/bench_matrix.py          # every CPU target this machine can run, 10 repeats each -> notes/benchmarks.md
 ```
 
-`bench_matrix.py` builds the benchmark once per CPU target (`--list` shows them: this machine's native build, and on x86 also builds for Intel 12th gen+, Zen 3, Haswell/Skylake and Zen 2). It skips any target this machine can't run, waits for the machine to be quiet (`--max-load`, default 3), and writes a summary table plus every target's full table.
+`bench_matrix.py` builds the benchmark once per CPU target (`--list` shows them: this machine's native build, and on x86 also builds for Intel 12th gen+, Zen 3, Skylake-SP/Cascade Lake, Haswell/Skylake and Zen 2). It skips any target this machine can't run, waits for the machine to be quiet (`--max-load`, default 3), and writes a summary table plus every target's full table.
 
 Or run the end-to-end benchmark directly:
 

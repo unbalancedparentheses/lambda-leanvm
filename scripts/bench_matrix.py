@@ -36,6 +36,7 @@ TARGETS = [
     ("native", "-C target-cpu=native", None),
     ("intel12", "-C target-cpu=znver3 -C target-feature=+gfni", "Intel 12th gen and later (AVX2 + VPCLMULQDQ + GFNI)"),
     ("zen3", "-C target-cpu=znver3", "AMD Zen 3 (AVX2 + VPCLMULQDQ)"),
+    ("cascadelake", "-C target-cpu=cascadelake", "Intel Skylake-SP / Cascade Lake (AVX-512 without GFNI or VPCLMULQDQ)"),
     ("haswell", "-C target-cpu=haswell", "Intel Haswell / Skylake (AVX2 + PCLMULQDQ)"),
     ("zen2", "-C target-cpu=znver2", "AMD Zen 2 (AVX2 + PCLMULQDQ)"),
 ]
@@ -81,6 +82,8 @@ def code_path(rustflags: str) -> str:
         return "AVX-512"
     if has("aes", "sha3"):
         return "NEON"
+    if has("avx512f") and has("avx2", "pclmulqdq") and not has("gfni"):
+        return "AVX2 (AVX-512 without GFNI)"
     if has("avx2", "pclmulqdq", "gfni"):
         return "AVX2 + GFNI"
     if has("avx2", "pclmulqdq"):
