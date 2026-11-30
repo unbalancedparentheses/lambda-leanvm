@@ -23,15 +23,15 @@ We compare against EF's **`experimental_prover`**, its fastest, heavily optimize
 | Machine | Rate 1/2 | Rate 1/4 | 8→1 recursion (1/2, 1/4) | Peak RAM (1/2, 1/4) |
 | :--- | :---: | :---: | :---: | :---: |
 | AMD Ryzen 9 9950X3D (AVX-512) | **1.20×** | **1.16×** | — | — |
-| AMD Ryzen 9 9950X (AVX-512) | **1.17×** | **1.12×** | 1.16×, 1.10× | −26%, −27% |
-| Intel 12th gen and later (AVX2 + GFNI) † | **1.12×** | **1.11×** | 1.09×, 1.08× | −25%, −26% |
-| AMD Zen 3 (AVX2 + VPCLMULQDQ) † | **1.10×** | **1.08×** | 1.07×, 1.06× | −25%, −27% |
-| Intel Haswell / Skylake (AVX2 + PCLMULQDQ) † | **1.08×** | **1.06×** | 1.08×, 1.05× | −22%, −23% |
-| AMD Zen 2 (AVX2 + PCLMULQDQ) † | **1.05×** | **1.03×** | 1.08×, 1.09× | −22%, −23% |
-| Intel Skylake-SP / Cascade Lake (AVX-512 without GFNI) † | **1.04×** | **1.02×** | 1.06×, 1.09× | −22%, −24% |
+| AMD Ryzen 9 9950X (AVX-512) | **1.21×** | **1.15×** | 1.20×, 1.13× | −25%, −28% |
+| Intel 12th gen and later (AVX2 + GFNI) † | **1.13×** | **1.12×** | 1.12×, 1.13× | −25%, −27% |
+| AMD Zen 3 (AVX2 + VPCLMULQDQ) † | **1.10×** | **1.10×** | 1.10×, 1.11× | −25%, −27% |
+| Intel Haswell / Skylake (AVX2 + PCLMULQDQ) † | **1.07×** | **1.07×** | 1.06×, 1.08× | −23%, −23% |
+| AMD Zen 2 (AVX2 + PCLMULQDQ) † | **1.09×** | **1.06×** | 1.12×, 1.09× | −23%, −24% |
+| Intel Skylake-SP / Cascade Lake (AVX-512 without GFNI) † | **1.07×** | **1.05×** | 1.11×, 1.09× | −22%, −23% |
 | Apple M5 Max (NEON), sustained | **1.03×** | **1.02×** | about 1.00× | −3%, +2% |
 
-- **How each was measured:** the median of 10 alternating EF/Turbo warm runs (5 for the † builds; the Zen 3, Haswell, Zen 2 and Cascade Lake ones ran at a load of 5 rising to 15–22, so their speedups carry a few percent of noise, while their peak RAM does not). On the 9950X3D it's the median of 3–4 rounds × 8 warm runs. On the Mac it's sustained runs: warm runs 5–16 of each process, 6 rounds, with a 60 s cool-down between processes; its peak RAM is each prover alone in its own process (EF 3.96 vs Turbo 3.86 GiB at rate 1/2, 4.64 vs 4.72 GiB at rate 1/4, 3 rounds each). Per-run ranges are in [`notes/benchmarks.md`](notes/benchmarks.md).
+- **How each was measured:** the median of 10 alternating EF/Turbo warm runs, each build started on a quiet machine (load below 3), with `scripts/bench_matrix.py` on 2026-11-30. On the 9950X3D it's the median of 3–4 rounds × 8 warm runs. On the Mac it's sustained runs: warm runs 5–16 of each process, 6 rounds, with a 60 s cool-down between processes; its peak RAM is each prover alone in its own process (EF 3.96 vs Turbo 3.86 GiB at rate 1/2, 4.64 vs 4.72 GiB at rate 1/4, 3 rounds each). Per-run ranges are in [`notes/benchmarks.md`](notes/benchmarks.md).
 - **† These rows ran on the 9950X**, built with each CPU's exact instruction set (`-C target-cpu=` `znver3` plus `+gfni` for Intel 12th gen, `cascadelake`, `znver3`, `haswell`, `znver2`). That is the code those CPUs run, but on this machine's caches and memory; it has not been measured on the CPUs themselves.
 - **Against EF `stable_prover`:** Turbo is about 2.2–2.5× faster on x86.
 - **Running two trees at once** (one per CCD on a 9950X) gives about 1.2–1.3× more throughput than EF.
