@@ -7,8 +7,13 @@
 //!    for 22-pt, well inside Zen 5's 48 KiB L1d; 102.4 KiB witness block stays in 1 MiB L2).
 //! 3. Clean `#[inline(always)]` helpers enabled globally by `-C target-cpu=native`.
 
+// AVX-512's own intrinsics, or on AVX2 + GFNI the same surface over two YMM registers.
+#[cfg(turbo_avx512)]
 use core::arch::x86_64::*;
+#[cfg(not(turbo_avx512))]
+use crate::simd512::*;
 
+#[cfg(turbo_avx512)]
 use primitives::field::gf2_64x2::x86_64::{reduce_halves512, times_x512};
 use primitives::field::{F128, F128Unreduced, powers};
 use primitives::hash::positions::row_positions;
@@ -18,6 +23,7 @@ use keccak_gkr::kernels::GROUP;
 use keccak_gkr::rmfe::RMFE;
 
 use crate::gkr_tables::byte_planes_to_words;
+#[cfg(turbo_avx512)]
 use primitives::simd::transpose8;
 
 const BLOCK_WORDS: usize = 8;

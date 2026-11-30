@@ -410,7 +410,8 @@ pub(crate) fn build_leaves(
     }
 
     // Side 2 (`count`) is pure base-field `F64` (`c1 == 0`)!
-    let count_is_base = blocks
+    let count_is_base = !gkr::ef_bus_gkr()
+        && blocks
         .iter()
         .filter(|b| b.side == 2)
         .all(|b| b.const_part.c1 == 0 && b.terms.iter().all(|&(_, c)| c.c1 == 0));
@@ -419,13 +420,8 @@ pub(crate) fn build_leaves(
     // AND level-2 `fours` directly into pre-transposed THP `Group` / `BaseGroup` layout (single
     // transpose in `leaf.rs`, ZERO `V128::load_runs` / `transpose8` across 568 MiB in `layer=2`
     // AND 142 MiB in `layer=4`!).
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "vpclmulqdq"
-    ))]
-    if lens[0] >= 4096 {
+    #[cfg(turbo_bus_vertical)]
+    if lens[0] >= 4096 && !gkr::ef_bus_gkr() {
         const CHUNK_G: usize = 1 << 10;
         const CHUNKED_G: usize = 8; // 256 rows = 4 leaf Groups = 1 fours Group
         let mut ext_groups: [Vec<MaybeUninit<gkr::Group>>; 2] = [

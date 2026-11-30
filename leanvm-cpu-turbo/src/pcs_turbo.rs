@@ -3260,7 +3260,7 @@ pub fn open_commitment_turbo_raw(
     let mut lanes = LaneRoundsTurbo::new(stack, a, n_terms, terms, lane_block);
     let mut rounds = Vec::with_capacity(config.initial_k);
     let mut round_ms = [0.0f64; 8];
-    let keep_stack = matches!(prover_data.codeword, TurboCodeword::Nothing(..));
+    let keep_stack = prover_data.codeword.keeps_nothing();
     for r_idx in 0..config.initial_k {
         let tr = Instant::now();
         let tbl = lanes.table(keep_stack, ws);

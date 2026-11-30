@@ -40,12 +40,7 @@ fn window_rows(total: usize) -> usize {
     total.div_ceil(tasks).clamp(64, 1 << 10)
 }
 
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "avx512bw",
-    target_feature = "vpclmulqdq"
-))]
+#[cfg(turbo_bus_vertical)]
 fn add4(a: [F128; 4], b: [F128; 4]) -> [F128; 4] {
     std::array::from_fn(|i| a[i] + b[i])
 }
@@ -62,19 +57,9 @@ fn sum_tasks5(tasks: usize, parallel: bool, f: impl Fn(usize) -> [F128; 5] + Syn
     }
 }
 
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "avx512bw",
-    target_feature = "vpclmulqdq"
-))]
+#[cfg(turbo_bus_vertical)]
 pub use vertical::{BaseGroup, Group};
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "avx512bw",
-    target_feature = "vpclmulqdq"
-))]
+#[cfg(turbo_bus_vertical)]
 pub(crate) use vertical::{pack_and_products_f64_into, pack_and_products_into};
 
 /// A product-tree level: extension-field `F128` for push/pull trees, pure base-field `F64` for
@@ -83,19 +68,9 @@ pub(crate) use vertical::{pack_and_products_f64_into, pack_and_products_into};
 pub enum LevelData {
     Ext(Vec<F128>),
     Base(Vec<F64>),
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "vpclmulqdq"
-    ))]
+    #[cfg(turbo_bus_vertical)]
     ExtGroups(Vec<MaybeUninit<Group>>, usize),
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "vpclmulqdq"
-    ))]
+    #[cfg(turbo_bus_vertical)]
     BaseGroups(Vec<MaybeUninit<BaseGroup>>, usize),
 }
 
@@ -110,12 +85,7 @@ impl LevelData {
         match self {
             Self::Ext(v) => v.len(),
             Self::Base(v) => v.len(),
-            #[cfg(all(
-                target_arch = "x86_64",
-                target_feature = "avx512f",
-                target_feature = "avx512bw",
-                target_feature = "vpclmulqdq"
-            ))]
+            #[cfg(turbo_bus_vertical)]
             Self::ExtGroups(_, n) | Self::BaseGroups(_, n) => *n,
         }
     }
@@ -128,12 +98,7 @@ impl LevelData {
         match self {
             Self::Ext(v) => v[0],
             Self::Base(v) => F128::from(v[0]),
-            #[cfg(all(
-                target_arch = "x86_64",
-                target_feature = "avx512f",
-                target_feature = "avx512bw",
-                target_feature = "vpclmulqdq"
-            ))]
+            #[cfg(turbo_bus_vertical)]
             Self::ExtGroups(..) | Self::BaseGroups(..) => {
                 unreachable!("root layer is never stored in pre-packed Group layout")
             }
@@ -152,12 +117,7 @@ impl LevelData {
                 [l] => [F128::from(*l), F128::ONE],
                 _ => unreachable!("the root's children have at most two explicit nodes"),
             },
-            #[cfg(all(
-                target_arch = "x86_64",
-                target_feature = "avx512f",
-                target_feature = "avx512bw",
-                target_feature = "vpclmulqdq"
-            ))]
+            #[cfg(turbo_bus_vertical)]
             Self::ExtGroups(..) | Self::BaseGroups(..) => {
                 unreachable!("root-most layer is never stored in pre-packed Group layout")
             }
@@ -168,19 +128,9 @@ impl LevelData {
 /// `out[i] = ∏ current[4i..4i+4]`, for `out.len() == current.len() / 4`. Returns `out`, written.
 pub(crate) fn products_into<'o>(current: &[F128], out: &'o mut [MaybeUninit<F128>]) -> &'o mut [F128] {
     assert_eq!(out.len(), current.len() / 4, "a product per four-tuple");
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "vpclmulqdq"
-    ))]
+    #[cfg(turbo_bus_vertical)]
     let done = vertical::products_into(current, out);
-    #[cfg(not(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "vpclmulqdq"
-    )))]
+    #[cfg(not(turbo_bus_vertical))]
     let done = 0;
     for (row, slot) in out.iter_mut().enumerate().skip(done) {
         let [left, right] = mul2(
@@ -195,19 +145,9 @@ pub(crate) fn products_into<'o>(current: &[F128], out: &'o mut [MaybeUninit<F128
 /// Pure base-field `F64` four-tuple products (`3×` fewer `VPCLMULQDQ` than `F128`!).
 pub(crate) fn products_f64_into<'o>(current: &[F64], out: &'o mut [MaybeUninit<F64>]) -> &'o mut [F64] {
     assert_eq!(out.len(), current.len() / 4, "a product per four-tuple");
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "vpclmulqdq"
-    ))]
+    #[cfg(turbo_bus_vertical)]
     let done = vertical::products_f64_into(current, out);
-    #[cfg(not(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "vpclmulqdq"
-    )))]
+    #[cfg(not(turbo_bus_vertical))]
     let done = 0;
     for (row, slot) in out.iter_mut().enumerate().skip(done) {
         let l = current[4 * row] * current[4 * row + 1];
@@ -290,12 +230,7 @@ fn next_level(current: &LevelData) -> LevelData {
     match current {
         LevelData::Ext(v) => LevelData::Ext(next_level_ext(v)),
         LevelData::Base(v) => LevelData::Base(next_level_base(v)),
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "vpclmulqdq"
-        ))]
+        #[cfg(turbo_bus_vertical)]
         LevelData::ExtGroups(..) | LevelData::BaseGroups(..) => {
             unreachable!("next_level is only called on levels >= 4 (fours/sixteens)")
         }
@@ -337,12 +272,7 @@ fn build_layers(leaves: Leaves, mu: usize) -> Vec<LevelData> {
                 [left, right] => LevelData::Base(vec![*left * *right]),
                 _ => unreachable!("the final binary layer has at most two explicit nodes"),
             },
-            #[cfg(all(
-                target_arch = "x86_64",
-                target_feature = "avx512f",
-                target_feature = "avx512bw",
-                target_feature = "vpclmulqdq"
-            ))]
+            #[cfg(turbo_bus_vertical)]
             LevelData::ExtGroups(..) | LevelData::BaseGroups(..) => {
                 unreachable!("final binary layer is never in pre-packed Group layout")
             }
@@ -355,12 +285,7 @@ struct SplitEq {
     lo: Vec<F128>,
     hi: Vec<F128>,
     lo_bits: usize,
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "vpclmulqdq"
-    ))]
+    #[cfg(turbo_bus_vertical)]
     lo8: Vec<vertical::V128>,
 }
 
@@ -370,12 +295,7 @@ impl SplitEq {
         let (low, high) = vars.split_at(lo_bits);
         let lo = eq_table(low);
         Self {
-            #[cfg(all(
-                target_arch = "x86_64",
-                target_feature = "avx512f",
-                target_feature = "avx512bw",
-                target_feature = "vpclmulqdq"
-            ))]
+            #[cfg(turbo_bus_vertical)]
             lo8: lo.as_chunks::<8>().0.iter().map(vertical::V128::load).collect(),
             lo,
             hi: eq_table(high),
@@ -431,12 +351,7 @@ impl SplitEq {
         total
     }
 
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "vpclmulqdq"
-    ))]
+    #[cfg(turbo_bus_vertical)]
     fn sum_groups(&self, range: Range<usize>) -> F128 {
         let shift = self.lo_bits - 3;
         let mask = (1usize << shift) - 1;
@@ -481,12 +396,7 @@ fn quartic_summand(lines: [[F128; 2]; 4], equality: F128) -> [F128Unreduced; 5] 
 
 /// The base values as extension ones, converted across the pool: a count tree's first layer is millions of
 /// values, too many for the dispatching thread alone.
-#[cfg(not(all(
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "avx512bw",
-    target_feature = "vpclmulqdq"
-)))]
+#[cfg(not(turbo_bus_vertical))]
 fn base_to_ext(v: &[F64]) -> Vec<F128> {
     const CHUNK: usize = 1 << 14;
     let mut out = primitives::uninit_vec::<F128>(v.len());
@@ -528,47 +438,35 @@ fn runs<'a>(range: Range<usize>, ones: &'a [Range<usize>]) -> impl Iterator<Item
     })
 }
 
+/// `BUS_GKR=ef` on an AVX2 build (`turbo_bus_emulated`): [`prove_products`] runs EF's Bus GKR, on EF's own AVX2
+/// kernels, instead of Turbo's on the emulated AVX-512 surface. EF's takes every tree in `F128` rows, so the leaf
+/// builder then makes plain extension-field levels.
+pub(crate) fn ef_bus_gkr() -> bool {
+    #[cfg(turbo_bus_emulated)]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("BUS_GKR").ok().as_deref() == Some("ef"))
+    }
+    #[cfg(not(turbo_bus_emulated))]
+    false
+}
+
 pub(crate) const SKIP_IDENTITY: bool = cfg!(target_arch = "x86_64");
 
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "avx512bw",
-    target_feature = "vpclmulqdq"
-))]
+#[cfg(turbo_bus_vertical)]
 const VERTICAL_ROWS: usize = 1 << 10;
 
 struct QuaternaryLayerState {
     values: Vec<F128>,
     base_values: Option<Vec<F64>>,
     logical_rows: usize,
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "vpclmulqdq"
-    ))]
+    #[cfg(turbo_bus_vertical)]
     init_groups: Option<Vec<MaybeUninit<vertical::Group>>>,
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "vpclmulqdq"
-    ))]
+    #[cfg(turbo_bus_vertical)]
     init_base_groups: Option<Vec<MaybeUninit<vertical::BaseGroup>>>,
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "vpclmulqdq"
-    ))]
+    #[cfg(turbo_bus_vertical)]
     groups: Vec<MaybeUninit<vertical::Group>>,
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "vpclmulqdq"
-    ))]
+    #[cfg(turbo_bus_vertical)]
     spare: Vec<MaybeUninit<vertical::Group>>,
     ones: Vec<Range<usize>>,
 }
@@ -578,37 +476,17 @@ impl QuaternaryLayerState {
         data: LevelData,
         width: usize,
         ones: Vec<Range<usize>>,
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "vpclmulqdq"
-        ))]
+        #[cfg(turbo_bus_vertical)]
         mut groups: Vec<MaybeUninit<vertical::Group>>,
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "vpclmulqdq"
-        ))]
+        #[cfg(turbo_bus_vertical)]
         mut spare: Vec<MaybeUninit<vertical::Group>>,
     ) -> Self {
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "vpclmulqdq"
-        ))]
+        #[cfg(turbo_bus_vertical)]
         {
             groups.clear();
             spare.clear();
         }
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "vpclmulqdq"
-        ))]
+        #[cfg(turbo_bus_vertical)]
         let (mut init_groups, mut init_base_groups) = (None, None);
         let (values, base_values) = match data {
             LevelData::Ext(mut v) => {
@@ -621,31 +499,16 @@ impl QuaternaryLayerState {
                 v.resize(4 * v.len().max(1).div_ceil(4), F64::ONE);
                 debug_assert_eq!(v.len() % 4, 0);
                 debug_assert!(v.len() <= 4 * width);
-                #[cfg(all(
-                    target_arch = "x86_64",
-                    target_feature = "avx512f",
-                    target_feature = "avx512bw",
-                    target_feature = "vpclmulqdq"
-                ))]
+                #[cfg(turbo_bus_vertical)]
                 if width >= VERTICAL_ROWS {
                     (Vec::new(), Some(v))
                 } else {
                     (v.into_iter().map(F128::from).collect(), None)
                 }
-                #[cfg(not(all(
-                    target_arch = "x86_64",
-                    target_feature = "avx512f",
-                    target_feature = "avx512bw",
-                    target_feature = "vpclmulqdq"
-                )))]
+                #[cfg(not(turbo_bus_vertical))]
                 (base_to_ext(&v), None)
             }
-            #[cfg(all(
-                target_arch = "x86_64",
-                target_feature = "avx512f",
-                target_feature = "avx512bw",
-                target_feature = "vpclmulqdq"
-            ))]
+            #[cfg(turbo_bus_vertical)]
             LevelData::ExtGroups(g, n) => {
                 if width >= VERTICAL_ROWS {
                     init_groups = Some(g);
@@ -656,12 +519,7 @@ impl QuaternaryLayerState {
                     (v, None)
                 }
             }
-            #[cfg(all(
-                target_arch = "x86_64",
-                target_feature = "avx512f",
-                target_feature = "avx512bw",
-                target_feature = "vpclmulqdq"
-            ))]
+            #[cfg(turbo_bus_vertical)]
             LevelData::BaseGroups(g, n) => {
                 if width >= VERTICAL_ROWS {
                     init_base_groups = Some(g);
@@ -677,45 +535,20 @@ impl QuaternaryLayerState {
             values,
             base_values,
             logical_rows: width,
-            #[cfg(all(
-                target_arch = "x86_64",
-                target_feature = "avx512f",
-                target_feature = "avx512bw",
-                target_feature = "vpclmulqdq"
-            ))]
+            #[cfg(turbo_bus_vertical)]
             init_groups,
-            #[cfg(all(
-                target_arch = "x86_64",
-                target_feature = "avx512f",
-                target_feature = "avx512bw",
-                target_feature = "vpclmulqdq"
-            ))]
+            #[cfg(turbo_bus_vertical)]
             init_base_groups,
-            #[cfg(all(
-                target_arch = "x86_64",
-                target_feature = "avx512f",
-                target_feature = "avx512bw",
-                target_feature = "vpclmulqdq"
-            ))]
+            #[cfg(turbo_bus_vertical)]
             groups,
-            #[cfg(all(
-                target_arch = "x86_64",
-                target_feature = "avx512f",
-                target_feature = "avx512bw",
-                target_feature = "vpclmulqdq"
-            ))]
+            #[cfg(turbo_bus_vertical)]
             spare,
             ones,
         }
     }
 
     fn ensure_ext_values(&mut self) {
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "vpclmulqdq"
-        ))]
+        #[cfg(turbo_bus_vertical)]
         {
             self.leave_groups();
             if let Some(g) = self.init_groups.take() {
@@ -733,23 +566,13 @@ impl QuaternaryLayerState {
     }
 
     fn fold(&mut self, challenge: F128) {
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "vpclmulqdq"
-        ))]
+        #[cfg(turbo_bus_vertical)]
         self.leave_groups();
         self.ensure_ext_values();
         self.fold_scalar(challenge);
     }
 
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "vpclmulqdq"
-    ))]
+    #[cfg(turbo_bus_vertical)]
     fn split(&mut self) -> (vertical::Input<'_>, &mut Vec<MaybeUninit<vertical::Group>>) {
         let data = if !self.groups.is_empty() {
             vertical::Data::Groups(&self.groups)
@@ -765,12 +588,7 @@ impl QuaternaryLayerState {
         (vertical::Input { data, ones: &self.ones }, &mut self.spare)
     }
 
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "vpclmulqdq"
-    ))]
+    #[cfg(turbo_bus_vertical)]
     fn input_view(&self) -> vertical::Input<'_> {
         let data = if !self.groups.is_empty() {
             vertical::Data::Groups(&self.groups)
@@ -786,12 +604,7 @@ impl QuaternaryLayerState {
         vertical::Input { data, ones: &self.ones }
     }
 
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "vpclmulqdq"
-    ))]
+    #[cfg(turbo_bus_vertical)]
     fn leave_groups(&mut self) {
         if !self.groups.is_empty() {
             self.values = vertical::to_rows(&self.groups, &self.ones);
@@ -971,12 +784,7 @@ fn round_messages_all(
     r_active: F128,
     claims: &[F128; N_BUS_TREES],
 ) -> ([[F128; 4]; N_BUS_TREES], [F128; N_BUS_TREES]) {
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "vpclmulqdq"
-    ))]
+    #[cfg(turbo_bus_vertical)]
     if trees[0].logical_rows >= VERTICAL_ROWS && !r_active.is_zero() {
         let inputs = trees.each_ref().map(QuaternaryLayerState::input_view);
         return vertical::message_all_4pt(inputs, eq, trees[0].logical_rows, r_active, claims);
@@ -997,12 +805,7 @@ fn fold_and_message(
     r_next: F128,
     next_claims: &[F128; N_BUS_TREES],
 ) -> ([[F128; 4]; N_BUS_TREES], [F128; N_BUS_TREES]) {
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "vpclmulqdq"
-    ))]
+    #[cfg(turbo_bus_vertical)]
     {
         if trees[0].logical_rows >= VERTICAL_ROWS && !r_next.is_zero() {
             let logical_rows = trees[0].logical_rows;
@@ -1038,14 +841,13 @@ fn fold_and_message(
     (msgs, q0s)
 }
 
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx512f",
-    target_feature = "avx512bw",
-    target_feature = "vpclmulqdq"
-))]
+#[cfg(turbo_bus_vertical)]
 mod vertical {
+    // AVX-512's own intrinsics, or on AVX2 the same surface over two YMM registers.
+    #[cfg(not(turbo_bus_emulated))]
     use core::arch::x86_64::*;
+    #[cfg(turbo_bus_emulated)]
+    use leanvm_cpu_turbo::simd512::*;
     use std::mem::MaybeUninit;
     use std::ops::{Add, Mul};
     use std::ops::Range;
@@ -1053,6 +855,7 @@ mod vertical {
 
     use super::{N_BUS_TREES, STREAM_CUTOFF_BYTES, SplitEq, add4, coarsen};
     use primitives::field::{F64, F128};
+    #[cfg(not(turbo_bus_emulated))]
     use primitives::simd::{from_words, transpose8};
     use primitives::stream::Stream;
 
@@ -3179,6 +2982,22 @@ pub fn y_grind(step: usize, last: bool) -> u32 {
 }
 
 pub(crate) fn prove_products(leaves: [Leaves; N_BUS_TREES], ps: &mut ProverState) -> Products {
+    #[cfg(turbo_bus_emulated)]
+    if ef_bus_gkr() {
+        let ext = |level: LevelData| match level {
+            LevelData::Ext(v) => v,
+            _ => unreachable!("the leaf builder makes plain extension-field levels for EF's Bus GKR"),
+        };
+        let leaves = leaves.map(|l| crate::gkr_ef::Leaves {
+            values: ext(l.values),
+            fours: ext(l.fours),
+            sixteens: ext(l.sixteens),
+            ones: l.ones,
+        });
+        let p = crate::gkr_ef::prove_products(leaves, ps);
+        return Products { point: p.point, values: p.values };
+    }
+    #[allow(unreachable_code)]
     let mu = crate::log2_ceil_usize(leaves[0].values.len());
     assert!(
         leaves
@@ -3205,12 +3024,7 @@ pub(crate) fn prove_products(leaves: [Leaves; N_BUS_TREES], ps: &mut ProverState
     let mut values = roots;
 
     // Reusable intra-proof ping-pong buffers across GKR layers (zero cross-proof RSS bloat!).
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "vpclmulqdq"
-    ))]
+    #[cfg(turbo_bus_vertical)]
     let (mut pool_groups, mut pool_spare): (
         [Vec<MaybeUninit<vertical::Group>>; N_BUS_TREES],
         [Vec<MaybeUninit<vertical::Group>>; N_BUS_TREES],
@@ -3246,12 +3060,7 @@ pub(crate) fn prove_products(leaves: [Leaves; N_BUS_TREES], ps: &mut ProverState
             } else {
                 Vec::new()
             };
-            #[cfg(all(
-                target_arch = "x86_64",
-                target_feature = "avx512f",
-                target_feature = "avx512bw",
-                target_feature = "vpclmulqdq"
-            ))]
+            #[cfg(turbo_bus_vertical)]
             {
                 QuaternaryLayerState::new(
                     data,
@@ -3261,12 +3070,7 @@ pub(crate) fn prove_products(leaves: [Leaves; N_BUS_TREES], ps: &mut ProverState
                     std::mem::take(&mut pool_spare[tree]),
                 )
             }
-            #[cfg(not(all(
-                target_arch = "x86_64",
-                target_feature = "avx512f",
-                target_feature = "avx512bw",
-                target_feature = "vpclmulqdq"
-            )))]
+            #[cfg(not(turbo_bus_vertical))]
             {
                 QuaternaryLayerState::new(data, width, tree_ones)
             }
@@ -3278,12 +3082,7 @@ pub(crate) fn prove_products(leaves: [Leaves; N_BUS_TREES], ps: &mut ProverState
         let mut fold_ms = 0.0f64;
         let mut round = 0usize;
 
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "vpclmulqdq"
-        ))]
+        #[cfg(turbo_bus_vertical)]
         let use_two_rounds = {
             static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *ENABLED.get_or_init(|| std::env::var("BUS_TWO_ROUNDS").ok().as_deref() != Some("0"))
@@ -3292,12 +3091,7 @@ pub(crate) fn prove_products(leaves: [Leaves; N_BUS_TREES], ps: &mut ProverState
         #[allow(unused_mut)]
         let mut pending_single: Option<([[F128; 4]; N_BUS_TREES], [F128; N_BUS_TREES])> = None;
 
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "vpclmulqdq"
-        ))]
+        #[cfg(turbo_bus_vertical)]
         if use_two_rounds && round_count >= 2 && trees[0].logical_rows >= vertical::TWO_ROUND_ROWS {
             let eq2 = SplitEq::new(&point[2..]);
             let inputs = trees.each_ref().map(QuaternaryLayerState::input_view);
@@ -3487,12 +3281,7 @@ pub(crate) fn prove_products(leaves: [Leaves; N_BUS_TREES], ps: &mut ProverState
                 high_challenge,
             );
         }
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "vpclmulqdq"
-        ))]
+        #[cfg(turbo_bus_vertical)]
         for (t, tree) in trees.into_iter().enumerate() {
             pool_groups[t] = tree.groups;
             pool_spare[t] = tree.spare;
@@ -3560,12 +3349,7 @@ mod tests {
         let p2 = prod_base(&base2);
         let claims = [mle_eval_f128(&p0, &pt), mle_eval_f128(&p1, &pt), mle_eval_f128(&p2, &pt)];
 
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "vpclmulqdq"
-        ))]
+        #[cfg(turbo_bus_vertical)]
         let mut trees = {
             let mut g0 = vec![MaybeUninit::<Group>::uninit(); n_elems / 64];
             let mut f0 = level(live_elems / 4);
@@ -3604,12 +3388,7 @@ mod tests {
             ]
         };
 
-        #[cfg(not(all(
-            target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "avx512bw",
-            target_feature = "vpclmulqdq"
-        )))]
+        #[cfg(not(turbo_bus_vertical))]
         let mut trees = [
             QuaternaryLayerState::new(LevelData::Ext(ext0), width, ones_rows.clone()),
             QuaternaryLayerState::new(LevelData::Ext(ext1), width, ones_rows.clone()),
@@ -3641,12 +3420,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "vpclmulqdq"
-    ))]
+    #[cfg(turbo_bus_vertical)]
     #[test]
     fn bus_gkr_two_rounds_matches_single_rounds() {
         let width = vertical::TWO_ROUND_ROWS;

@@ -3,7 +3,11 @@
 //! On `x86_64` targets with AVX-512F + AVX-512BW + GFNI + VPCLMULQDQ (e.g., AMD Zen 4/5, Intel Ice Lake+),
 //! `build.rs` enables `#[cfg(turbo_avx512)]` to compile the full AVX-512 + GFNI + VPCLMULQDQ Turbo kernels.
 //! On `aarch64` with AES + SHA3 (`#[cfg(turbo_neon)]`) the PCS/NTT/Merkle kernels run on NEON through `simd512`.
-//! On other targets (`x86-64-v3` AVX2, baseline `x86-64`, etc.),
+//! On `x86_64` with AVX2 + PCLMULQDQ + VPCLMULQDQ but no AVX-512 (`#[cfg(turbo_avx2)]`: Zen 3, Alder Lake) the
+//! same kernels run on `simd512`'s AVX-512 surface over two YMM registers, the commit on EF's NTT and EF's
+//! four-way AVX2 Keccak; with GFNI as well (`#[cfg(turbo_avx2_gfni)]`: Alder Lake and later Intel cores) so do the
+//! Keccak GKR kernels and the `K=3` witness.
+//! On other targets (`x86-64-v3` without carry-less multiply, baseline `x86-64`, etc.),
 //! transparently falls back to 100% byte-identical portable kernels while keeping THP buffer helpers and
 //! the full public API intact.
 
@@ -17,23 +21,23 @@
     clippy::chunks_exact_to_as_chunks
 )]
 
-#[cfg(turbo_avx512)]
+#[cfg(any(turbo_avx512, turbo_avx2_gfni))]
 pub mod gkr_products;
-#[cfg(turbo_avx512)]
+#[cfg(any(turbo_avx512, turbo_avx2_gfni))]
 pub mod gkr_skip;
-#[cfg(turbo_avx512)]
+#[cfg(any(turbo_avx512, turbo_avx2_gfni))]
 pub mod gkr_tables;
-#[cfg(any(turbo_avx512, turbo_neon))]
+#[cfg(any(turbo_avx512, turbo_neon, turbo_avx2))]
 pub mod ntt_turbo;
-#[cfg(any(turbo_avx512, turbo_neon))]
+#[cfg(any(turbo_avx512, turbo_neon, turbo_avx2))]
 pub mod simd512;
 
-#[cfg(turbo_avx512)]
+#[cfg(any(turbo_avx512, turbo_avx2_gfni))]
 pub mod gkr_turbo;
 #[cfg(all(not(turbo_avx512), target_arch = "aarch64", target_feature = "aes"))]
 #[path = "gkr_neon.rs"]
 pub mod gkr_turbo;
-#[cfg(not(any(turbo_avx512, all(target_arch = "aarch64", target_feature = "aes"))))]
+#[cfg(not(any(turbo_avx512, turbo_avx2_gfni, all(target_arch = "aarch64", target_feature = "aes"))))]
 #[path = "gkr_portable.rs"]
 pub mod gkr_turbo;
 
@@ -43,7 +47,7 @@ pub mod l3;
 /// EF's additive NTT (`experimental_pcs`'s `ntt` module), compiled here from EF's sources unchanged. Its encode hands
 /// each finished block of rows to a sink from inside the deep pass, while the rows are in cache, but EF keeps that
 /// entry point crate-private; the NEON commit calls it with Turbo's leaf hasher as the sink ([`ntt_turbo`]).
-#[cfg(turbo_neon)]
+#[cfg(any(turbo_neon, turbo_avx2))]
 #[path = "../../repos/leanVM/crates/experimental_prover/pcs/src/ntt"]
 #[allow(dead_code, unused_imports, clippy::all)]
 pub(crate) mod ntt_ef {
@@ -106,14 +110,14 @@ pub(crate) mod ntt_ef {
 #[cfg(all(target_arch = "aarch64", target_feature = "sha3", not(turbo_avx512)))]
 pub mod keccak_neon;
 
-#[cfg(any(turbo_avx512, turbo_neon))]
+#[cfg(any(turbo_avx512, turbo_neon, turbo_avx2))]
 pub mod pcs_turbo;
-#[cfg(not(any(turbo_avx512, turbo_neon)))]
+#[cfg(not(any(turbo_avx512, turbo_neon, turbo_avx2)))]
 #[path = "pcs_portable.rs"]
 pub mod pcs_turbo;
 
-#[cfg(turbo_avx512)]
+#[cfg(any(turbo_avx512, turbo_avx2_gfni))]
 pub mod witness_turbo;
-#[cfg(not(turbo_avx512))]
+#[cfg(not(any(turbo_avx512, turbo_avx2_gfni)))]
 #[path = "witness_portable.rs"]
 pub mod witness_turbo;

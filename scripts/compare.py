@@ -297,8 +297,8 @@ def fmt_time(ms: float | None) -> str:
 
 def fmt_rss(ef: float | None, tb: float | None) -> str:
     if ef is not None and tb is not None:
-        pct = (1.0 - tb / ef) * 100.0
-        return f"**{tb:.2f} GiB** vs {ef:.2f} GiB (-{pct:.0f}%)"
+        pct = (tb / ef - 1.0) * 100.0
+        return f"**{tb:.2f} GiB** vs {ef:.2f} GiB ({pct:+.0f}%)"
     if tb is not None:
         return f"{tb:.2f} GiB"
     return "—"

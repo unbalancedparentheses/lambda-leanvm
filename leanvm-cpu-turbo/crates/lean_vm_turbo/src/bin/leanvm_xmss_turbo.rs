@@ -1479,6 +1479,8 @@ fn main() {
         let (mut r_ef_s, mut r_tb_s) = (Vec::with_capacity(repeat), Vec::with_capacity(repeat));
         let (mut last_rec_ef, mut last_rec_tb) = (None, None);
         for _ in 0..repeat {
+            // `SPAN_PROF=1`: each prover's span totals, over every warm recursion.
+            span_prof::resume("rec-ef");
             let t = Instant::now();
             let (ec, ep, _) = aggregate::<ExperimentalProver>(&children, vec![], vec![], None, OutputClaims::All, log_inv_rate)
                 .expect("EF rec");
@@ -1487,6 +1489,7 @@ fn main() {
             r_ef_s.push(ms);
             last_rec_ef = Some((ec, ep));
 
+            span_prof::resume("rec-turbo");
             let t = Instant::now();
             let (tc, tp, _) = aggregate::<TurboLeanVmProver>(&children, vec![], vec![], None, OutputClaims::All, log_inv_rate)
                 .expect("TURBO rec");
@@ -1494,7 +1497,9 @@ fn main() {
             r_tb += ms;
             r_tb_s.push(ms);
             last_rec_tb = Some((tc, tp));
+            span_prof::resume("");
         }
+        span_prof::report_tagged(repeat as f64);
         print_samples("REC EF", &r_ef_s);
         print_samples("REC TURBO", &r_tb_s);
         if let (Some((ec, ep)), Some((tc, tp))) = (last_rec_ef, last_rec_tb) {

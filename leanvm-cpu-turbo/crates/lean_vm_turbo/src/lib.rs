@@ -13,6 +13,12 @@
 pub mod constraints;
 pub mod cpu;
 pub mod gkr;
+/// EF's Bus GKR, compiled here unchanged, which an AVX2 build runs on EF's own AVX2 kernels under `BUS_GKR=ef`
+/// ([`gkr::prove_products`]).
+#[cfg(turbo_bus_emulated)]
+#[path = "../../../../repos/leanVM/crates/experimental_prover/lean_vm_core/src/gkr.rs"]
+#[allow(dead_code, clippy::all)]
+pub(crate) mod gkr_ef;
 pub mod keccak;
 pub mod leaf;
 pub mod pcs;

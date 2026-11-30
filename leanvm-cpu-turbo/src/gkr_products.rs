@@ -7,8 +7,17 @@
 //!    instead of 307 KiB spilling to L2!).
 //! 3. Zero-overhead direct ZMM staging matching Phase 2's 24 ZMM pairs.
 
-use core::arch::x86_64::*;
+// On AVX2 + GFNI the kernels below drop their `target_feature` attributes (the module's cfg already enables what
+// they use), so their intrinsic calls count as unsafe operations; their contracts are unchanged.
+#![cfg_attr(not(turbo_avx512), allow(unsafe_op_in_unsafe_fn))]
 
+// AVX-512's own intrinsics, or on AVX2 + GFNI the same surface over two YMM registers.
+#[cfg(turbo_avx512)]
+use core::arch::x86_64::*;
+#[cfg(not(turbo_avx512))]
+use crate::simd512::*;
+
+#[cfg(turbo_avx512)]
 use primitives::field::gf2_64x2::x86_64::{reduce_halves512, times_x512};
 use primitives::field::F128;
 use verifier::keccak::{BITS, EMBED_BITS, PRODUCT_BITS};
@@ -400,7 +409,7 @@ impl ProductSumsTurbo {
         unsafe { self.block_sums_avx512(s, block, weight, out_acc) };
     }
 
-    #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "gfni", enable = "vpclmulqdq")]
+    #[cfg_attr(turbo_avx512, target_feature(enable = "avx512f", enable = "avx512bw", enable = "gfni", enable = "vpclmulqdq"))]
     #[cfg_attr(target_feature = "avx512vbmi", target_feature(enable = "avx512vbmi"))]
     unsafe fn block_sums_avx512(
         &self,
@@ -524,7 +533,7 @@ impl ProductSumsTurbo {
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "gfni")]
+    #[cfg_attr(turbo_avx512, target_feature(enable = "avx512f", enable = "avx512bw", enable = "gfni"))]
     unsafe fn accumulate_pair_half8(
         row0: *const __m512i,
         row1: *const __m512i,
@@ -588,6 +597,7 @@ fn transpose_lanes_512(x: [__m512i; 4]) -> [__m512i; 4] {
 }
 
 #[inline(always)]
+#[cfg_attr(not(turbo_avx512), allow(unused_unsafe))]
 fn byte_planes_to_words_512(a: &[__m512i; 8]) -> [__m512i; 8] {
     unsafe {
         let u: [__m512i; 8] = std::array::from_fn(|i| {
@@ -628,7 +638,7 @@ fn byte_planes_to_words_512(a: &[__m512i; 8]) -> [__m512i; 8] {
 }
 
 #[inline]
-#[target_feature(enable = "avx512f", enable = "avx512bw")]
+#[cfg_attr(turbo_avx512, target_feature(enable = "avx512f", enable = "avx512bw"))]
 fn interleave_planes_512(a: [__m512i; 8]) -> [__m512i; 8] {
     let u: [__m512i; 8] = std::array::from_fn(|i| {
         let (x, y) = (a[2 * (i / 2)], a[2 * (i / 2) + 1]);

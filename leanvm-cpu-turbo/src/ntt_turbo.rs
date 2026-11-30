@@ -642,13 +642,13 @@ impl Plan {
         }
     }
 
-    #[cfg(turbo_avx512)]
+    #[cfg(any(turbo_avx512, turbo_avx2))]
     fn reads_lanes(&self) -> bool {
         let g = (self.deep_start - self.start).min(self.max_g);
         self.start < self.deep_start && self.num_ntts.is_multiple_of(8) && self.log_d - self.start - g >= LOG_BATCH
     }
 
-    #[cfg(turbo_avx512)]
+    #[cfg(any(turbo_avx512, turbo_avx2))]
     fn rebuilds_from_lanes(&self) -> bool {
         self.reads_lanes() && self.deep_start - self.start <= self.max_g
     }
@@ -678,11 +678,17 @@ impl Plan {
     }
 }
 
+// `Ef` holds EF's crate-private `Codeword`, which only this crate builds and reads.
+#[allow(private_interfaces)]
 pub enum TurboCodeword {
     Whole(Vec<F64>, Plan),
     BeforeDeep(Vec<F64>, Plan),
     /// Half-coset streamed for `> 1 GiB` codewords (e.g. Rate 1/4 `XMSS=1400`): zero codeword kept in RAM!
     Nothing(Plan, usize),
+    /// AVX2: what EF's own encode kept (its plan, its deep pass deferred as EF defers it), for EF's opening to read
+    /// rows from. The domain is `2^log_d` rows.
+    #[cfg(turbo_avx2)]
+    Ef(crate::ntt_ef::Codeword, usize),
 }
 
 impl TurboCodeword {
@@ -691,6 +697,18 @@ impl TurboCodeword {
         match self {
             Self::Whole(v, _) | Self::BeforeDeep(v, _) => Some(into_uninit_vec(v)),
             Self::Nothing(..) => None,
+            #[cfg(turbo_avx2)]
+            Self::Ef(..) => None,
+        }
+    }
+
+    /// Whether none of the codeword was kept, so an opening rebuilds its rows from the message.
+    pub fn keeps_nothing(&self) -> bool {
+        match self {
+            Self::Nothing(..) => true,
+            #[cfg(turbo_avx2)]
+            Self::Ef(kept, _) => matches!(kept, crate::ntt_ef::Codeword::Nothing(..)),
+            _ => false,
         }
     }
 }
@@ -782,7 +800,7 @@ pub fn encode_lane_major_thp(
     encode_lane_major_reusing(ntt, msg, n_lanes, row_words, log_inv_rate, &mut None, on_rows)
 }
 
-#[cfg(turbo_avx512)]
+#[cfg(any(turbo_avx512, turbo_avx2))]
 const KEEP_CODEWORD_MAX_BYTES: usize = 1 << 30;
 
 /// A codeword buffer of `len` words: `slot`'s if it holds that many, else a zeroed one, whose pages the OS maps
@@ -791,7 +809,7 @@ const KEEP_CODEWORD_MAX_BYTES: usize = 1 << 30;
 /// The codeword slots (`PcsWorkspace::codeword_buf`, `l1_codeword_buf`) only ever receive a finished codeword's
 /// words ([`TurboCodeword::into_uninit_buf`]), whose length is the initialized prefix: so a buffer at least `len`
 /// long holds `len` initialized words.
-#[cfg(turbo_neon)]
+#[cfg(any(turbo_neon, turbo_avx2))]
 fn take_or_zero(slot: &mut Option<Vec<MaybeUninit<F64>>>, len: usize) -> Vec<F64> {
     match slot.take() {
         Some(mut v) if v.len() >= len => {
@@ -803,14 +821,14 @@ fn take_or_zero(slot: &mut Option<Vec<MaybeUninit<F64>>>, len: usize) -> Vec<F64
     }
 }
 
-#[cfg(turbo_neon)]
+#[cfg(any(turbo_neon, turbo_avx2))]
 fn as_uninit(words: &mut [F64]) -> &mut [MaybeUninit<F64>] {
     // SAFETY: same layout; writes through it keep every word initialized.
     unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), words.len()) }
 }
 
 /// The twiddles of EF's NTT as compiled here ([`crate::ntt_ef`]) for a `2^log_d`-row domain, built once a size.
-#[cfg(turbo_neon)]
+#[cfg(any(turbo_neon, turbo_avx2))]
 fn ef_ntt(log_d: usize) -> std::sync::Arc<crate::ntt_ef::AdditiveNttF64> {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
@@ -837,7 +855,7 @@ pub fn encode_lane_major_reusing(
 ) -> TurboCodeword {
     #[cfg(turbo_avx512)]
     return encode_lane_major_fused(ntt, msg, n_lanes, row_words, log_inv_rate, buf_reuse, on_rows);
-    #[cfg(turbo_neon)]
+    #[cfg(any(turbo_neon, turbo_avx2))]
     {
         assert!(n_lanes > 0 && n_lanes <= row_words, "n_lanes must lie in 1..={row_words}");
         assert!(msg.len().is_multiple_of(n_lanes), "msg must hold whole lanes");
@@ -846,6 +864,21 @@ pub fn encode_lane_major_reusing(
         let log_rows = log2_strict_usize(msg_rows);
         let plan = Plan::new(log_rows + log_inv_rate, row_words, log_inv_rate);
         let _ = ntt;
+        // Above 1 GiB, as EF's commit and the AVX-512 one do: encode by half cosets, keep nothing, and let the
+        // opening rebuild its rows from the message. (On Apple silicon EF keeps it whole, and so does NEON here.)
+        #[cfg(turbo_avx2)]
+        if (row_words << plan.log_d) * size_of::<F64>() > KEEP_CODEWORD_MAX_BYTES && plan.rebuilds_from_lanes() {
+            drop(buf_reuse.take());
+            let kept = ef_ntt(plan.log_d).encode_lane_major(
+                msg,
+                n_lanes,
+                row_words,
+                log_inv_rate,
+                crate::ntt_ef::Keep::Nothing,
+                on_rows,
+            );
+            return TurboCodeword::Ef(kept, plan.log_d);
+        }
         let mut data = take_or_zero(buf_reuse, row_words << plan.log_d);
         crate::ntt_ef::encode_lane_major_into(
             &ef_ntt(plan.log_d),
@@ -1135,12 +1168,27 @@ pub fn encode_interleaved_reusing(
 ) -> TurboCodeword {
     #[cfg(turbo_avx512)]
     return encode_interleaved_fused(ntt, msg, num_ntts, log_inv_rate, on_rows, reuse);
-    #[cfg(turbo_neon)]
+    #[cfg(any(turbo_neon, turbo_avx2))]
     {
         assert!(num_ntts > 0 && msg.len().is_multiple_of(num_ntts), "msg must hold whole interleaved rows");
         let msg_rows = msg.len() / num_ntts;
         assert!(msg_rows > 0 && msg_rows.is_power_of_two(), "msg_rows must be a power of two");
         let plan = Plan::new(log2_strict_usize(msg_rows) + log_inv_rate, num_ntts, log_inv_rate);
+        // On AVX2, EF's own encode of a message held apart, as EF's WHIR commit runs it: it fills a buffer of its own
+        // (no zeroing, no copy of the message in) and, off Apple silicon, defers the deep pass to the opening.
+        #[cfg(turbo_avx2)]
+        {
+            let _ = (ntt, reuse);
+            let kept = ef_ntt(plan.log_d).encode_interleaved_with(
+                msg,
+                num_ntts,
+                log_inv_rate,
+                primitives::REBUILD_OVER_STORE,
+                on_rows,
+            );
+            return TurboCodeword::Ef(kept, plan.log_d);
+        }
+        #[allow(unreachable_code)]
         let mut data = take_or_zero(reuse, num_ntts << plan.log_d);
         // Tens of megabytes: copied across the pool rather than by the dispatching thread alone.
         const COPY: usize = 1 << 16;
@@ -1403,6 +1451,8 @@ pub fn codeword_rows(ntt: &AdditiveNttF64, cw: &TurboCodeword, msg: &[F64], posi
             });
             out
         }
+        #[cfg(turbo_avx2)]
+        TurboCodeword::Ef(kept, log_d) => ef_ntt(*log_d).rows(kept, msg, positions),
         TurboCodeword::Nothing(plan, n_lanes) => {
             let n = plan.num_ntts;
             let log_sub = plan.log_sub();
@@ -1541,8 +1591,11 @@ const SCRATCH_LEAVES: usize = 256;
 const CUT: usize = 4;
 const CUT_FROM: usize = 1 << 12;
 const ZERO_STATE: [u64; STATE_LANES] = [0; STATE_LANES];
+#[cfg(any(turbo_avx512, turbo_neon))]
 const RATE_LANES: usize = RATE / 8; // 17
+#[cfg(any(turbo_avx512, turbo_neon))]
 const PAD_FIRST_U64: u64 = 0x01;
+#[cfg(any(turbo_avx512, turbo_neon))]
 const END_BIT_U64: u64 = 0x80u64 << 56;
 
 #[inline(always)]
@@ -1995,6 +2048,36 @@ fn hash_leaves(rows: &[u64], row_words: usize, pad_words: usize, state: &[u64; S
     } else {
         hash_leaves_x2_neon(rows, row_words, pad_words, state, out)
     }
+    #[cfg(turbo_avx2)]
+    hash_leaves_staged(rows, row_words, pad_words, state, out)
+}
+
+/// Leaf `i` is `zeros(pad_words) ‖ rows[i]`: EF's batched Keccak (four-way on AVX2) over the rows themselves when
+/// there is no padding, else over images staged a tile at a time, as EF's own Merkle leaf hasher does.
+#[cfg(turbo_avx2)]
+fn hash_leaves_staged(
+    rows: &[u64],
+    row_words: usize,
+    pad_words: usize,
+    state: &[u64; STATE_LANES],
+    out: &mut [MaybeUninit<Hash>],
+) {
+    let n = out.len();
+    assert!(rows.len() >= n * row_words);
+    if pad_words == 0 {
+        hash_many_from_state_uninit(cast_slice(&rows[..n * row_words]), 8 * row_words, state, digest_bytes(out));
+        return;
+    }
+    const TILE: usize = 64;
+    let total = pad_words + row_words;
+    let mut image = vec![0u64; TILE * total];
+    for (t, out) in out.chunks_mut(TILE).enumerate() {
+        let image = &mut image[..out.len() * total];
+        for (k, img) in image.chunks_exact_mut(total).enumerate() {
+            img[pad_words..].copy_from_slice(&rows[(t * TILE + k) * row_words..][..row_words]);
+        }
+        hash_many_from_state_uninit(cast_slice(image), 8 * total, state, digest_bytes(out));
+    }
 }
 
 /// Parent `i` is the hash of children `2 i` and `2 i + 1`.
@@ -2011,6 +2094,8 @@ fn hash_pairs(children: &[Hash], out: &mut [MaybeUninit<Hash>]) {
     } else {
         hash_pairs_x2_neon(children, out)
     }
+    #[cfg(turbo_avx2)]
+    hash_many_from_state_uninit(children.as_flattened(), 2 * OUT_LEN, &ZERO_STATE, digest_bytes(out))
 }
 
 /// Three leaves per permutation: two in the two-way `XAR` Keccak and one in general registers

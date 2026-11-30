@@ -464,7 +464,7 @@ fn pass_fold_f128(
             // Hot path (`n == 4 && scaled`): tile by `ky in 0..5` (`20.48 KiB` L1d-resident)!
             if n == 4 && round_f128.is_scaled() {
                 with_ky_quad(|q| {
-                    let zero = unsafe { core::arch::x86_64::_mm512_setzero_si512() };
+                    let zero = unsafe { crate::simd512::_mm512_setzero_si512() };
                     let mut acc_lo = [[zero; 3]; 4];
                     let mut acc_hi = [[zero; 3]; 4];
                     let stream = use_stream.then(Stream::new);

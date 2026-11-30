@@ -16,6 +16,9 @@ struct State {
     names: HashMap<u64, String>,
     entered: HashMap<(u64, std::thread::ThreadId), Instant>,
     totals: HashMap<String, (f64, u64)>,
+    /// [`resume`]'s tag, which spans closed from then on are summed under ([`report_tagged`]); empty: not summed.
+    tag: String,
+    tagged: HashMap<(String, String), (f64, u64)>,
 }
 
 struct Prof {
@@ -54,6 +57,12 @@ impl Subscriber for Prof {
         if let Some(t) = s.entered.remove(&(id, std::thread::current().id())) {
             let ms = t.elapsed().as_secs_f64() * 1e3;
             let name = s.names.get(&id).cloned().unwrap_or_default();
+            if !s.tag.is_empty() {
+                let key = (s.tag.clone(), name.clone());
+                let e = s.tagged.entry(key).or_default();
+                e.0 += ms;
+                e.1 += 1;
+            }
             let e = s.totals.entry(name).or_default();
             e.0 += ms;
             e.1 += 1;
@@ -93,6 +102,24 @@ pub fn report(tag: &str, divisor: f64) {
     let mut rows: Vec<_> = s.totals.drain().collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     for (name, (ms, n)) in rows {
+        println!("    [SPAN {tag}] {:>8.2} ms  x{:<4} {name}", ms / divisor, n as f64 / divisor);
+    }
+}
+
+/// Sum the spans closed from now on under `tag` (empty: stop), for [`report_tagged`].
+pub fn resume(tag: &str) {
+    if let Some(prof) = PROF.get() {
+        prof.state.lock().unwrap().tag = tag.to_string();
+    }
+}
+
+/// Print and clear the tagged totals, `divisor` runs averaged, each span's tags side by side.
+pub fn report_tagged(divisor: f64) {
+    let Some(prof) = PROF.get() else { return };
+    let mut s = prof.state.lock().unwrap();
+    let mut rows: Vec<_> = s.tagged.drain().collect();
+    rows.sort_by(|a, b| (&a.0.1, &a.0.0).cmp(&(&b.0.1, &b.0.0)));
+    for ((tag, name), (ms, n)) in rows {
         println!("    [SPAN {tag}] {:>8.2} ms  x{:<4} {name}", ms / divisor, n as f64 / divisor);
     }
 }

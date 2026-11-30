@@ -3,11 +3,17 @@
 //! All inner helpers rely on `-C target-cpu=native` (globally enabling AVX-512F/BW/GFNI/VPCLMULQDQ)
 //! so `#[inline(always)]` works cleanly and LLVM keeps all accumulators pinned in ZMM registers.
 
+// AVX-512's own intrinsics, or on AVX2 + GFNI the same surface over two YMM registers.
+#[cfg(turbo_avx512)]
 use core::arch::x86_64::*;
+#[cfg(not(turbo_avx512))]
+use crate::simd512::*;
 use std::sync::OnceLock;
 
+#[cfg(turbo_avx512)]
 use primitives::bits::transpose_bytes16x16_per_lane512;
 use primitives::field::gf2_64::reduce as reduce_f64;
+#[cfg(turbo_avx512)]
 use primitives::field::gf2_64x2::x86_64::{reduce_halves512, times_x512};
 use primitives::field::F128;
 use verifier::keccak::BITS;
@@ -365,6 +371,7 @@ unsafe fn transpose_position_bytes(p: *const u64) -> [__m512i; 64] {
 }
 
 #[inline(always)]
+#[cfg_attr(not(turbo_avx512), allow(unused_unsafe))]
 pub(crate) fn byte_planes_to_words(a: &[__m512i; 8]) -> [__m512i; 8] {
     unsafe {
         let u: [__m512i; 8] = std::array::from_fn(|i| {
