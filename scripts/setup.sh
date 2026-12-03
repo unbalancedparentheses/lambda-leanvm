@@ -2,7 +2,7 @@
 # Fresh-clone bootstrap script for lambda-leanvm.
 #
 # Clones the read-only upstream reference repos into ./repos/ (gitignored):
-#   - repos/leanVM      (pinned to EF leanEthereum/leanVM @ 0884f60)
+#   - repos/leanVM      (pinned to EF leanEthereum/leanVM @ daa9592)
 #   - repos/lambda-hdl  (optional, with --hdl, for the hardware-wip/ Lean 4 FPGA RTL)
 #
 # Usage:
@@ -13,7 +13,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPOS_DIR="$ROOT_DIR/repos"
 LEANVM_URL="https://github.com/leanEthereum/leanVM.git"
-LEANVM_SHA="0884f6060a46944e86cfb39f75171e2c98213b65"  # full SHA: GitHub only fetches by full hash
+LEANVM_SHA="daa959283d51d0c63bb85b475db02f271df5ba84"  # full SHA: GitHub only fetches by full hash
 LAMBDA_HDL_URL="https://github.com/unbalancedparentheses/lambda-hdl.git"
 LAMBDA_HDL_SHA="ae8051b6c4b57b4d702e0ca98d6d988d161f15cb"
 
@@ -34,31 +34,34 @@ done
 
 mkdir -p "$REPOS_DIR"
 
-if [ ! -d "$REPOS_DIR/leanVM/.git" ]; then
-  echo "==> Cloning leanEthereum/leanVM into $REPOS_DIR/leanVM ..."
-  git clone --depth 1 "$LEANVM_URL" "$REPOS_DIR/leanVM"
-  # Fetch pinned commit if HEAD moved ahead
-  if ! git -C "$REPOS_DIR/leanVM" rev-parse --verify "${LEANVM_SHA}^{commit}" >/dev/null 2>&1; then
-    git -C "$REPOS_DIR/leanVM" fetch --depth 1 origin "$LEANVM_SHA"
+# Clone `url` into `dir` at `sha`, or move an existing checkout to `sha`: a pin bump must not leave an old
+# clone building against the previous upstream revision. A checkout with local changes is left alone, loudly.
+checkout_pinned() {
+  local name="$1" url="$2" dir="$3" sha="$4"
+  if [ ! -d "$dir/.git" ]; then
+    echo "==> Cloning $name into $dir ..."
+    git clone --depth 1 "$url" "$dir"
+  fi
+  if [ "$(git -C "$dir" rev-parse HEAD)" = "$sha" ]; then
+    echo "==> $dir at the pinned ${sha:0:7}."
+    return
+  fi
+  if [ -n "$(git -C "$dir" status --porcelain --untracked-files=no)" ]; then
+    echo "error: $dir has local changes and is not at the pinned ${sha:0:7}; commit or discard them first." >&2
+    exit 1
+  fi
+  if ! git -C "$dir" rev-parse --verify --quiet "${sha}^{commit}" >/dev/null; then
+    git -C "$dir" fetch --depth 1 origin "$sha"
   fi
   # Fail rather than silently build against another upstream revision.
-  git -C "$REPOS_DIR/leanVM" checkout --detach "$LEANVM_SHA"
-else
-  echo "==> repos/leanVM already present ($(git -C "$REPOS_DIR/leanVM" rev-parse --short HEAD))."
-fi
+  git -C "$dir" checkout --quiet --detach "$sha"
+  echo "==> $dir moved to the pinned ${sha:0:7}."
+}
+
+checkout_pinned leanEthereum/leanVM "$LEANVM_URL" "$REPOS_DIR/leanVM" "$LEANVM_SHA"
 
 if [ "$WITH_HDL" -eq 1 ]; then
-  if [ ! -d "$REPOS_DIR/lambda-hdl/.git" ]; then
-    echo "==> Cloning lambda-hdl into $REPOS_DIR/lambda-hdl ..."
-    git clone --depth 1 "$LAMBDA_HDL_URL" "$REPOS_DIR/lambda-hdl"
-    if ! git -C "$REPOS_DIR/lambda-hdl" rev-parse --verify "${LAMBDA_HDL_SHA}^{commit}" >/dev/null 2>&1; then
-      git -C "$REPOS_DIR/lambda-hdl" fetch --depth 1 origin "$LAMBDA_HDL_SHA"
-    fi
-    # Fail rather than silently build against another upstream revision.
-    git -C "$REPOS_DIR/lambda-hdl" checkout --detach "$LAMBDA_HDL_SHA"
-  else
-    echo "==> repos/lambda-hdl already present ($(git -C "$REPOS_DIR/lambda-hdl" rev-parse --short HEAD))."
-  fi
+  checkout_pinned lambda-hdl "$LAMBDA_HDL_URL" "$REPOS_DIR/lambda-hdl" "$LAMBDA_HDL_SHA"
 fi
 
 echo "==> Setup complete! Next steps:"

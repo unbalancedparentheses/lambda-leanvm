@@ -231,8 +231,10 @@ impl Blocks {
         let use_stream_q = slots * n * std::mem::size_of::<F64>() > (16 << 20);
         let use_stream_out = STATE_LANES * n * std::mem::size_of::<F64>() > (16 << 20);
         parallel::for_each(n_blocks, |g| {
-            let stream_q = use_stream_q.then(Stream::new);
-            let stream_out = use_stream_out.then(Stream::new);
+            // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+            let stream_q = use_stream_q.then(|| unsafe { Stream::new() });
+            // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+            let stream_out = use_stream_out.then(|| unsafe { Stream::new() });
             if g < written {
                 let lo = g * BLOCK;
                 let hi = (lo + BLOCK).min(steps);

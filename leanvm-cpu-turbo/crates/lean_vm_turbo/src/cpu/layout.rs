@@ -482,7 +482,8 @@ fn fill_keccak_non_output_columns(
 
     let zeros = [F64::ZERO; RUN];
     parallel::for_each_chunk(height.div_ceil(RUN), |first, end| {
-        let stream = primitives::stream::Stream::new();
+        // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+        let stream = unsafe { primitives::stream::Stream::new() };
         for b in first..end {
             let start = b * RUN;
             let len = RUN.min(height - start);
@@ -628,7 +629,8 @@ fn build_with_gpow(
             }
         } else {
             parallel::for_each_chunk(cells / BLOCK, |first, end| {
-                let stream = primitives::stream::Stream::new();
+                // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+                let stream = unsafe { primitives::stream::Stream::new() };
                 for b in first..end {
                     let at = b * BLOCK;
                     let page = exec.mem.page(at >> page_log);

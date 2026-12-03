@@ -112,7 +112,7 @@ Details and full status: [`hardware-wip/README.md`](hardware-wip/README.md).
 ## More
 
 - [`ARCHITECTURE.md`](ARCHITECTURE.md): which EF file each Turbo file replaces, and where each optimization lives.
-- [`upstream-prs/`](upstream-prs/README.md): 5 small patches ready to send to EF's leanVM.
+- [`upstream-prs/`](upstream-prs/README.md): two small patches for EF's leanVM, still to be measured on the current pin.
 - [`notes/benchmarks.md`](notes/benchmarks.md): the full benchmark tables, with per-run ranges.
 
 ## Repository layout

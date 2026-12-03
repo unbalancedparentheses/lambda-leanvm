@@ -38,4 +38,4 @@ Experimental Lean 4 hardware RTL (`HExpr`/`HRule`/`HModule`, built on `lambda-hd
 
 ## 3. Upstream PR Patches (`upstream-prs/`)
 
-Ready-to-apply surgical patches verified directly against untouched `repos/leanVM/` with `git -C repos/leanVM apply --check` — see [`upstream-prs/README.md`](upstream-prs/README.md).
+Small prover-side patches for EF, checked in CI to apply to the pinned `repos/leanVM/` — see [`upstream-prs/README.md`](upstream-prs/README.md).

@@ -247,8 +247,10 @@ fn expand(form: &Form, cols: &[&[F64]], eqr: &[F128], half: usize) -> (State, [F
                 || vec![zero; 2 * n * TASK_BLOCKS],
                 || [Prod8::ZERO; 3],
                 |vals, acc, t, [lows_v, highs_v]| {
-                    let st_v = stream_v.then(primitives::stream::Stream::new);
-                    let st_l = stream_l.then(primitives::stream::Stream::new);
+                    // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+                    let st_v = stream_v.then(|| unsafe { primitives::stream::Stream::new() });
+                    // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+                    let st_l = stream_l.then(|| unsafe { primitives::stream::Stream::new() });
                     let b_range = task_blocks(t, blocks, TASK_BLOCKS);
                     let rows = b_range.clone().map(|b| 8 * b);
                     for &c in &form.used {
@@ -517,7 +519,8 @@ fn fold_base_left_and_message_inner<const AT_ONE: bool>(
                 || (),
                 || [Prod8::ZERO; 2],
                 |(), acc, t, [o_lo_c, o_hi_c]| {
-                    let st = stream_out.then(primitives::stream::Stream::new);
+                    // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+                    let st = stream_out.then(|| unsafe { primitives::stream::Stream::new() });
                     for (idx, k) in task_blocks(t, blocks, FOLD_BLOCKS).enumerate() {
                         fused_fold_base_left_and_block_msg::<AT_ONE>(
                             &mut o_lo_c[idx * width..(idx + 1) * width],

@@ -5,7 +5,8 @@ use std::mem::MaybeUninit;
 use keccak_gkr::{Openings, Shape};
 use pcs::ood::ood_sample;
 use pcs::stack_open::{RingSwitchOpen, StackClaim, open_batch_mixed_whir_stacked};
-use pcs::whir::{ProverConfig, ProverData, commit};
+use pcs::whir::{ProverData, commit};
+use verifier::WhirConfig;
 use primitives::field::{F64, F128, F128Unreduced, Weights8, dot_base};
 use primitives::multilinear::packed_eq;
 use primitives::transcript::ProverState;
@@ -71,7 +72,7 @@ pub fn commit_and_ood_turbo_raw(
     // so commit it as-is instead of padding (no extra encode/hash of zeros).
     let lane_block = 1usize << (log_n - INITIAL_FOLDING_FACTOR);
     assert!(stack.len() <= 1usize << log_n && stack.len().is_multiple_of(lane_block));
-    let (commitment, inner) = commit(stack, log_n, INITIAL_FOLDING_FACTOR, log_inv_rate);
+    let (commitment, inner) = commit(stack, log_n, log_inv_rate);
     ps.add_root(&commitment.root);
     let ood = ood_sample(ps, stack, log_n);
     let _ = commitment;
@@ -83,7 +84,7 @@ pub fn open_commitment_turbo(
     shape: Shape,
     stack: Vec<F64>,
     prover_data: TurboProverData,
-    config: &ProverConfig,
+    config: &WhirConfig,
     openings: Openings,
     ood: StackClaim,
 ) {
@@ -97,7 +98,7 @@ pub fn open_commitment_turbo_reusing(
     shape: Shape,
     stack: Vec<F64>,
     prover_data: TurboProverData,
-    config: &ProverConfig,
+    config: &WhirConfig,
     openings: Openings,
     ood: StackClaim,
     ws: &mut PcsWorkspace,
@@ -116,7 +117,7 @@ pub fn open_commitment_turbo_raw(
     log_n: usize,
     stack: Vec<F64>,
     prover_data: TurboProverData,
-    config: &ProverConfig,
+    config: &WhirConfig,
     point_claims: &[StackClaim],
     ring: &RingSwitchOpen,
     _ws: &mut PcsWorkspace,

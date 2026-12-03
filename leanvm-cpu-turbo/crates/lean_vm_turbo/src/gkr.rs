@@ -182,7 +182,8 @@ fn next_level_ext(current: &[F128]) -> Vec<F128> {
             if use_stream {
                 let mut stage = [MaybeUninit::uninit(); ROWS];
                 let stage = products_into(&current[start..start + 4 * destination.len()], &mut stage[..destination.len()]);
-                Stream::new().copy(destination, stage);
+                // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+                unsafe { Stream::new() }.copy(destination, stage);
             } else {
                 products_into(&current[start..start + 4 * destination.len()], destination);
             }
@@ -210,7 +211,8 @@ fn next_level_base(current: &[F64]) -> Vec<F64> {
             if use_stream {
                 let mut stage = [MaybeUninit::uninit(); ROWS];
                 let stage = products_f64_into(&current[start..start + 4 * destination.len()], &mut stage[..destination.len()]);
-                Stream::new().copy(destination, stage);
+                // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+                unsafe { Stream::new() }.copy(destination, stage);
             } else {
                 products_f64_into(&current[start..start + 4 * destination.len()], destination);
             }
@@ -1781,7 +1783,8 @@ mod vertical {
         let task = |i: usize| {
             let (t, first) = tasks[i];
             let end = (first + task_sz).min(n_out[t]);
-            let stream = use_stream.then(Stream::new);
+            // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+            let stream = use_stream.then(|| unsafe { Stream::new() });
             let mut message = Message4::new(eq, first);
             let ones_out = &ones[t];
             let ones_in = inputs[t].ones;
@@ -2592,7 +2595,8 @@ mod vertical {
         let task = |i: usize| {
             let (t, first) = tasks[i];
             let end = (first + task_sz).min(n_pairs[t]);
-            let stream = use_stream.then(Stream::new);
+            // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+            let stream = use_stream.then(|| unsafe { Stream::new() });
             let mut acc = GridAcc::new(eq2_next, first);
             let ones_out = &ones_out_all[t];
             let ones_in = inputs[t].ones;
@@ -2705,7 +2709,8 @@ mod vertical {
         let task = |i: usize| {
             let (t, first) = tasks[i];
             let end = (first + task_sz).min(n_out[t]);
-            let stream = use_stream.then(Stream::new);
+            // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+            let stream = use_stream.then(|| unsafe { Stream::new() });
             let mut message = Message4::new(eq_next, first);
             let ones_out = &ones_out_all[t];
             let ones_in = inputs[t].ones;
@@ -2784,7 +2789,8 @@ mod vertical {
         let run_task = |i: usize| {
             let (t, first) = tasks[i];
             let end = (first + task_sz).min(n_out[t]);
-            let stream = use_stream.then(Stream::new);
+            // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+            let stream = use_stream.then(|| unsafe { Stream::new() });
             let ones_out = &ones_out_all[t];
             let ones_in = inputs[t].ones;
             let mut cur_out = ones_out.partition_point(|r| r.end <= 16 * first);

@@ -174,7 +174,7 @@ pub fn prove(
     public_input: [F128; 2],
     log_inv_rate: usize,
 ) -> Result<(Proof, Stats), ProveError> {
-    if ::pcs::whir::validate_log_inv_rate(log_inv_rate).is_err() {
+    if !(verifier::MIN_LOG_INV_RATE..=verifier::MAX_LOG_INV_RATE).contains(&log_inv_rate) {
         return Err(ProveError::InvalidRate { log_inv_rate });
     }
     let t_total = Instant::now();

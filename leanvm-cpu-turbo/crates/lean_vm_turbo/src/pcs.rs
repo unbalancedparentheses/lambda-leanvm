@@ -8,21 +8,21 @@ use primitives::field::F64;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 pub use ::pcs::stack_open::{RingSwitchOpen, StackClaim};
-use ::pcs::whir::{ProverConfig, config_for_rate};
+use verifier::WhirConfig;
 
 pub(crate) const LOG_BATCH: usize = verifier::INITIAL_FOLDING_FACTOR;
 pub use verifier::{MAX_STACKED_LOG, MIN_STACKED_LOG};
 
-fn whir_config(mu: usize, log_inv_rate: usize) -> Arc<ProverConfig> {
+fn whir_config(mu: usize, log_inv_rate: usize) -> Arc<WhirConfig> {
     use std::collections::HashMap;
-    type Cache = Mutex<HashMap<(usize, usize), Arc<ProverConfig>>>;
+    type Cache = Mutex<HashMap<(usize, usize), Arc<WhirConfig>>>;
     static CACHE: OnceLock<Cache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = cache.lock().unwrap_or_else(PoisonError::into_inner);
     Arc::clone(map.entry((mu, log_inv_rate)).or_insert_with(|| {
         assert!(mu >= MIN_STACKED_LOG);
-        let config = config_for_rate(mu, log_inv_rate)
-            .unwrap_or_else(|e| panic!("whir config for mu={mu}, log_inv_rate={log_inv_rate}: {e}"));
+        let config = verifier::derive_config(mu, log_inv_rate)
+            .unwrap_or_else(|e| panic!("whir config for mu={mu}, log_inv_rate={log_inv_rate}: {e:?}"));
         Arc::new(config)
     }))
 }

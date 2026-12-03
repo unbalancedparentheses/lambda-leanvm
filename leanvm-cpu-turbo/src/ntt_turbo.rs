@@ -779,7 +779,8 @@ fn transpose_lane_major(out: &mut [MaybeUninit<F64>], msg: &[F64], n_lanes: usiz
                 }
             }
             if stream {
-                Stream::new().copy(out_tile, tile);
+                // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+                unsafe { Stream::new() }.copy(out_tile, tile);
             } else {
                 out_tile.write_copy_of_slice(tile);
             }
@@ -800,8 +801,10 @@ pub fn encode_lane_major_thp(
     encode_lane_major_reusing(ntt, msg, n_lanes, row_words, log_inv_rate, &mut None, on_rows)
 }
 
+/// The largest L0 codeword the commit keeps whole, EF's (#986): kept, its size adds to the peak memory and saves the
+/// opening a rebuild of its rows from the message. Above it the commit streams half cosets and keeps nothing.
 #[cfg(any(turbo_avx512, turbo_avx2))]
-const KEEP_CODEWORD_MAX_BYTES: usize = 1 << 30;
+const KEEP_CODEWORD_MAX_BYTES: usize = 1 << 32;
 
 /// A codeword buffer of `len` words: `slot`'s if it holds that many, else a zeroed one, whose pages the OS maps
 /// on first write.
@@ -864,7 +867,7 @@ pub fn encode_lane_major_reusing(
         let log_rows = log2_strict_usize(msg_rows);
         let plan = Plan::new(log_rows + log_inv_rate, row_words, log_inv_rate);
         let _ = ntt;
-        // Above 1 GiB, as EF's commit and the AVX-512 one do: encode by half cosets, keep nothing, and let the
+        // Above `KEEP_CODEWORD_MAX_BYTES`, as EF's commit and the AVX-512 one do: encode by half cosets, keep nothing, and let the
         // opening rebuild its rows from the message. (On Apple silicon EF keeps it whole, and so does NEON here.)
         #[cfg(turbo_avx2)]
         if (row_words << plan.log_d) * size_of::<F64>() > KEEP_CODEWORD_MAX_BYTES && plan.rebuilds_from_lanes() {
@@ -915,7 +918,7 @@ fn encode_lane_major_fused(
     let total_words = (1usize << log_d) * row_words;
     let total_bytes = total_words * std::mem::size_of::<F64>();
 
-    // Half-coset streaming path for > 1 GiB codewords (Rate 1/4 XMSS=1400):
+    // Half-coset streaming path above `KEEP_CODEWORD_MAX_BYTES` (4 GiB, as EF since #986):
     // Holds only half the cosets in RAM, streams deep+Merkle, and drops buffer before `bus` runs!
     if total_bytes > KEEP_CODEWORD_MAX_BYTES && plan.fuses_rows() && plan.rebuilds_from_lanes() {
         let g = plan.deep_start - plan.start;
@@ -938,7 +941,8 @@ fn encode_lane_major_fused(
             parallel::for_each_chunk(step / BATCH, |lo, hi| {
                 with_scratch(2 * group_len, |all| {
                     let (stage, scratch) = all.split_at_mut(group_len);
-                    let stream = Stream::new();
+                    // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+                    let stream = unsafe { Stream::new() };
                     for t in lo..hi {
                         let r = t * BATCH;
                         for octet in 0..row_words / 8 {
@@ -1013,7 +1017,8 @@ fn encode_lane_major_fused(
             parallel::for_each_chunk(step / BATCH, |lo, hi| {
                 with_scratch(2 * group_len, |all| {
                     let (stage, scratch) = all.split_at_mut(group_len);
-                    let stream = stream_lines.then(Stream::new);
+                    // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+                    let stream = stream_lines.then(|| unsafe { Stream::new() });
                     for t in lo..hi {
                         let r = t * BATCH;
                         for octet in 0..row_words / 8 {
@@ -1050,7 +1055,8 @@ fn encode_lane_major_fused(
                     } else {
                         all.split_at_mut(0)
                     };
-                    let stream = stream_lines.then(Stream::new);
+                    // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+                    let stream = stream_lines.then(|| unsafe { Stream::new() });
                     for t in lo..hi {
                         if from_in_place {
                             let src_p = unsafe { base.0.cast_const().add(t * row_words) };
@@ -1267,7 +1273,8 @@ fn encode_interleaved_fused(
             parallel::for_each_chunk(step / batch_t, |lo, hi| {
                 with_scratch(2 * batch_len, |all| {
                     let (stage, scratch) = all.split_at_mut(batch_len);
-                    let stream = stream_lines.then(Stream::new);
+                    // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+                    let stream = stream_lines.then(|| unsafe { Stream::new() });
                     let row_stride = batch_t * num_ntts;
                     for bt in lo..hi {
                         let t0 = bt * batch_t;
@@ -1317,7 +1324,8 @@ fn encode_interleaved_fused(
                 } else {
                     all.split_at_mut(0)
                 };
-                let stream = stream_lines.then(Stream::new);
+                // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+                let stream = stream_lines.then(|| unsafe { Stream::new() });
                 for t in lo..hi {
                     if from_msg {
                         for (i, dst_r) in stage.chunks_exact_mut(num_ntts).enumerate() {

@@ -541,7 +541,8 @@ pub(crate) fn build_leaves(
             let mut stage16_b = [MaybeUninit::<F64>::uninit(); CHUNK_G / 16];
             let ones_16 = [F128::ONE; CHUNK_G / 16];
             let ones_16_b = [F64::ONE; CHUNK_G / 16];
-            let stream = primitives::stream::Stream::new();
+            // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+            let stream = unsafe { primitives::stream::Stream::new() };
             for z0 in rows.clone().step_by(CHUNK_G) {
                 let len = CHUNK_G.min(rows.len());
                 let (leaves, fours, sixteens) = (
@@ -891,7 +892,8 @@ pub(crate) fn build_leaves(
         let mut stage_b = [MaybeUninit::<F64>::uninit(); CHUNK];
         let mut stage4_b = [MaybeUninit::<F64>::uninit(); CHUNK / 4];
         let mut stage16_b = [MaybeUninit::<F64>::uninit(); CHUNK / 16];
-        let stream = primitives::stream::Stream::new();
+        // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+        let stream = unsafe { primitives::stream::Stream::new() };
         for z0 in rows.clone().step_by(CHUNK) {
             let len = CHUNK.min(rows.len());
             let (leaves, fours, sixteens) = (&mut stage[..len], &mut stage4[..len / 4], &mut stage16[..len / 16]);
