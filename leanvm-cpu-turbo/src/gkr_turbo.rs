@@ -251,13 +251,9 @@ impl Scratch {
     pub fn new(shape: Shape) -> Self {
         let y_vars = (shape.n_log() - 4) + shape.seg_log();
         let rows = 1usize << (y_vars - SKIP);
-        // Pass 1 folds 4→1 (`rows / 4`) whenever `m = 2 * n_blocks >= 4` (i.e. `rows >= 4`),
-        // saving 52.4 MiB at N_LOG=20 and 13.1 MiB at N_LOG=18 vs the old `rows / 2` over-allocation!
-        let dst_rows = if 2 * shape.n_blocks() >= 4 {
-            (rows / 4).max(1)
-        } else {
-            (rows / 2).max(1)
-        };
+        // Every pass writes the rows the next one reads: at most `rows / 2`, as a round at a zero claim coordinate
+        // binds its variable alone (EF #977) instead of two to a pass.
+        let dst_rows = (rows / 2).max(1);
         let table = uninit_huge_vec(rows * ROW + dst_rows * ROW);
         let pads = vec![0u64; ROW << shape.seg_log()];
         Self { table, pads }
@@ -371,7 +367,8 @@ fn pass_tables_tiled(
             let r_start = group * t;
             let n = (to_active.live - r_start).min(group);
             let round_idx = rounds[segment];
-            let stream = use_stream.then(Stream::new);
+            // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+            let stream = use_stream.then(|| unsafe { Stream::new() });
 
             with_quad_rows(group * ROW, |rows| {
                 with_advance_scratch(|adv| {
@@ -433,6 +430,18 @@ fn pass_tables_tiled(
 }
 
 /// Fold pass (`Tail`): `ky`-tiled `20.48 KiB` L1d-resident fold + `quad_sums` + L3-aware stores!
+/// The round's value at `1` on `table`, laid out as `rows`: each pair's second row, weighted by `eq` at `point`.
+/// `quad_sums`' first slot is the round's value on its first row.
+fn value_at_one(round_f128: &RoundF128, table: &[MaybeUninit<u64>], rows: Rows, pads: &[u64], point: &[F128]) -> F128 {
+    let mut sums = F128Sums::default();
+    for (k, &eq) in eq_table(point).iter().enumerate() {
+        // SAFETY: `table` was written by a pass laid out as `rows`, by the caller's contract.
+        let high = unsafe { rows.row(table, pads, k / (rows.m / 2), 2 * (k % (rows.m / 2)) + 1) };
+        sums.add_weighted(round_f128.quad_sums([high; 4]), eq);
+    }
+    sums.0[0].reduce()
+}
+
 fn pass_fold_f128(
     round_f128: &RoundF128,
     src: &[MaybeUninit<u64>],
@@ -465,7 +474,8 @@ fn pass_fold_f128(
                     let zero = unsafe { crate::simd512::_mm512_setzero_si512() };
                     let mut acc_lo = [[zero; 3]; 4];
                     let mut acc_hi = [[zero; 3]; 4];
-                    let stream = use_stream.then(Stream::new);
+                    // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+                    let stream = use_stream.then(|| unsafe { Stream::new() });
                     let row_base = to.live * segment + r_start;
                     let v0 = to.m * segment + r_start;
                     let row = |v: usize, b: usize| {
@@ -547,7 +557,8 @@ fn pass_fold_f128(
                 sums.add_weighted(terms, eq[groups * segment + t]);
                 let out = unsafe { ptr.slice((to.live * segment + r_start) * ROW, n * ROW) };
                 if use_stream {
-                    Stream::new().copy(out, &rows[..n * ROW]);
+                    // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+                    unsafe { Stream::new() }.copy(out, &rows[..n * ROW]);
                 } else {
                     out.write_copy_of_slice(&rows[..n * ROW]);
                 }
@@ -713,10 +724,15 @@ fn prove_layer(
     let t = Instant::now();
     let mut bound = Vec::with_capacity(2);
     for i in SKIP..claim.point.len() {
-        let coeffs = round_coefficients(values.0, values.1, value, claim.point[i]);
+        let mut coeffs = round_coefficients(values.0, values.1, value, claim.point[i]);
+        if claim.point[i].is_zero() {
+            // The claim is `h(0)` alone: `h(1)` is summed over the table, which such a round never shares with a
+            // pass (EF #977).
+            coeffs[1] = values.0 + values.1 + value_at_one(&round_f128, src, layout, pads, &claim.point[i + 1..]);
+        }
         let challenge = bind(ps, &coeffs, &mut value, &mut point);
         bound.push(challenge);
-        if let Some(q) = quad.take() {
+        if let Some(q) = quad.take().filter(|_| !claim.point[i + 1].is_zero()) {
             values = q.at(challenge);
             continue;
         }
@@ -726,6 +742,9 @@ fn prove_layer(
         (src, dst) = (dst, src);
     }
     let final_row = unsafe { src[..ROW].assume_init_ref() };
+    if cfg!(test) {
+        assert_eq!(value, round_f128.quad_sums([final_row; 4])[0], "the rounds keep the claim");
+    }
     bd.tail_ms += t.elapsed().as_secs_f64() * 1e3;
 
     // 5. Local sumcheck (already in standard F128 — unscale the single final row in ~2 us!)
@@ -1022,7 +1041,8 @@ mod tests {
             let m = 2 * shape.n_blocks();
             let segments = 1usize << shape.seg_log();
             let pass0_rows = m * segments;
-            let pass1_rows = if m >= 4 { (pass0_rows / 4).max(1) } else { (pass0_rows / 2).max(1) };
+            // A round at a zero claim coordinate binds alone, so a pass can write half the rows (EF #977).
+            let pass1_rows = (pass0_rows / 2).max(1);
             assert!(
                 scratch.table.len() >= (pass0_rows + pass1_rows) * ROW,
                 "Scratch too small for n_log={n_log}: {} < {}",
@@ -1030,6 +1050,29 @@ mod tests {
                 (pass0_rows + pass1_rows) * ROW
             );
             assert_eq!(scratch.pads.len(), ROW << shape.seg_log());
+        }
+    }
+
+    /// EF #977: the layers keep the claim when sumcheck coordinates of the first claim are zero (`prove_layer`
+    /// checks, in test builds, that the bound value is the round's on the last row).
+    #[test]
+    fn layers_hold_at_zero_coordinates() {
+        use crate::gkr_zero_check::{Case, zero_sets};
+        let case = Case::new(1500, 2);
+        let witness = TurboWitness::generate(case.shape, &case.inputs, false, 1).0;
+        for zeros in zero_sets(case.y_vars()) {
+            let mut ps = ProverState::from_label(b"keccak-gkr-test");
+            let (r_low, mut point, r_lane) = (ps.sample_vec(4), ps.sample_vec(case.y_vars()), ps.sample_vec(5));
+            for &i in &zeros {
+                point[i] = F128::ZERO;
+            }
+            let mut claim = first_claim(&r_low, point, &r_lane);
+            claim.value = case.value(&claim.point, &claim.mu, &claim.weights);
+            let mut scratch = Scratch::new(case.shape);
+            let mut bd = GkrBreakdown::default();
+            for step in 0..case.shape.depth() {
+                claim = prove_layer(&mut ps, &witness, &mut scratch, step, &claim, &mut bd);
+            }
         }
     }
 }

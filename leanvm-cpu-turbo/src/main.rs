@@ -10,11 +10,12 @@ use std::time::Instant;
 
 use keccak_gkr::{OutputClaim, Shape, Witness};
 use pcs::stack_open::{StackClaim, open_batch_mixed_whir_stacked};
-use pcs::whir::{ProverConfig, ProverData, commit, config_for_rate};
+use pcs::whir::{ProverData, commit};
+use verifier::WhirConfig;
 use primitives::field::F64;
 use primitives::test_rng::Rng;
 use primitives::transcript::ProverState;
-use verifier::{INITIAL_FOLDING_FACTOR, Proof};
+use verifier::Proof;
 
 #[global_allocator]
 static GLOBAL: allocator::Jemalloc = allocator::Jemalloc;
@@ -57,7 +58,7 @@ fn commit_stack(
     stack: &[F64],
     log_inv_rate: usize,
 ) -> (ProverData, StackClaim) {
-    let (commitment, prover_data) = commit(stack, shape.stack_log(), INITIAL_FOLDING_FACTOR, log_inv_rate);
+    let (commitment, prover_data) = commit(stack, shape.stack_log(), log_inv_rate);
     ps.add_root(&commitment.root);
     let ood = pcs::ood::ood_sample(ps, stack, shape.stack_log());
     (prover_data, ood)
@@ -73,7 +74,7 @@ fn open_commitment(
     shape: Shape,
     stack: Vec<F64>,
     prover_data: ProverData,
-    config: &ProverConfig,
+    config: &WhirConfig,
     openings: keccak_gkr::Openings,
     ood: StackClaim,
 ) {
@@ -87,7 +88,7 @@ fn open_commitment(
 fn prove_ef_baseline(
     shape: Shape,
     inputs: &[[u64; 25]],
-    config: &ProverConfig,
+    config: &WhirConfig,
 ) -> (Proof, StageTimes) {
     let mu = shape.stack_log();
     let t_total = Instant::now();
@@ -136,7 +137,7 @@ fn prove_ef_baseline(
 fn prove_turbo(
     shape: Shape,
     inputs: &[[u64; 25]],
-    config: &ProverConfig,
+    config: &WhirConfig,
     ckpt_k: usize,
     ws: &mut TurboWorkspace,
 ) -> (Proof, StageTimes, GkrBreakdown) {
@@ -260,7 +261,7 @@ fn main() {
     let inputs: Vec<[u64; 25]> = (0..n)
         .map(|_| std::array::from_fn(|_| rng.next_u64()))
         .collect();
-    let config = config_for_rate(mu, LOG_INV_RATE).expect("WHIR configuration");
+    let config = verifier::derive_config(mu, LOG_INV_RATE).expect("WHIR configuration");
 
     let persist = std::env::var("PERSIST").ok().as_deref() != Some("0");
     let mut ws = TurboWorkspace::default();

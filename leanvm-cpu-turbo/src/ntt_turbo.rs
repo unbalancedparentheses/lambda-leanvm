@@ -779,7 +779,8 @@ fn transpose_lane_major(out: &mut [MaybeUninit<F64>], msg: &[F64], n_lanes: usiz
                 }
             }
             if stream {
-                Stream::new().copy(out_tile, tile);
+                // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+                unsafe { Stream::new() }.copy(out_tile, tile);
             } else {
                 out_tile.write_copy_of_slice(tile);
             }
@@ -938,7 +939,8 @@ fn encode_lane_major_fused(
             parallel::for_each_chunk(step / BATCH, |lo, hi| {
                 with_scratch(2 * group_len, |all| {
                     let (stage, scratch) = all.split_at_mut(group_len);
-                    let stream = Stream::new();
+                    // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+                    let stream = unsafe { Stream::new() };
                     for t in lo..hi {
                         let r = t * BATCH;
                         for octet in 0..row_words / 8 {
@@ -1013,7 +1015,8 @@ fn encode_lane_major_fused(
             parallel::for_each_chunk(step / BATCH, |lo, hi| {
                 with_scratch(2 * group_len, |all| {
                     let (stage, scratch) = all.split_at_mut(group_len);
-                    let stream = stream_lines.then(Stream::new);
+                    // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+                    let stream = stream_lines.then(|| unsafe { Stream::new() });
                     for t in lo..hi {
                         let r = t * BATCH;
                         for octet in 0..row_words / 8 {
@@ -1050,7 +1053,8 @@ fn encode_lane_major_fused(
                     } else {
                         all.split_at_mut(0)
                     };
-                    let stream = stream_lines.then(Stream::new);
+                    // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+                    let stream = stream_lines.then(|| unsafe { Stream::new() });
                     for t in lo..hi {
                         if from_in_place {
                             let src_p = unsafe { base.0.cast_const().add(t * row_words) };
@@ -1267,7 +1271,8 @@ fn encode_interleaved_fused(
             parallel::for_each_chunk(step / batch_t, |lo, hi| {
                 with_scratch(2 * batch_len, |all| {
                     let (stage, scratch) = all.split_at_mut(batch_len);
-                    let stream = stream_lines.then(Stream::new);
+                    // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+                    let stream = stream_lines.then(|| unsafe { Stream::new() });
                     let row_stride = batch_t * num_ntts;
                     for bt in lo..hi {
                         let t0 = bt * batch_t;
@@ -1317,7 +1322,8 @@ fn encode_interleaved_fused(
                 } else {
                     all.split_at_mut(0)
                 };
-                let stream = stream_lines.then(Stream::new);
+                // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+                let stream = stream_lines.then(|| unsafe { Stream::new() });
                 for t in lo..hi {
                     if from_msg {
                         for (i, dst_r) in stage.chunks_exact_mut(num_ntts).enumerate() {

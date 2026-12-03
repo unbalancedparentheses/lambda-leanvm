@@ -118,7 +118,7 @@ fn main() {
     let rate: usize = std::env::var("RATE").ok().map_or(1, |v| v.parse().unwrap());
     let len = lanes << (log_n - 6);
     let msg: Vec<F64> = (0..len).map(|i| F64((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x1234)).collect();
-    let t = best(5, || pcs::whir::commit(&msg, log_n, 6, rate).0.root);
+    let t = best(5, || pcs::whir::commit(&msg, log_n, rate).0.root);
     println!("EF commit log_n={log_n} lanes={lanes} rate={rate}: {:.1} ms", t * 1e3);
 
     // Leaf hashing alone, as EF hashes it: 512-byte images, every thread.

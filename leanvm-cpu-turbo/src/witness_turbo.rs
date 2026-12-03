@@ -233,7 +233,8 @@ impl TurboWitness {
             let chunk = 1usize << 16;
             parallel::chunks_mut(spare, chunk, |_, slice| {
                 let zeros = [F64(0); 1024];
-                let stream = Stream::new();
+                // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+                let stream = unsafe { Stream::new() };
                 for dst in slice.chunks_mut(1024) {
                     stream.copy(dst, &zeros[..dst.len()]);
                 }
@@ -271,7 +272,8 @@ impl TurboWitness {
             || (),
             || (),
             |(), (), g| {
-                let stream = Stream::new();
+                // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+                let stream = unsafe { Stream::new() };
                 with_advance_scratch(|scratch| unsafe {
                     if g < written {
                         let slice = &inputs[g * BLOCK..((g + 1) * BLOCK).min(inputs.len())];
@@ -785,7 +787,8 @@ unsafe fn run_block_avx512<const EMIT: bool, const EMIT_OUT: bool>(
             }
         };
 
-        let stream = Stream::new();
+        // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+        let stream = unsafe { Stream::new() };
         let store_ckpt = |ckpt_idx: usize, buf: &[__m512i]| {
             if let Some(slot) = slot {
                 let words = std::slice::from_raw_parts(buf.as_ptr().cast::<u64>(), BLOCK_LEN);

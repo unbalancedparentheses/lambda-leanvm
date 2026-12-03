@@ -2,7 +2,7 @@
 # Fresh-clone bootstrap script for lambda-leanvm.
 #
 # Clones the read-only upstream reference repos into ./repos/ (gitignored):
-#   - repos/leanVM      (pinned to EF leanEthereum/leanVM @ 0884f60)
+#   - repos/leanVM      (pinned to EF leanEthereum/leanVM @ daa9592)
 #   - repos/lambda-hdl  (optional, with --hdl, for the hardware-wip/ Lean 4 FPGA RTL)
 #
 # Usage:
@@ -13,7 +13,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPOS_DIR="$ROOT_DIR/repos"
 LEANVM_URL="https://github.com/leanEthereum/leanVM.git"
-LEANVM_SHA="0884f6060a46944e86cfb39f75171e2c98213b65"  # full SHA: GitHub only fetches by full hash
+LEANVM_SHA="daa959283d51d0c63bb85b475db02f271df5ba84"  # full SHA: GitHub only fetches by full hash
 LAMBDA_HDL_URL="https://github.com/unbalancedparentheses/lambda-hdl.git"
 LAMBDA_HDL_SHA="ae8051b6c4b57b4d702e0ca98d6d988d161f15cb"
 

@@ -22,7 +22,8 @@ use fiat_shamir::merkle::Hash;
 use keccak_gkr::{Openings, Shape};
 use pcs::ntt::AdditiveNttF64;
 use pcs::stack_open::{RingSwitchOpen, StackClaim};
-use pcs::whir::{ProverConfig, eval_sk_at_vks};
+use pcs::whir::eval_sk_at_vks;
+use verifier::WhirConfig;
 use primitives::bit_fold::{BLOCK as BF_ROWS, BitFold};
 use primitives::field::{
     Acc8, F64, F128, F128Unreduced, F128x8, Weights8, dot_base, fold_pairs8_ext, msg_lone8_ext,
@@ -2348,7 +2349,8 @@ impl LaneRoundsTurbo {
             _ => &fresh[(2 * m + 1) * nt..][..nt],
         };
         let rows = terms.project_rows_f128_planar(n_pairs, F128_SLOTS, live, |m, blocks, feed| {
-            let stream = use_stream.then(Stream::new);
+            // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+            let stream = use_stream.then(|| unsafe { Stream::new() });
             let active = [0, 1, 2].map(|slot| live(m, slot).contains(&true));
             let need_zeros = 2 * m + 1 >= count;
             TLS_WRITE_PAIRS.with(|cell| {
@@ -2794,7 +2796,8 @@ fn fold_and_msg_lsb(f: &[F128], b: &[F128], r: F128) -> (Vec<F128>, Vec<F128>, (
         let len = fc.len();
         let mut acc = (Acc8::ZERO, Acc8::ZERO);
         let (mut sf, mut sb) = ([MaybeUninit::uninit(); FOLD_STAGE], [MaybeUninit::uninit(); FOLD_STAGE]);
-        let st = Stream::new();
+        // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+        let st = unsafe { Stream::new() };
         for s in (0..len).step_by(FOLD_STAGE) {
             let k = FOLD_STAGE.min(len - s);
             let at = 2 * (base + s)..2 * (base + s + k);
@@ -3105,7 +3108,8 @@ fn induce_basis_auto(log_msg_cols: usize, log_inv_rate: usize, queries: &[usize]
     let kept_ptr = parallel::SendPtr(kept.as_mut_ptr().cast::<F128>());
     parallel::for_each_chunk(window / strip, |first, end| {
         let (mut sum, mut tile) = (vec![F128::ZERO; rows * strip], vec![F128::ZERO; rows * strip]);
-        let stream = Stream::new();
+        // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+        let stream = unsafe { Stream::new() };
         for c in first..end {
             let run_replica = |tile: &mut [F128], replica: usize| {
                 for (r, row) in tile.chunks_exact_mut(strip).enumerate() {
@@ -3165,7 +3169,7 @@ pub fn open_commitment_turbo(
     shape: Shape,
     stack: Vec<F64>,
     prover_data: TurboProverData,
-    config: &ProverConfig,
+    config: &WhirConfig,
     openings: Openings,
     ood: StackClaim,
 ) {
@@ -3180,7 +3184,7 @@ pub fn open_commitment_turbo_reusing(
     shape: Shape,
     stack: Vec<F64>,
     prover_data: TurboProverData,
-    config: &ProverConfig,
+    config: &WhirConfig,
     openings: Openings,
     ood: StackClaim,
     ws: &mut PcsWorkspace,
@@ -3201,7 +3205,7 @@ pub fn open_commitment_turbo_raw(
     log_n: usize,
     stack: Vec<F64>,
     prover_data: TurboProverData,
-    config: &ProverConfig,
+    config: &WhirConfig,
     point_claims: &[StackClaim],
     ring: &RingSwitchOpen,
     ws: &mut PcsWorkspace,
@@ -3243,7 +3247,7 @@ pub fn open_commitment_turbo_raw(
     }
 
     // 2. Build InitialBasis on truncated `50`-lane stack!
-    let lane_vars = log_n - config.initial_k;
+    let lane_vars = log_n - config.folds[0];
     let lane_block = 1usize << lane_vars;
     let low_vars = lane_vars.min(LOW_VARS);
     let lane_bits = log_n - lane_vars;
@@ -3333,10 +3337,10 @@ pub fn open_commitment_turbo_raw(
     let t_l0 = Instant::now();
     let mut claim = target;
     let mut lanes = LaneRoundsTurbo::new(stack, a, n_terms, terms, lane_block);
-    let mut rounds = Vec::with_capacity(config.initial_k);
+    let mut rounds = Vec::with_capacity(config.folds[0]);
     let mut round_ms = [0.0f64; 8];
     let keep_stack = prover_data.codeword.keeps_nothing();
-    for r_idx in 0..config.initial_k {
+    for r_idx in 0..config.folds[0] {
         let tr = Instant::now();
         let tbl = lanes.table(keep_stack, ws);
         let ch = fold_round(ps, &tbl);
@@ -3353,11 +3357,9 @@ pub fn open_commitment_turbo_raw(
     let finish_ms = tf.elapsed().as_secs_f64() * 1e3;
     let l0_total_ms = t_l0.elapsed().as_secs_f64() * 1e3;
     let t_levels = Instant::now();
-
-    let level_shapes = config.level_shapes(log_n);
-    let r_levels = config.level_steps;
+    let r_levels = config.folds.len() - 1;
     let block_len_0 = 1usize << (lane_vars + config.log_inv_rates[0]);
-    let num_interleaved_0 = 1usize << config.initial_k;
+    let num_interleaved_0 = 1usize << config.folds[0];
     let mut prover_data = Some(prover_data);
     let mut wtns_prev: Option<LigeroWitness> = None;
 
@@ -3367,7 +3369,7 @@ pub fn open_commitment_turbo_raw(
     for level in 0..=r_levels {
         if level > 0 {
             let td = Instant::now();
-            let k_prev = level_shapes.ks[level];
+            let k_prev = config.folds[level];
             let mut dense = Dense {
                 f: p,
                 w,
@@ -3423,7 +3425,7 @@ pub fn open_commitment_turbo_raw(
 
         let tc = Instant::now();
         let p_high = p.split_off(1 << mu);
-        let k_next = level_shapes.ks[level + 1];
+        let k_next = config.folds[level + 1];
         let mut no_reuse = None;
         let reuse = if level == 0 { &mut ws.l1_codeword_buf } else { &mut no_reuse };
         let wtns_next = ligero_commit_ext(&p, mu - k_next, k_next, config.log_inv_rates[level + 1], reuse);

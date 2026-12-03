@@ -536,6 +536,17 @@ impl<'a> Round<'a> {
         }
     }
 
+    /// The round's value at `1` on `table`, laid out as `rows`: each pair's second row, weighted by `eq` at `point`.
+    fn value_at_one(&self, table: &[MaybeUninit<u64>], rows: Rows, pads: &[u64], point: &[F128]) -> F128 {
+        let mut sums = Sums::default();
+        for (k, &eq) in eq_table(point).iter().enumerate() {
+            // SAFETY: `table` was written by a pass laid out as `rows`, by the caller's contract.
+            let high = unsafe { rows.row(table, pads, k / (rows.m / 2), 2 * (k % (rows.m / 2)) + 1) };
+            self.add(&mut sums, [high; 4], eq);
+        }
+        self.eval.eval(&sums.0[0])
+    }
+
     /// Add a quad of rows to a pass's sums, weighted by `eq`. With `F` a row's value at `0`,
     /// `sum over positions of B[j] * T[j + 2]`, where
     /// `B[j] = weights[j] * (kappa + T[j + 1]) + kappa * weights[j + 2]`, which is
@@ -595,7 +606,8 @@ impl<'a> Round<'a> {
                 // SAFETY: each task owns its rows of `dst`, among the `to.len()` it holds.
                 let out = unsafe { ptr.slice((to.live * segment + group * t) * ROW, n * ROW) };
                 // Built in cache for the round values, then published: the next round reads them.
-                primitives::stream::Stream::new().copy(out, &rows[..n * ROW]);
+                // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
+                unsafe { primitives::stream::Stream::new() }.copy(out, &rows[..n * ROW]);
             },
             Sums::merge,
         );
@@ -818,10 +830,15 @@ pub fn prove_layer(
     // The challenges bound since the table was last written.
     let mut bound = Vec::with_capacity(2);
     for i in SKIP..claim.point.len() {
-        let coeffs = round_coefficients(values.0, values.1, value, claim.point[i]);
+        let mut coeffs = round_coefficients(values.0, values.1, value, claim.point[i]);
+        if claim.point[i].is_zero() {
+            // The claim is `h(0)` alone: `h(1)` is summed over the table, which such a round never shares with a
+            // pass (EF #977).
+            coeffs[1] = values.0 + values.1 + round.value_at_one(src, layout, pads, &claim.point[i + 1..]);
+        }
         let challenge = bind(ps, &coeffs, &mut value, &mut point);
         bound.push(challenge);
-        if let Some(quad) = quad.take() {
+        if let Some(quad) = quad.take().filter(|_| !claim.point[i + 1].is_zero()) {
             // The next round's values are known: its variable is bound in the same pass.
             values = quad.at(challenge);
             continue;
@@ -833,6 +850,11 @@ pub fn prove_layer(
     }
     // SAFETY: the last pass, or the table itself, wrote at least its first row.
     let table = unsafe { src[..ROW].assume_init_ref() };
+    if cfg!(test) {
+        let mut sums = Sums::default();
+        round.add(&mut sums, [table; 4], F128::ONE);
+        assert_eq!(value, round.eval.eval(&sums.0[0]), "the rounds keep the claim");
+    }
     bd.tail_ms += super::lap(t);
     let t_local = std::time::Instant::now();
 
@@ -938,6 +960,34 @@ mod bench {
             std::hint::black_box(f());
         }
         println!("{label:<28} {:>8.2} us/block", t.elapsed().as_secs_f64() * 1e6 / reps as f64);
+    }
+
+    /// EF #977: the layers keep the claim when sumcheck coordinates of the first claim are zero (`prove_layer`
+    /// checks, in test builds, that the bound value is the round's on the last row).
+    #[test]
+    fn layers_hold_at_zero_coordinates() {
+        use crate::gkr_zero_check::{Case, zero_sets};
+        let case = Case::new(1500, 2);
+        #[cfg(target_arch = "aarch64")]
+        let witness = &case.witness;
+        #[cfg(target_arch = "x86_64")]
+        let owned = crate::witness_turbo::TurboWitness::generate(case.shape, &case.inputs, false, 1).0;
+        #[cfg(target_arch = "x86_64")]
+        let witness = &owned;
+        for zeros in zero_sets(case.y_vars()) {
+            let mut ps = ProverState::from_label(b"keccak-gkr-test");
+            let (r_low, mut point, r_lane) = (ps.sample_vec(4), ps.sample_vec(case.y_vars()), ps.sample_vec(5));
+            for &i in &zeros {
+                point[i] = F128::ZERO;
+            }
+            let mut claim = super::super::protocol::first_claim(case.shape, &r_low, point, &r_lane);
+            claim.value = case.value(&claim.point, &claim.mu, &claim.weights);
+            let mut scratch = Scratch::new(case.shape);
+            let mut bd = super::super::GkrBreakdown::default();
+            for step in 0..case.shape.depth() {
+                claim = prove_layer(&mut ps, witness, &mut scratch, step, &claim, &mut bd);
+            }
+        }
     }
 
     #[test]
