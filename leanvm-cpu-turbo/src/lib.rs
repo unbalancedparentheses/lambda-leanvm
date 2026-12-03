@@ -44,7 +44,8 @@ pub mod gkr_turbo;
 #[path = "gkr_portable.rs"]
 pub mod gkr_turbo;
 
-#[cfg(test)]
+// The layer provers it tests: `gkr_turbo.rs`, or `gkr_neon.rs` (aarch64 and AVX2), not the portable fallback.
+#[cfg(all(test, any(turbo_avx512, turbo_avx2, all(target_arch = "aarch64", target_feature = "aes"))))]
 mod gkr_zero_check;
 pub mod cpu_check;
 pub mod huge;

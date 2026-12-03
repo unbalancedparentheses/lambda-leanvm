@@ -787,8 +787,8 @@ unsafe fn run_block_avx512<const EMIT: bool, const EMIT_OUT: bool>(
             }
         };
 
-        // SAFETY: the region is local to this task (or statement) and drops before the memory it writes is read.
-        let stream = unsafe { Stream::new() };
+        // The region is local to this call and drops before the checkpoints are read (inside the enclosing `unsafe`).
+        let stream = Stream::new();
         let store_ckpt = |ckpt_idx: usize, buf: &[__m512i]| {
             if let Some(slot) = slot {
                 let words = std::slice::from_raw_parts(buf.as_ptr().cast::<u64>(), BLOCK_LEN);
